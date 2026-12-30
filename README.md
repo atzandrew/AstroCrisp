@@ -4,7 +4,8 @@ An attempt to run macOS (desktop macOS, not iOS or iPadOS) on the bare metal of 
 Astro Slide 5G, which has a MediaTek Dimensity 800 (MT6873).
 
 **Status (2026-12-30): on the Astro, macOS 27.2.1 boots to its root shell, on one core. Its console is on the Astro's
-screen, and the Astro's own keyboard types into it. It is on a USB cable, too. The same cable is macOS's network, `en0`. No storage, touch or desktop yet.**
+screen, and the Astro's own keyboard types into it. It is on a USB cable, too. The same cable is macOS's network, `en0`. macOS programs can draw on the screen.
+No storage, touch or desktop yet.**
 Under Debian, Apple's window server shaders draw correctly on the Astro's GPU. macOS has no driver for it yet.
 
 It builds on [Project Malum](https://github.com/Cam396/ProjectMalum) (MIT), which runs macOS 27.2.1 on the
@@ -17,7 +18,8 @@ boards, which pair A76 and A55 cores as the Astro does. Those ports are our temp
 | [docs/gpu-plan.md](docs/gpu-plan.md) | Graphics: what can be reused, the steps, results so far |
 | [docs/hardware.md](docs/hardware.md) | Addresses, memory map and firmware behaviour, with sources |
 | [boot/](boot/README.md) | The loader, the EL2 stub, and the script that makes the boot image |
-| [kext/](kext) | Our drivers inside macOS's kernel: `en0`. `build.py` puts them in, with Malum's build script |
+| [kext/](kext) | Our drivers inside macOS's kernel: `en0` and the display. `build.py` puts them in, with Malum's build script |
+| [macos/](macos/README.md) | Small test programs for macOS, built on Linux |
 | [linux/](linux) | A small module for Debian on the Astro that leaves the panel on for macOS (GPL-2.0) |
 | [gpu/shader-check](gpu/shader-check/README.md) | Compiles Apple's shaders for the Mali-G57 on Linux |
 | [gpu/device-test](gpu/device-test/README.md) | Draws with Apple's shaders on the Astro's GPU under Debian and checks the pixels |

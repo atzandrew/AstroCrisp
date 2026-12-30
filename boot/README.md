@@ -13,6 +13,7 @@ translated kernel, its device tree and Apple's RAM disk.
 | `net.h`, `net_test.h` | The frames between macOS's driver (`../kext`) and the EL2 stub; for QEMU, a computer at the other end that answers and sends pings |
 | `keyboard.h`, `keyboard_test.c` | The Astro's keyboard as input for the console, with Planet's US layout; Fn+Tab is Escape. Its test on the computer against a model |
 | `screen.h`, `font.h` | The console as text on the panel; the font is Spleen (BSD-2-Clause, in the file) |
+| `picture.h` | How macOS's display driver (`../kext`) hands its pictures to `screen.h` |
 | `console.py`, `70-astrocrisp.rules` | For the computer at the other end of the cable: a terminal for the shell, or `--reset`; and its udev rule |
 | `log.h` | The log in pstore's console zone, and the watchdog registers |
 | `pack.py` | Apple's device tree and boot arguments for the Astro, the kernel patches, the image |
@@ -55,7 +56,9 @@ controller's events when a transfer gets stuck.
 
 Linux has to leave the panel on. Build `../linux/keep_display.c` against the Astro's kernel (`make -C KERNEL O=OBJECTS M=...
 modules`) and put `keep_display.ko` next to `stage2.sh`, which loads it right before kexec. Without it there is only the
-serial console. The picture goes black after 60 seconds without new text, as the panel is an OLED.
+serial console. The picture goes black after 60 seconds without anything new, as the panel is an OLED. A key lights it again.
+
+When a macOS program draws, its pictures replace the text. The text comes back when the program ends, at a panic and at a reset.
 
 ## What is changed in the kernel
 

@@ -156,6 +156,9 @@ def main() -> int:
                     break
             try:
                 save_picture(monitor.memory(pack.FB_PA, pack.FB_BYTES, work / "picture"), args.log.with_suffix(".png"))
+                drawn = monitor.memory(pack.PICTURES_PA, pack.FB_BYTES, work / "picture")
+                if any(drawn):  # by macOS's display driver
+                    save_picture(drawn, args.log.with_suffix(".macos.png"))
             except (RuntimeError, OSError):
                 print("no picture")
         finally:

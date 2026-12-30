@@ -37,6 +37,8 @@ the Astro's RAM. That is enough for a shell and will be tight for a desktop.
 | EL2 stub | `0x78000000` |
 | Copy of the Linux device tree, for our drivers | `0x78200000` |
 | RAM in place of devices: the hypervisor's description, serial port, clock | `0x7c000000` |
+| Text for the panel | `0x70000000` |
+| macOS's two pictures for the panel | `0x71000000` |
 | Log | `0x4d09f000` (pstore console zone) |
 | macOS memory | `0x140f04000` to `0x23fffc000`, 4080 MiB |
 | - trust cache | `0x140f04000` |
@@ -198,7 +200,7 @@ the screen added, all reached the shell, too. So this stage has passed.
 
 The order is by what a usable setup needs first. The next steps, decided on 2026-12-30:
 
-- a display driver in macOS, whose buffers the GPU can draw into later
+- a display driver in macOS, whose buffers the GPU can draw into later (done, 2026-12-30)
 - one short try at Recovery's screens without the GPU, and no workarounds if it fails
 - the GPU's kernel driver and Metal plug-in ([GPU plan](gpu-plan.md))
 - the full macOS over the network, with touch
@@ -221,8 +223,13 @@ USB host mode waits, because the port cannot be a host and carry the console and
 3. **Storage.** An installed macOS needs a disk. A USB drive avoids the UFS, which holds Debian and the calibration data.
    UFS itself comes later, read-only first.
 4. **Screen.** **The console works on the panel (2026-12-30):** Linux leaves the display on, and the EL2 stub draws the text
-   and sends the pictures (`boot/screen.h`). It shows everything from the kernel's first line, also a panic. Next is a
-   framebuffer that macOS itself can draw into, for the setup assistant and the desktop.
+   and sends the pictures (`boot/screen.h`). It shows everything from the kernel's first line, also a panic.
+   **macOS programs draw on it, too (2026-12-30):** `kext/astro_display.cpp` gives macOS an IOMobileFramebuffer of 2340 x 1080,
+   with Malum's service for the RK3588. A test program (`macos/picture.c`) showed 663 pictures in 20 s through Apple's own
+   library, without an error. The CPU copies and turns each picture. The first one took 34 ms, so 33 a second is about the
+   limit until the GPU draws them. The panel link needs 16 ms.
+   Still open: `IOMobileFramebufferGetMainDisplay` does not find this display, only opening it by its class works. The pointer
+   has no layer of its own, and there is no signal from the panel for the right moment.
 5. **Keyboard and touch.** **The keyboard types into the console (2026-12-30):** the EL2 stub reads the AW9523 on i2c8
    (`boot/keyboard.h`). The desktop needs it as a HID keyboard, through a kext. Then the GT9897 touchscreen as a pointer,
    once there is something to point at.

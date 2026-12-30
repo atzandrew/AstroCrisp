@@ -16,6 +16,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
+import uuid
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -41,6 +43,7 @@ CONFIG_PA, CONFIG_BYTES = 0x7C00_0000, 0x10_0000  # the message address is its l
 UART_PA, CLOCK_PA, RAM_DEVICES = CONFIG_PA + 0x1_0000, CONFIG_PA + 0x2_0000, (CONFIG_PA + 0x1_0000, 0x2_0000)
 NET_PA, NET_BYTES = CONFIG_PA + 0x4_0000, 0x2_4000  # the rings of net.h, for the driver in kext/
 FB_PA, FB_BYTES = 0x7000_0000, 1080 * 2340 * 4  # reserved in Linux, too, and outside of macOS's memory
+PICTURES_PA = 0x7100_0000  # what picture.h describes, for the display driver in kext/
 PHYS_BASE, MEM_END = 0x1_40F0_4000, 0x2_3FFF_C000
 MEM_SIZE = MEM_END - PHYS_BASE
 TC_PA = PHYS_BASE
@@ -229,7 +232,7 @@ def boot_args(tree_bytes: int, ramdisk_bytes: int, extra: str) -> bytes:
 def build(name: str, sources: list[Path], work: Path, machine: Machine, *flags: str) -> tuple[bytes, dict[str, int]]:
     elf, binary = work / f"{name}.elf", work / f"{name}.bin"
     run(tool("gcc"), *CFLAGS, f"-I{HERE}", f"-DWDT_BASE={machine.watchdog:#x}ULL", f"-DLOG_PA={LOG_PA:#x}ULL",
-        f"-DLOG_BYTES={LOG_BYTES:#x}u", f"-DGICD_PA={machine.gicd[0]:#x}ULL", f"-DGICR_PA={machine.gicr[0]:#x}ULL", f"-DNET_PA={NET_PA:#x}ULL", f"-DFB_PA={FB_PA:#x}ULL", *flags, *sources, "-o", elf)
+        f"-DLOG_BYTES={LOG_BYTES:#x}u", f"-DGICD_PA={machine.gicd[0]:#x}ULL", f"-DGICR_PA={machine.gicr[0]:#x}ULL", f"-DNET_PA={NET_PA:#x}ULL", f"-DFB_PA={FB_PA:#x}ULL", f"-DPICTURES_PA={PICTURES_PA:#x}ULL", *flags, *sources, "-o", elf)
     if "R_AARCH64" in run(tool("readelf"), "-rW", elf):
         raise PackError(f"{name} has relocations, and nobody applies them")
     drop = [f"--remove-section={s}" for s in (".dynamic", ".rela.dyn", ".got", ".got.plt")]
@@ -265,9 +268,45 @@ def make_probe(machine: Machine, feed_seconds: int, work: Path) -> bytes:
                               ("probe", KC_PA, DT_PA, probe), ("pattern", RD_PA, MEM_END, pattern)), work)
 
 
+def add_program(ramdisk: bytes, trust: bytes, program: Path) -> tuple[bytes, bytes]:
+    """A program from ../macos as the second partition of the RAM disk, whose file system stays as it is, and its hash in
+    a trust cache of its own. In the shell: dd if=/dev/disk0s2 of=/mnt1/NAME, with a tmpfs on /mnt1"""
+    content, cdhash = program.read_bytes(), bytes.fromhex(program.with_suffix(".cdhash").read_text())
+    header, sector = bytearray(ramdisk[512:604]), 512
+    last_usable, entries_at, count, size = *struct.unpack_from("<Q", header, 48), *struct.unpack_from("<QII", header, 72)
+    entries = bytearray(ramdisk[entries_at * sector:entries_at * sector + count * size])
+    if header[:8] != b"EFI PART" or count < 2 or any(entries[size:2 * size]):
+        raise PackError("the RAM disk has no partition table with a free second entry")
+    first = -(-(last_usable + 1) // 8) * 8
+    last = first + -(-len(content) // sector) - 1
+    table = len(entries) // sector
+    total = last + 1 + table + 1
+    struct.pack_into("<16s16sQQQ72s", entries, size, uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le, uuid.uuid4().bytes_le,
+                     first, last, 0, "program".encode("utf-16-le"))
+
+    def head(own: int, other: int, at: int) -> bytes:
+        struct.pack_into("<I", header, 16, 0)
+        struct.pack_into("<QQ", header, 24, own, other)
+        struct.pack_into("<Q", header, 48, last)
+        struct.pack_into("<Q", header, 72, at)
+        struct.pack_into("<I", header, 88, zlib.crc32(entries))
+        struct.pack_into("<I", header, 16, zlib.crc32(header))
+        return bytes(header).ljust(sector, b"\0")
+
+    disk = bytearray(ramdisk[:(last_usable + 1) * sector]).ljust(total * sector, b"\0")
+    struct.pack_into("<I", disk, 446 + 12, total - 1)
+    disk[sector:2 * sector] = head(1, total - 1, entries_at)
+    disk[entries_at * sector:entries_at * sector + len(entries)] = entries
+    disk[first * sector:first * sector + len(content)] = content
+    disk[(total - 1 - table) * sector:(total - 1) * sector] = entries
+    disk[(total - 1) * sector:] = head(total - 1, 1, total - 1 - table)
+    apple = trustcache(trust)
+    own = struct.pack("<I16sI20sBB", 1, uuid.uuid4().bytes, 1, cdhash, 2, 0)
+    return bytes(disk), struct.pack("<III", 2, 12, len(apple) - 8 + 12) + apple[8:] + own
+
+
 def make_image(machine: Machine, kernel: bytes, stock_tree: bytes, ramdisk: bytes, trust: bytes, extra: str,
                script: tuple[str, ...], feed_seconds: int, work: Path) -> bytes:
-    trust = trustcache(trust)
     tree = device_tree(stock_tree, machine, len(trust), len(ramdisk))
     el2, _ = build_el2(machine, ENTRY_PA, script, feed_seconds, work)
     args = boot_args(len(tree), len(ramdisk), extra)
@@ -306,6 +345,7 @@ def main() -> int:
     ap.add_argument("--kernel", type=Path, default=HERE.parent / "build/kext/vma2_astro.img",
                     help="what kext/build.py made, or Malum's build/work/vma2_arm64_e.img without our drivers")
     ap.add_argument("--script", action="append", help="a line for the shell; can be given more than once (default: %s)" % "; ".join(SCRIPT))
+    ap.add_argument("--program", type=Path, help="one that macos/build.py has made, for the second partition of the RAM disk")
     ap.add_argument("--probe", action="store_true", help="the test program of stage 2 instead of macOS; needs no Apple files")
     ap.add_argument("--feed-seconds", type=int,
                     help=f"how long the watchdog is fed; the board resets up to 31 s later (default: {FEED_SECONDS}, --probe {PROBE_SECONDS})")
@@ -321,8 +361,13 @@ def main() -> int:
                                            "work/ramdisk_gpt.raw", "macos27-rootfs/141-12288-179.dmg.trustcache")]
     try:
         with tempfile.TemporaryDirectory() as work:
-            image = make_probe(machine, args.feed_seconds or PROBE_SECONDS, Path(work)) if args.probe else make_image(machine, *(f.read_bytes() for f in files), args.extra_args,
-                               tuple(args.script or SCRIPT), args.feed_seconds or FEED_SECONDS, Path(work))
+            if args.probe:
+                image = make_probe(machine, args.feed_seconds or PROBE_SECONDS, Path(work))
+            else:
+                kernel, tree, ramdisk, trust = (f.read_bytes() for f in files)
+                ramdisk, trust = add_program(ramdisk, trust, args.program) if args.program else (ramdisk, trustcache(trust))
+                image = make_image(machine, kernel, tree, ramdisk, trust, args.extra_args, tuple(args.script or SCRIPT),
+                                   args.feed_seconds or FEED_SECONDS, Path(work))
     except (OSError, ValueError) as error:
         raise SystemExit(f"pack.py: {error}") from None
     out.parent.mkdir(parents=True, exist_ok=True)

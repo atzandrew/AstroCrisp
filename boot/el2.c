@@ -82,6 +82,15 @@ static uint64_t ticks(void) {
 #endif
 #include "screen.h"
 
+/* A key also lights the panel again */
+static void poll_keyboard(void) {
+#ifdef KEYBOARD
+    static uint32_t keys;
+    kb_poll(ticks(), READ(cntfrq_el0));
+    if (kb.keys != keys) keys = kb.keys, screen.changed = ticks();
+#endif
+}
+
 static void also(char c) {
     screen_putc((uint8_t)c, ticks());
 #ifdef USB_PA
@@ -186,9 +195,7 @@ static void feed(void) {
 static uint64_t console(uint32_t function, uint64_t value) {
     feed();
     screen_poll(ticks(), READ(cntfrq_el0));
-#ifdef KEYBOARD
-    kb_poll(ticks(), READ(cntfrq_el0));
-#endif
+    poll_keyboard();
 #ifdef USB_PA
     usb_poll(ticks(), READ(cntfrq_el0));
     if (usb.broken) {
@@ -202,7 +209,11 @@ static uint64_t console(uint32_t function, uint64_t value) {
     switch (function) {
     case CONSOLE_SEND: {
         const char c = (char)value;
+        static const char panic[] = "panic(cpu";
+        static uint32_t panicked;
         log_putc(c);
+        panicked = c == panic[panicked] ? panicked + 1u : c == panic[0];
+        if (!panic[panicked]) panicked = 0, screen_text_again(ticks());
         g_matched = c == g_prompt[g_matched] ? g_matched + 1u : c == g_prompt[0];
         if (g_prompt[g_matched]) return value;
         g_matched = 0;
@@ -296,10 +307,12 @@ void el2_from_el1(struct regs *r) {
 #else
             far_poll(ticks(), READ(cntfrq_el0));
 #endif
-#ifdef KEYBOARD
-            kb_poll(ticks(), READ(cntfrq_el0));
-#endif
+            poll_keyboard();
             screen_poll(ticks(), READ(cntfrq_el0));
+            return;
+        }
+        if ((iss & 0xffffu) == SCREEN_CALL) {
+            r->x[0] = screen_call(r->x[0], ticks(), READ(cntfrq_el0));
             return;
         }
         if ((iss & 0xffffu) >= CONSOLE_SEND && (iss & 0xffffu) <= CONSOLE_RECEIVE) r->x[0] = console(iss & 0xffffu, r->x[0]);

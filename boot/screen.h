@@ -5,10 +5,13 @@
  * the astro-linux618 kernel at work (mtk_disp_ovl.c, mtk_dsi_ddp_trigger()).
  *
  * The text is in landscape: its top is the panel's right edge. After DARK_SECONDS without anything new the picture is
- * black, as this is an OLED. Drawing takes a millisecond at a time, as macOS stands still meanwhile. */
+ * black, as this is an OLED. Drawing takes a millisecond at a time, as macOS stands still meanwhile.
+ *
+ * Once macOS's display driver has a picture (picture.h), that is on the panel and the text only in memory. */
 #ifndef ASTRO_SCREEN_H
 #define ASTRO_SCREEN_H
 #include "font.h"
+#include "picture.h"
 
 #define PANEL_W 1080u
 #define PANEL_H 2340u
@@ -28,6 +31,8 @@ static struct {
     uint32_t on, dark, send;
     uint32_t frames, late, done; /* pictures sent; the panel link was still busy; the one before had arrived */
     uint64_t changed, drawn, sent;
+    uint64_t picture; /* from macOS, or 0 for the text */
+    uint32_t waits, asleep;
 } screen;
 
 #ifdef DISPLAY
@@ -76,6 +81,7 @@ static uint32_t display_send(uint64_t now, uint64_t hz) {
         screen.late++;
     }
     screen.done += (DISP(DSI_STATUS) & DSI_CMD_DONE) != 0;
+    DISP(OVL0 + 0xF40) = (uint32_t)(screen.picture ? screen.picture : FB_PA);
     DISP(OVL0 + 0x2C) = !screen.dark;
     DISP(MUTEX_EN) = 0;
     DISP(MUTEX_EN) = 1;
@@ -111,6 +117,10 @@ static void screen_start(uint64_t now) {
     screen.changed = now;
 }
 
+static void screen_new_text(uint64_t now) {
+    if (!screen.picture) screen.changed = now;
+}
+
 static void screen_putc(uint8_t c, uint64_t now) {
     if (screen.escape) { /* colours and the like: left out */
         if (screen.escape == 1u) screen.escape = c == '[' ? 2u : 0;
@@ -128,7 +138,7 @@ static void screen_putc(uint8_t c, uint64_t now) {
         if (screen.x < COLUMNS) {
             screen.text[(screen.top + screen.y) % ROWS][screen.x++] = c;
             screen.dirty[screen.y] = 1;
-            screen.changed = now;
+            screen_new_text(now);
             return;
         }
         screen.x = 0;
@@ -139,7 +149,7 @@ static void screen_putc(uint8_t c, uint64_t now) {
         screen.top = (screen.top + 1u) % ROWS;
         for (uint32_t i = 0; i < ROWS; i++) screen.dirty[i] = 1;
     }
-    screen.changed = now;
+    screen_new_text(now);
     if (c != '\n') screen_putc(c, now);
 }
 
@@ -155,7 +165,7 @@ static void screen_poll(uint64_t now, uint64_t hz) {
                 if (c == screen.shown[row][column]) continue;
                 screen_cell(row, column, c);
                 screen.shown[row][column] = c;
-                screen.send = 1;
+                if (!screen.picture) screen.send = 1;
                 if (ticks() - now > hz / 1000u) goto enough;
             }
             screen.dirty[row] = 0;
@@ -163,20 +173,44 @@ static void screen_poll(uint64_t now, uint64_t hz) {
     enough:
         screen.drawn = ticks();
     }
-    const uint32_t dark = now - screen.changed > hz * DARK_SECONDS && now > screen.changed;
+    const uint32_t dark = screen.asleep || (now - screen.changed > hz * DARK_SECONDS && now > screen.changed);
     if (dark != screen.dark) screen.dark = dark, screen.send = 1;
-    if (!screen.send || now - screen.sent < hz / 20u) return;
+    if (!screen.send || (!screen.picture && now - screen.sent < hz / 20u)) return;
     __asm__ volatile("dsb sy");
     if (!display_send(now, hz)) return;
-    screen.send = 0;
+    screen.send = screen.waits = 0;
     screen.frames++;
     screen.sent = now;
+}
+
+static void screen_text_again(uint64_t now) {
+    if (!screen.picture) return;
+    screen.picture = 0;
+    screen.waits = screen.asleep = 0;
+    screen.send = 1;
+    screen.changed = now;
+}
+
+/* hvc #SCREEN_CALL */
+static uint64_t screen_call(uint64_t what, uint64_t now, uint64_t hz) {
+    if (!screen.on) return PICTURE_NONE;
+    if (what == SCREEN_CONSOLE) screen_text_again(now);
+    else if (what == SCREEN_SLEEP) screen.asleep = 1;
+    else if (what == SCREEN_WAKE) screen.asleep = 0, screen.changed = now;
+    else if (what >= PICTURES_PA && what <= PICTURES_PA + (PICTURES - 1u) * PICTURE_BYTES && !(what & 0xFFFu)) {
+        screen.picture = what;
+        screen.waits = screen.send = 1;
+        screen.changed = now;
+    }
+    screen_poll(now, hz);
+    return screen.waits ? PICTURE_WAITS : 0;
 }
 
 /* Before a reset or after a stop: all of it, and time to look at it */
 static void screen_finish(uint32_t seconds) {
     const uint64_t hz = READ(cntfrq_el0), end = ticks() + hz * seconds;
     if (!screen.on) return;
+    screen_text_again(ticks());
     while (ticks() < end) screen_poll(ticks(), hz);
 }
 #endif

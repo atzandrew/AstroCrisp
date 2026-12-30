@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /* AstroCrisp's own drivers in macOS's kernel. After Malum's rk3588_entry.cpp: build_malum_kext.py puts a call to the first
  * function in the place of bsd_init()'s call to IOFindBSDRoot(), and wants the other names as well. */
+#include "astro_display.hpp"
 #include "astro_net.hpp"
 #include "trap_census.hpp"
 #include "vma2_kpi.hpp"
@@ -15,7 +16,8 @@ __attribute__((
 
 extern "C" int malum_pi5_before_find_bsd_root(char *name, unsigned int name_size, uint32_t *device,
                                               uint32_t *flags) {
-    (void)astro::start_network(); /* says itself what is wrong */
+    (void)astro::start_network(); /* both say themselves what is wrong */
+    (void)astro::start_display();
     return kpi_IOFindBSDRoot(name, name_size, device, flags);
 }
 
