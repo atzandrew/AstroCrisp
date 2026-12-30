@@ -1,0 +1,15 @@
+# Apple's files, and anything built from them, never go in this repo.
+*.ipsw
+*.dmg
+*.im4p
+*.img
+*.raw
+*.bin
+*.trustcache
+kernelcache*
+DeviceTree*
+/build/
+/downloads/
+# Device backups hold IMEI, NVRAM and keys.
+/backup/
+__pycache__/
