@@ -13,3 +13,10 @@ DeviceTree*
 # Device backups hold IMEI, NVRAM and keys.
 /backup/
 __pycache__/
+*.ko
+*.o
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order

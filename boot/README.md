@@ -9,7 +9,9 @@ translated kernel, its device tree and Apple's RAM disk.
 |---|---|
 | `start.S`, `loader.c` | Turns VHE off, starts the watchdog and the log, copies the parts into place |
 | `el2.c` | Stays at EL2: answers the kernel's hypervisor calls, keeps the log, types the script, feeds the watchdog |
-| `usb.h`, `usb_test.c` | The console as a USB serial port, on the MTU3 controller in device mode; its test on the computer against a model |
+| `usb.h`, `usb_test.c` | The console as a USB serial port and macOS's network as a USB Ethernet adapter (CDC ECM), on the MTU3 controller in device mode; its test on the computer against a model |
+| `net.h`, `net_test.h` | The frames between macOS's driver (`../kext`) and the EL2 stub; for QEMU, a computer at the other end that answers and sends pings |
+| `screen.h`, `font.h` | The console as text on the panel; the font is Spleen (BSD-2-Clause, in the file) |
 | `console.py`, `70-astrocrisp.rules` | For the computer at the other end of the cable: a terminal for the shell, or `--reset`; and its udev rule |
 | `log.h` | The log in pstore's console zone, and the watchdog registers |
 | `pack.py` | Apple's device tree and boot arguments for the Astro, the kernel patches, the image |
@@ -26,13 +28,33 @@ python3 core/kernel/extract_ipsw.py UniversalMac_27.2.1_26B131_Restore.ipsw --ra
 python3 core/kernel/malum_xlate.py
 python3 core/kernel/inject_el1_shim.py
 cd ../AstroCrisp/boot
+python3 ../kext/build.py                                  # with clang, lld and llvm
 python3 pack.py --machine qemu && python3 run_qemu.py     # about 10 s; the log is build/boot/qemu.log
 python3 pack.py --machine astro
 ```
 
 `pack.py --script 'ls /bin'` gives the shell other commands, one `--script` for each line. When a run fails,
 `run_qemu.py` shows the physical address of a panic, or where the core is when the output stops. `--trace 'arm_gt_*'`
-adds QEMU's own events to the `.errors` file.
+adds QEMU's own events to the `.errors` file. `build/boot/qemu.png` is what the panel would show.
+
+## Network
+
+The Astro is `10.73.0.2`, and the computer needs `10.73.0.1/24` on the adapter that appears (MAC `02:41:43:00:00:01`):
+
+```sh
+nmcli con add type ethernet con-name AstroCrisp ethernet.mac-address 02:41:43:00:00:01 \
+    ipv4.method manual ipv4.addresses 10.73.0.1/24 ipv4.never-default yes
+```
+
+The RAM disk has no network programs, but its bash can do TCP: `cat </dev/tcp/10.73.0.1/7000`. Measured on the Astro: 8 MB in
+3.7 s. `pack.py --usb-cycles 30` makes a test image that leaves the cable and comes back 30 times, and logs a trace of the
+controller's events when a transfer gets stuck.
+
+## Screen
+
+Linux has to leave the panel on. Build `../linux/keep_display.c` against the Astro's kernel (`make -C KERNEL O=OBJECTS M=...
+modules`) and put `keep_display.ko` next to `stage2.sh`, which loads it right before kexec. Without it there is only the
+serial console. The picture goes black after 60 seconds without new text, as the panel is an OLED.
 
 ## What is changed in the kernel
 

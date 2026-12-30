@@ -19,8 +19,11 @@ static inline void watchdog_feed(void) {
     WDT(0x08) = 0x1971u;
 }
 
+/* By a timeout of a second, not by a reset at once (0x14 = 0x1209): after a timeout LK saves the log to the expdb partition.
+ * After any other reset it puts the last saved log into the RAM instead, and Debian shows an old one. */
 static inline void watchdog_reset(void) {
-    WDT(0x14) = 0x1209u;
+    WDT(0x04) = (1u << 6) << 5 | 0x8u;
+    watchdog_feed();
 }
 
 static inline void watchdog_start(void) {
@@ -42,6 +45,9 @@ static void log_putc(char c) {
     ((volatile char *)(uintptr_t)(LOG_PA + 12u))[at] = c;
     LOG_WORD(1) = at + 1u;
     if (size < LOG_ROOM) LOG_WORD(2) = size + 1u;
+#ifdef LOG_COPY
+    LOG_COPY(c); /* the EL2 stub's other consoles */
+#endif
 }
 
 static void log_puts(const char *s) {

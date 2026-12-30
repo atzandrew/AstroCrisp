@@ -1,7 +1,7 @@
 # First boot plan
 
 **Goal:** macOS 27.2.1's kernel starts on one core of the Astro, mounts Apple's restore RAM disk, and a shell runs a
-few commands whose output we can read. No storage, no display, no flashing.
+few commands whose output we can read. No storage, no display, no flashing. (Done; network and screen came after it, below.)
 
 Written 2026-12-30 against Malum commit `add7cab1`. Stages 0 and 1 have
 passed in QEMU. On the Astro, stage 2 has passed
@@ -191,8 +191,8 @@ hw.ncpu: 1
 ```
 
 macOS then ran until the 3 minutes were over, never more than 0.6 s without a call to the stub, and the watchdog brought
-Debian back. That is 1 of the 3 boots that this stage asks for. The second, with the USB console added to the EL2
-stub, went well on the same day.
+Debian back. The later boots on the same day, with the USB console, the network and
+the screen added, all reached the shell, too. So this stage has passed.
 
 ## After the first shell
 
@@ -203,17 +203,19 @@ The order is by what a usable setup needs first. The GPU comes late.
    - **A serial console first,** in the EL2 stub (`boot/usb.h`), so the macOS side needs no driver. It gives a live shell.
      **It works on the Astro (2026-12-30)** with the stage 2 test program: high speed, and texts of 1 to
      4000 bytes came back whole. With macOS it is a live root shell: `boot/console.py` on the computer.
-   - **Then Ethernet over the same cable.** Apple's kernel has the function for it (`AppleUSBDeviceNCM`, on
-     `IOUSBDeviceFamily`), but its only device-mode controller driver is `AppleVirtIOUSBDeviceController`. So either that
-     driver gets a virtual controller from us, or a kext of our own does the whole job as an Ethernet interface.
+   - **Ethernet over the same cable. It works on the Astro (2026-12-30).** Apple's kernel has the function for it
+     (`AppleUSBDeviceNCM`), but no driver for this controller. So the EL2 stub is the USB adapter (CDC ECM), and a small kext
+     of our own is `en0` and shares two rings of frames with it. 200 of 200 full pings, files in both directions with the
+     right checksums, 2.3 MB/s. Polling limits the speed; DMA and interrupts are for later.
 2. **USB host.** The controller is a standard xHCI one (Linux uses `xhci-mtk`), and macOS's kernel has Apple's xHCI
    driver, hubs, keyboards, storage and network adapters (CDC ECM and NCM, ASIX). Malum has already attached that driver to
    a controller that is not a real PCI device, on the Pi 5 (its `docs/APPLE-USB-STACK.md`). We need the glue for MediaTek's
    port logic, the switch to the host role, and 5 V on the port from the MT6360.
 3. **Storage.** An installed macOS needs a disk. A USB drive avoids the UFS, which holds Debian and the calibration data.
    UFS itself comes later, read-only first.
-4. **Screen.** Send frames through the display path that Linux or LK set up, then a proper driver. Keep the OLED blank
-   when idle. macOS's setup assistant needs a screen, or remote access over the network.
+4. **Screen.** **The console works on the panel (2026-12-30):** Linux leaves the display on, and the EL2 stub draws the text
+   and sends the pictures (`boot/screen.h`). It shows everything from the kernel's first line, also a panic. Next is a
+   framebuffer that macOS itself can draw into, for the setup assistant and the desktop.
 5. **Keyboard and touch.** i2c8 and the AW9523, then the GT9897.
 6. **More cores.** The four A55s, then the A76s. The cores are numbered in Aff1, which Malum notes Apple's GIC driver does
    not expect. macOS also expects matching cores in a virtual machine, and the two types have different instruction caches.
@@ -221,6 +223,14 @@ The order is by what a usable setup needs first. The GPU comes late.
 8. **GPU.** See the [GPU plan](gpu-plan.md).
 
 Starting without Linux comes last. It needs a small first stage in `boot_a` that loads the rest from UFS.
+
+## Lessons about the hardware
+
+- **EP0 of the MTU3:** `TXPKTRDY` reads 0 right after it is written. `FIFOFULL` shows if the computer has taken the packet.
+  Setting `DATAEND` before that loses the packet, and the computer waits five seconds. Linux waits for an interrupt instead.
+- **A bus reset** may only clear the address in `DEVICE_CONF`. The rest of the register belongs to the speed negotiation.
+- **pstore after a reset:** LK saves the log to `expdb` after a watchdog timeout. After any other reset it restores the last
+  saved one, so Debian shows an old log. The EL2 stub therefore resets the board by a timeout of a second.
 
 ## Risks
 

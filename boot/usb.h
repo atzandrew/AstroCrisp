@@ -61,7 +61,7 @@ static struct {
     uint32_t left, zero;   /* zero: an empty packet has to follow */
     uint32_t configured, open, broken, stalled; /* stalled: a bit for each endpoint, in ones from 16 on */
     uint64_t open_since, connect_at, connected;
-    uint32_t setups, resets;
+    uint32_t setups, resets, ends, ends_in_transfer, overtaken;
     uint8_t reply[2], line_coding[8];
     uint8_t in[512];
     uint32_t in_at, in_size;
@@ -101,6 +101,44 @@ USB_CONFIG(usb_other_full, 7, 64, 0);
 static const uint8_t usb_languages[4] = {4, 3, 0x09, 0x04};
 /* The last one is the computer's MAC address. macOS has 02:41:43:00:00:02. */
 static const char *const usb_strings[4] = {"AstroCrisp", "macOS on the Astro Slide", "1", "024143000001"};
+
+/* For the bits that hand a packet over. The controller needs a moment until they read as what they now are. Linux
+ * never reads them that early, as it waits for an interrupt. */
+static void usb_hand_over(uint32_t at, uint32_t value) {
+    USB_WRITE(at, value);
+    (void)USB_READ(at);
+    for (uint64_t end = USB_NOW() + 26u; USB_NOW() < end;) {} /* 2 us of the Astro's 13 MHz */
+}
+
+/* With USB_TRACE: the last events, for the log, when the computer has waited two seconds for an answer */
+#ifdef USB_TRACE
+static struct { uint32_t ms10, what, a, b; } usb_events[96];
+static uint32_t usb_event_count, usb_traces;
+static uint64_t usb_event_last;
+static void usb_event(uint32_t what, uint32_t a, uint32_t b) {
+    usb_event_last = USB_NOW();
+    const uint32_t i = usb_event_count++ % 96u;
+    usb_events[i].ms10 = (uint32_t)(usb_event_last / 1300u);
+    usb_events[i].what = what, usb_events[i].a = a, usb_events[i].b = b;
+}
+static void usb_trace_check(uint64_t now, uint64_t hz) {
+    if (usb.net_on || usb_event_count < 8u || now - usb_event_last < 2u * hz || usb_traces >= 6u) return;
+    usb_traces++;
+    log_puts("\n[EL2] USB is stuck;");
+    log_value("state", usb.state), log_value("csr", USB_READ(EP0CSR)), log_value("episr", USB_READ(EPISR));
+    log_value("conf", USB_READ(DEVICE_CONF)), log_value("power", USB_READ(POWER)), log_value("common", USB_READ(COMMON_INTR));
+    log_value("ms10", now / 1300u);
+    for (uint32_t i = usb_event_count > 48u ? usb_event_count - 48u : 0; i < usb_event_count; i++) {
+        log_puts("\n[EL2] ");
+        log_value("t", usb_events[i % 96u].ms10), log_putc(' '), log_putc((char)usb_events[i % 96u].what);
+        log_value("a", usb_events[i % 96u].a), log_value("b", usb_events[i % 96u].b);
+    }
+    log_puts("\n");
+    usb_event_count = 0;
+}
+#else
+#define usb_event(what, a, b) ((void)0)
+#endif
 
 static uint32_t usb_high_speed(void) {
     return (USB_READ(DEVICE_CONF) & 7u) == 3u;
@@ -150,7 +188,7 @@ static void usb_endpoints(uint32_t on) {
 }
 
 static void usb_forget(void) { /* after a reset of the bus */
-    USB_WRITE(DEVICE_CONF, 0);
+    USB_WRITE(DEVICE_CONF, USB_READ(DEVICE_CONF) & ~(127u << 24)); /* the address only: the speed is being agreed on */
     USB_WRITE(EP0CSR, (USB_READ(EP0CSR) & EP0_KEEP & ~0x3FFu) | 64u);
     usb_endpoints(0);
     usb.state = usb.open = 0;
@@ -176,7 +214,8 @@ static void usb_send_control(void) {
     usb.left -= bytes;
     uint32_t csr = (USB_READ(EP0CSR) & EP0_KEEP) | EP0_TXPKTRDY;
     if (!usb.left && !(bytes == 64u && usb.zero)) usb.state = 3;
-    USB_WRITE(EP0CSR, csr);
+    usb_hand_over(EP0CSR, csr);
+    usb_event('T', csr, USB_READ(EP0CSR));
 }
 
 /* A string descriptor in UTF-16 */
@@ -235,6 +274,7 @@ static uint32_t usb_is_endpoint(uint32_t endpoint) {
 static void usb_setup(uint64_t now) {
     uint8_t s[8];
     usb_fifo_read(FIFO0, s, 8, 8);
+    usb_event('S', (uint32_t)s[0] << 24 | (uint32_t)s[1] << 16 | (uint32_t)s[3] << 8 | s[2], (uint32_t)s[7] << 8 | s[6]);
     const uint32_t request = (uint32_t)s[0] << 8 | s[1], value = s[2] | (uint32_t)s[3] << 8, index = s[4] | (uint32_t)s[5] << 8,
                    length = s[6] | (uint32_t)s[7] << 8;
     uint32_t bytes = 0, good = 1;
@@ -306,19 +346,19 @@ static void usb_setup(uint64_t now) {
     }
     const uint32_t csr = USB_READ(EP0CSR) & EP0_KEEP;
     if (!good || (length && !(s[0] >> 7) && request != 0x2120)) {
-        USB_WRITE(EP0CSR, csr | EP0_SENDSTALL | (length ? 0 : EP0_SETUPPKTRDY));
+        usb_hand_over(EP0CSR, csr | EP0_SENDSTALL | (length ? 0 : EP0_SETUPPKTRDY));
         usb.state = 0;
     } else if (!length) {
-        USB_WRITE(EP0CSR, csr | EP0_SETUPPKTRDY | EP0_DATAEND);
+        usb_hand_over(EP0CSR, csr | EP0_SETUPPKTRDY | EP0_DATAEND);
     } else if (s[0] >> 7) {
         usb.send = data;
         usb.zero = bytes < length;
         usb.left = bytes < length ? bytes : length;
-        USB_WRITE(EP0CSR, csr | EP0_SETUPPKTRDY | EP0_DPHTX);
+        usb_hand_over(EP0CSR, csr | EP0_SETUPPKTRDY | EP0_DPHTX);
         usb.state = 1;
         usb_send_control();
     } else {
-        USB_WRITE(EP0CSR, (csr | EP0_SETUPPKTRDY) & ~EP0_DPHTX);
+        usb_hand_over(EP0CSR, (csr | EP0_SETUPPKTRDY) & ~EP0_DPHTX);
         usb.state = 2;
     }
 }
@@ -326,23 +366,32 @@ static void usb_setup(uint64_t now) {
 static void usb_control(uint64_t now) {
     const uint32_t happened = USB_READ(EPISR);
     USB_WRITE(EPISR, happened);
-    if (happened & SETUPEND) usb.state = 0;
+    /* SETUPEND says that the computer has ended a transfer early, but it can come after the next SETUP. So it is only counted:
+     * a new SETUP ends whatever was there before. */
+    if (happened & SETUPEND) usb.ends++, usb.ends_in_transfer += usb.state != 0;
     const uint32_t csr = USB_READ(EP0CSR);
-    if (csr & EP0_SENTSTALL) {
-        USB_WRITE(EP0CSR, (csr & EP0_KEEP & ~EP0_SENDSTALL) | EP0_SENTSTALL);
+    if (happened & (1u | SETUPEND)) usb_event('E', happened, csr);
+    if ((csr & EP0_SETUPPKTRDY) && !(csr & EP0_SENTSTALL)) {
+        usb.overtaken += usb.state != 0;
+        usb.state = 0;
+        usb_setup(now);
+    } else if (csr & EP0_SENTSTALL) {
+        usb_hand_over(EP0CSR, (csr & EP0_KEEP & ~EP0_SENDSTALL) | EP0_SENTSTALL);
         usb.state = 0;
     } else if (usb.state == 1) {
-        if (!(csr & EP0_FIFOFULL)) usb_send_control();
+        if (!(csr & (EP0_FIFOFULL | EP0_TXPKTRDY))) usb_send_control();
     } else if (usb.state == 3) { /* the last packet has gone */
-        if (csr & EP0_TXPKTRDY) return;
-        USB_WRITE(EP0CSR, (csr & EP0_KEEP) | EP0_DATAEND);
+        /* TXPKTRDY reads 0 at once. DATAEND with the packet still in the FIFO would lose it. */
+        if (csr & (EP0_TXPKTRDY | EP0_FIFOFULL)) return;
+        usb_event('D', csr, 0);
+        usb_hand_over(EP0CSR, (csr & EP0_KEEP) | EP0_DATAEND);
         usb.state = 0;
     } else if (usb.state == 2) {
         if (!(csr & EP0_RXPKTRDY)) return;
         usb_fifo_read(FIFO0, usb.line_coding, USB_READ(RXCOUNT0) & 0x3FFu, 7);
-        USB_WRITE(EP0CSR, (csr & EP0_KEEP) | EP0_RXPKTRDY | EP0_DATAEND);
+        usb_hand_over(EP0CSR, (csr & EP0_KEEP) | EP0_RXPKTRDY | EP0_DATAEND);
         usb.state = 0;
-    } else if (csr & EP0_SETUPPKTRDY) usb_setup(now);
+    }
 }
 
 /* A program that has just opened the port may not have switched the echo off yet, and would send our own output back to
@@ -359,7 +408,7 @@ static void usb_data(uint64_t now, uint64_t hz) {
         if (csr & RX_RXPKTRDY) {
             const uint32_t bytes = USB_READ(RXCSR0 + 0xCu) >> 16;
             usb_fifo_read(FIFO0 + 0x10u * DATA_EP, usb.in, bytes, sizeof(usb.in));
-            USB_WRITE(RXCSR0, (csr & ~RX_SENTSTALL) | RX_RXPKTRDY);
+            usb_hand_over(RXCSR0, (csr & ~RX_SENTSTALL) | RX_RXPKTRDY);
             usb.in_at = 0;
             usb.in_size = !ready ? 0 : bytes < sizeof(usb.in) ? bytes : sizeof(usb.in);
         }
@@ -375,7 +424,7 @@ static void usb_data(uint64_t now, uint64_t hz) {
         usb.out_from = (usb.out_from + 1u) % OUT_ROOM;
     }
     usb_fifo_write(FIFO0 + 0x10u * DATA_EP, packet, bytes);
-    USB_WRITE(TXCSR0, (csr & ~TX_SENTSTALL) | TX_TXPKTRDY);
+    usb_hand_over(TXCSR0, (csr & ~TX_SENTSTALL) | TX_TXPKTRDY);
 }
 
 static void usb_notice(void) {
@@ -385,7 +434,7 @@ static void usb_notice(void) {
     if (csr & (TX_FIFOFULL | TX_TXPKTRDY)) return;
     usb.notices--;
     usb_fifo_write(FIFO0 + 0x10u * NET_NOTICE_EP, text[usb.notices], usb.notices ? 8u : 16u);
-    USB_WRITE(usb_csr(0x80u | NET_NOTICE_EP), (csr & ~TX_SENTSTALL) | TX_TXPKTRDY);
+    usb_hand_over(usb_csr(0x80u | NET_NOTICE_EP), (csr & ~TX_SENTSTALL) | TX_TXPKTRDY);
 }
 
 /* One packet of a frame each way; whether something moved. The rings are Device memory, so words only. */
@@ -406,7 +455,7 @@ static uint32_t usb_net_step(void) {
             uint32_t at = 0;
             for (; at + 4u <= bytes; at += 4u) USB_WRITE(fifo, *(volatile uint32_t *)(from + at));
             for (; at < bytes; at++) USB_WRITE8(fifo, *(volatile uint8_t *)(from + at));
-            USB_WRITE(tx, (csr & ~TX_SENTSTALL) | TX_TXPKTRDY);
+            usb_hand_over(tx, (csr & ~TX_SENTSTALL) | TX_TXPKTRDY);
             usb.sent += bytes;
             if (bytes < size) { /* a short packet, also an empty one, ends the frame */
                 usb.sending = 0;
@@ -424,7 +473,7 @@ static uint32_t usb_net_step(void) {
             const uint32_t word = USB_READ(fifo);
             if (8u + usb.received + at + 4u <= NET_SLOT_BYTES) *(volatile uint32_t *)(to + 8u + usb.received + at) = word;
         }
-        USB_WRITE(rx, (csr & ~RX_SENTSTALL) | RX_RXPKTRDY);
+        usb_hand_over(rx, (csr & ~RX_SENTSTALL) | RX_RXPKTRDY);
         if (usb.received + bytes <= NET_FRAME_MAX) usb.received += bytes;
         else usb.receive_too_long = 1;
         if (bytes < size) {
@@ -449,8 +498,8 @@ static void usb_net(uint64_t hz) {
         return;
     }
     if (usb.notices) usb_notice();
-    for (uint64_t start = USB_NOW(), last = start, t = start; t - start < hz / 2000u && t - last < hz / 50000u; t = USB_NOW())
-        if (usb_net_step()) last = t;
+    for (uint64_t start = USB_NOW(), last = start, t = start; t - start < hz / 1000u && t - last < hz / 50000u; t = USB_NOW())
+        if (usb_net_step()) last = USB_NOW();
 }
 
 /* Off the bus, with the controller's device part as after a reset. usb_poll() connects it again, after a time in which
@@ -496,8 +545,23 @@ static void usb_poll(uint64_t now, uint64_t hz) {
     if (happened) USB_WRITE(COMMON_INTR, happened);
     if (happened & BUS_RESET) {
         usb.resets++;
+        usb_event('R', happened, USB_READ(DEVICE_CONF));
         usb_forget();
     }
+#ifdef USB_CYCLES /* a test: off the bus and on again, that many times */
+    static uint32_t cycles;
+    static uint64_t on_since;
+    if (!usb.net_on || usb.notices) on_since = now;
+    else if (cycles < USB_CYCLES && now - on_since > hz / 5u) {
+        cycles++;
+        usb_forget();
+        usb_start(now, hz);
+        return;
+    }
+#endif
+#ifdef USB_TRACE
+    usb_trace_check(now, hz);
+#endif
     const uint32_t setups = usb.setups;
     usb_control(now);
     for (uint64_t end = now + hz / 500u; (usb.state || usb.setups != setups) && USB_NOW() < end;) usb_control(now);

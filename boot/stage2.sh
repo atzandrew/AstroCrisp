@@ -14,6 +14,11 @@ for n in 1 2 3 4 5 6 7; do echo 1 > /sys/devices/system/cpu/cpu$n/online; done
 echo "  online: $(cat /sys/devices/system/cpu/online)"
 # Only until the reset: keep the watchdog on for as long as systemd shuts things down.
 busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager KExecWatchdogUSec t 30000000
+# The panel stays on for the EL2 stub's console (linux/keep_display.c)
+if [ -e "$here/keep_display.ko" ]; then
+    insmod "$here/keep_display.ko" || echo "the display will be off"
+    echo 0 > /sys/class/graphics/fb0/blank || true
+fi
 sync
 echo "kexec now"
 systemctl kexec

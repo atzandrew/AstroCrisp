@@ -1,0 +1,182 @@
+/* macOS's console as text on the Astro's panel, drawn by the EL2 stub: from the kernel's first line to a panic.
+ *
+ * Linux leaves the display on (linux/keep_display.c). The panel has a memory of its own and shows a new picture only when
+ * it is sent one: OVL0 reads FB_PA, and the picture goes over RDMA0 and DSI0. The registers and their values are those of
+ * the astro-linux618 kernel at work (mtk_disp_ovl.c, mtk_dsi_ddp_trigger()).
+ *
+ * The text is in landscape: its top is the panel's right edge. After DARK_SECONDS without anything new the picture is
+ * black, as this is an OLED. Drawing takes a millisecond at a time, as macOS stands still meanwhile. */
+#ifndef ASTRO_SCREEN_H
+#define ASTRO_SCREEN_H
+#include "font.h"
+
+#define PANEL_W 1080u
+#define PANEL_H 2340u
+#define PITCH (PANEL_W * 4u)
+#define COLUMNS (PANEL_H / 16u)
+#define ROWS (PANEL_W / 32u)
+#define TOP ((PANEL_W - ROWS * 32u) / 2u)
+#define LEFT ((PANEL_H - COLUMNS * 16u) / 2u)
+#define INK 0xFFB8C4B8u
+#define PAPER 0xFF000000u
+#define DARK_SECONDS 60u
+
+static struct {
+    uint8_t text[ROWS][COLUMNS], shown[ROWS][COLUMNS]; /* the screen's first line is text[top] */
+    uint8_t dirty[ROWS];
+    uint32_t top, x, y, escape; /* escape: 1 after ESC, 2 in a sequence that starts with ESC [ */
+    uint32_t on, dark, send;
+    uint32_t frames, late, done; /* pictures sent; the panel link was still busy; the one before had arrived */
+    uint64_t changed, drawn, sent;
+} screen;
+
+#ifdef DISPLAY
+#define DISP(at) (*(volatile uint32_t *)(uintptr_t)(at))
+enum { SPM_STATUS = 0x1000616C, SPM_STATUS_2 = 0x10006170, SPM_DISPLAY = 1 << 20, MUTEX_EN = 0x14001020, LARB0_MMU = 0x14003380,
+       LARB1_MMU = 0x14004380, OVL0 = 0x14005000, OVL0_2L = 0x14006000, DSI_START = 0x14010000, DSI_STATUS = 0x1401000C,
+       DSI_MODE = 0x14010014, DSI_CMDQ_SIZE = 0x14010060, DSI_CMDQ = 0x14010200 };
+#define DSI_BUSY (1u << 31)
+#define DSI_CMD_DONE 2u
+
+static uint32_t display_start(void) {
+    const uint32_t power = DISP(SPM_STATUS) & DISP(SPM_STATUS_2);
+    log_puts("[EL2] display;");
+    log_value("power", power);
+    if (!(power & SPM_DISPLAY)) { /* a read from a part without power could hang the bus */
+        log_puts(" off\n");
+        return 0;
+    }
+    log_value("ovl0", DISP(OVL0 + 0x2C));
+    log_value("path", DISP(OVL0 + 0x24));
+    log_value("mutex", DISP(0x14001030));
+    log_value("dsi_mode", DISP(DSI_MODE));
+    log_value("dsi_status", DISP(DSI_STATUS));
+    log_value("dsi_control", DISP(0x14010018));
+    log_puts("\n");
+    for (uint32_t i = 0; i < 8u; i++) { /* addresses are physical ones from now on: Linux's tables are gone */
+        DISP(LARB0_MMU + 4u * i) &= ~1u;
+        DISP(LARB1_MMU + 4u * i) &= ~1u;
+    }
+    DISP(OVL0_2L + 0x2C) = 0;
+    DISP(OVL0 + 0x24) &= ~0xF0u;              /* not compressed */
+    DISP(OVL0 + 0x28) = 0xFF000000u;          /* black where there is no layer */
+    DISP(OVL0 + 0x30) = 0x21FF;               /* layer 0: 8 bits each of blue, green, red and alpha in memory */
+    DISP(OVL0 + 0x38) = PANEL_H << 16 | PANEL_W;
+    DISP(OVL0 + 0x3C) = 0;
+    DISP(OVL0 + 0x44) = PITCH;
+    DISP(OVL0 + 0xF40) = (uint32_t)FB_PA;
+    DISP(OVL0 + 0xC0) = 1;
+    return 1;
+}
+
+/* One picture. It takes about 16 ms and nobody waits for it. */
+static uint32_t display_send(uint64_t now, uint64_t hz) {
+    if (DISP(DSI_STATUS) & DSI_BUSY) {
+        if (now - screen.sent < hz / 4u) return 0;
+        screen.late++;
+    }
+    screen.done += (DISP(DSI_STATUS) & DSI_CMD_DONE) != 0;
+    DISP(OVL0 + 0x2C) = !screen.dark;
+    DISP(MUTEX_EN) = 0;
+    DISP(MUTEX_EN) = 1;
+    DISP(DSI_CMDQ) = 0x002C3909u; /* DCS write_memory_start, with the picture */
+    DISP(DSI_CMDQ_SIZE) = (DISP(DSI_CMDQ_SIZE) & ~0xFFu) | 1u;
+    DISP(DSI_STATUS) = ~DSI_CMD_DONE;
+    DISP(DSI_START) = 0;
+    DISP(DSI_START) = 1;
+    return 1;
+}
+#else
+static uint32_t display_start(void) { return 1; }
+static uint32_t display_send(uint64_t now, uint64_t hz) { (void)now, (void)hz; return 1; }
+#endif
+
+static void screen_cell(uint32_t row, uint32_t column, uint8_t c) {
+    const uint16_t *const glyph = font[c - 32u];
+    uintptr_t line = FB_PA + (uintptr_t)(LEFT + column * 16u) * PITCH + (PANEL_W - TOP - (row + 1u) * 32u) * 4u;
+    for (uint32_t bit = 0x8000u; bit; bit >>= 1, line += PITCH) {
+        volatile uint64_t *to = (volatile uint64_t *)line;
+        for (uint32_t y = 32; y; y -= 2u)
+            *to++ = (glyph[y - 1u] & bit ? INK : PAPER) | (uint64_t)(glyph[y - 2u] & bit ? INK : PAPER) << 32;
+    }
+}
+
+static void screen_start(uint64_t now) {
+    for (uint32_t row = 0; row < ROWS; row++)
+        for (uint32_t i = 0; i < COLUMNS; i++) screen.text[row][i] = screen.shown[row][i] = ' ';
+    screen.on = display_start();
+    if (!screen.on) return;
+    for (uintptr_t at = FB_PA; at < FB_PA + PANEL_H * PITCH; at += 8u) *(volatile uint64_t *)at = (uint64_t)PAPER << 32 | PAPER;
+    screen.send = 1;
+    screen.changed = now;
+}
+
+static void screen_putc(uint8_t c, uint64_t now) {
+    if (screen.escape) { /* colours and the like: left out */
+        if (screen.escape == 1u) screen.escape = c == '[' ? 2u : 0;
+        else if (c >= 0x40u && c < 0x7Fu) screen.escape = 0;
+        return;
+    }
+    switch (c) {
+    case 0x1B: screen.escape = 1; return;
+    case '\r': screen.x = 0; return;
+    case '\b': screen.x -= screen.x != 0; return;
+    case '\t': screen.x = (screen.x + 8u) & ~7u; return;
+    case '\n': break;
+    default:
+        if (c < 32u || c > 126u) return;
+        if (screen.x < COLUMNS) {
+            screen.text[(screen.top + screen.y) % ROWS][screen.x++] = c;
+            screen.dirty[screen.y] = 1;
+            screen.changed = now;
+            return;
+        }
+        screen.x = 0;
+    }
+    if (screen.y + 1u < ROWS) screen.y++;
+    else {
+        for (uint32_t i = 0; i < COLUMNS; i++) screen.text[screen.top][i] = ' ';
+        screen.top = (screen.top + 1u) % ROWS;
+        for (uint32_t i = 0; i < ROWS; i++) screen.dirty[i] = 1;
+    }
+    screen.changed = now;
+    if (c != '\n') screen_putc(c, now);
+}
+
+/* To be called often. Draws what is new, for a millisecond in five at most, and sends 20 pictures per second at most */
+static void screen_poll(uint64_t now, uint64_t hz) {
+    if (!screen.on) return;
+    if (now - screen.drawn >= hz / 200u) {
+        for (uint32_t row = 0; row < ROWS; row++) {
+            if (!screen.dirty[row]) continue;
+            uint32_t column = 0;
+            for (; column < COLUMNS; column++) {
+                const uint8_t c = screen.text[(screen.top + row) % ROWS][column];
+                if (c == screen.shown[row][column]) continue;
+                screen_cell(row, column, c);
+                screen.shown[row][column] = c;
+                screen.send = 1;
+                if (ticks() - now > hz / 1000u) goto enough;
+            }
+            screen.dirty[row] = 0;
+        }
+    enough:
+        screen.drawn = ticks();
+    }
+    const uint32_t dark = now - screen.changed > hz * DARK_SECONDS && now > screen.changed;
+    if (dark != screen.dark) screen.dark = dark, screen.send = 1;
+    if (!screen.send || now - screen.sent < hz / 20u) return;
+    __asm__ volatile("dsb sy");
+    if (!display_send(now, hz)) return;
+    screen.send = 0;
+    screen.frames++;
+    screen.sent = now;
+}
+
+/* Before a reset or after a stop: all of it, and time to look at it */
+static void screen_finish(uint32_t seconds) {
+    const uint64_t hz = READ(cntfrq_el0), end = ticks() + hz * seconds;
+    if (!screen.on) return;
+    while (ticks() < end) screen_poll(ticks(), hz);
+}
+#endif

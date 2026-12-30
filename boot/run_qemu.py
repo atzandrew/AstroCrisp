@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 import pack
@@ -57,6 +58,21 @@ def read_log(zone: bytes) -> bytes:
         return b""
     data = zone[12:12 + size]
     return data[start:] + data[:start]
+
+
+def save_picture(pixels: bytes, to: Path) -> None:
+    """What the panel would show, turned to landscape, as PNG"""
+    width, height = 1080, 2340
+    red, green, blue = pixels[2::4], pixels[1::4], pixels[0::4]
+    rows = bytearray()
+    for y in range(width):  # the panel's right edge is the top
+        line = bytearray(3 * height)
+        for channel, values in enumerate((red, green, blue)):
+            line[channel::3] = values[width - 1 - y::width]
+        rows += b"\0" + line
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    to.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", height, width, 8, 2, 0, 0, 0))
+                   + chunk(b"IDAT", zlib.compress(bytes(rows), 1)) + chunk(b"IEND", b""))
 
 
 def where(monitor: Monitor) -> None:
@@ -138,6 +154,10 @@ def main() -> int:
                     log = read_log(monitor.memory(pack.LOG_PA, pack.LOG_BYTES, work / "log"))
                     explain(monitor, log)
                     break
+            try:
+                save_picture(monitor.memory(pack.FB_PA, pack.FB_BYTES, work / "picture"), args.log.with_suffix(".png"))
+            except (RuntimeError, OSError):
+                print("no picture")
         finally:
             qemu.terminate()
             qemu.wait(10)

@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -40,6 +40,7 @@ CONFIG_PA, CONFIG_BYTES = 0x7C00_0000, 0x10_0000  # the message address is its l
 # clock, whose seconds the EL2 stub counts. Without a clock the kernel waits a minute for one, longer than the watchdog.
 UART_PA, CLOCK_PA, RAM_DEVICES = CONFIG_PA + 0x1_0000, CONFIG_PA + 0x2_0000, (CONFIG_PA + 0x1_0000, 0x2_0000)
 NET_PA, NET_BYTES = CONFIG_PA + 0x4_0000, 0x2_4000  # the rings of net.h, for the driver in kext/
+FB_PA, FB_BYTES = 0x7000_0000, 1080 * 2340 * 4  # reserved in Linux, too, and outside of macOS's memory
 PHYS_BASE, MEM_END = 0x1_40F0_4000, 0x2_3FFF_C000
 MEM_SIZE = MEM_END - PHYS_BASE
 TC_PA = PHYS_BASE
@@ -67,10 +68,12 @@ class Machine:
     gicr: tuple[int, int]
     watchdog: int
     usb: int | None = None  # MTU3 in device mode, for the console
+    usb_cycles: int = 0
+    display: bool = False   # the panel; else the picture is only in memory
 
 
 MACHINES = {
-    "astro": Machine((0x0C00_0000, 0x1400_0000), (0x0C00_0000, 0x1_0000), (0x0C04_0000, 0x10_0000), 0x1000_7000, 0x1120_0000),
+    "astro": Machine((0x0C00_0000, 0x1400_0000), (0x0C00_0000, 0x1_0000), (0x0C04_0000, 0x10_0000), 0x1000_7000, 0x1120_0000, display=True),
     # The watchdog is a page of RAM, which run_qemu.py reads.
     "qemu": Machine((0x0800_0000, 0x3800_0000), (0x0800_0000, 0x1_0000), (0x080A_0000, 0x10_0000), 0x7840_0000),
 }
@@ -226,7 +229,7 @@ def boot_args(tree_bytes: int, ramdisk_bytes: int, extra: str) -> bytes:
 def build(name: str, sources: list[Path], work: Path, machine: Machine, *flags: str) -> tuple[bytes, dict[str, int]]:
     elf, binary = work / f"{name}.elf", work / f"{name}.bin"
     run(tool("gcc"), *CFLAGS, f"-I{HERE}", f"-DWDT_BASE={machine.watchdog:#x}ULL", f"-DLOG_PA={LOG_PA:#x}ULL",
-        f"-DLOG_BYTES={LOG_BYTES:#x}u", f"-DGICD_PA={machine.gicd[0]:#x}ULL", f"-DGICR_PA={machine.gicr[0]:#x}ULL", f"-DNET_PA={NET_PA:#x}ULL", *flags, *sources, "-o", elf)
+        f"-DLOG_BYTES={LOG_BYTES:#x}u", f"-DGICD_PA={machine.gicd[0]:#x}ULL", f"-DGICR_PA={machine.gicr[0]:#x}ULL", f"-DNET_PA={NET_PA:#x}ULL", f"-DFB_PA={FB_PA:#x}ULL", *flags, *sources, "-o", elf)
     if "R_AARCH64" in run(tool("readelf"), "-rW", elf):
         raise PackError(f"{name} has relocations, and nobody applies them")
     drop = [f"--remove-section={s}" for s in (".dynamic", ".rela.dyn", ".got", ".got.plt")]
@@ -243,7 +246,7 @@ def build_el2(machine: Machine, entry: int, script: tuple[str, ...], feed_second
     quoted = '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("?", "\\?") + '"'
     el2, symbols = build("el2", [CHIP / "rk3588_el2.S", HERE / "el2.c"], work, machine, "-static", "-Wl,-T", str(CHIP / "rk3588_el2.ld"),
                          f"-Wl,--defsym=el2_pa={EL2_PA:#x}", f"-DKERNEL_ENTRY_PA={entry:#x}", f"-DBOOT_ARGS_PA={BA_PA:#x}", f"-DCLOCK_PA={CLOCK_PA:#x}ULL",
-                         f"-DFEED_SECONDS={feed_seconds}", f"-DSCRIPT={quoted}", *([f"-DUSB_PA={machine.usb:#x}ULL"] if machine.usb else []))
+                         f"-DFEED_SECONDS={feed_seconds}", f"-DSCRIPT={quoted}", *([f"-DUSB_PA={machine.usb:#x}ULL"] if machine.usb else []), *([f"-DUSB_CYCLES={machine.usb_cycles}u", "-DUSB_TRACE"] if machine.usb_cycles else []), *(["-DDISPLAY"] if machine.display else []))
     if symbols["__bss_end"] > EL2_PA + EL2_BYTES:
         raise PackError("the EL2 stub is too large")
     return el2 + bytes(EL2_BYTES - len(el2)), quoted
@@ -306,8 +309,10 @@ def main() -> int:
     ap.add_argument("--probe", action="store_true", help="the test program of stage 2 instead of macOS; needs no Apple files")
     ap.add_argument("--feed-seconds", type=int,
                     help=f"how long the watchdog is fed; the board resets up to 31 s later (default: {FEED_SECONDS}, --probe {PROBE_SECONDS})")
+    ap.add_argument("--usb-cycles", type=int, default=0, help="a test: leave the USB cable and come back this many times")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
+    machine = replace(MACHINES[args.machine], usb_cycles=args.usb_cycles)
     out = args.out or HERE.parent / f"build/boot/{'probe' if args.probe else 'astrocrisp'}-{args.machine}.img"
     head = subprocess.run(["git", "-C", MALUM, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     if head != MALUM_COMMIT:
@@ -316,7 +321,7 @@ def main() -> int:
                                            "work/ramdisk_gpt.raw", "macos27-rootfs/141-12288-179.dmg.trustcache")]
     try:
         with tempfile.TemporaryDirectory() as work:
-            image = make_probe(MACHINES[args.machine], args.feed_seconds or PROBE_SECONDS, Path(work)) if args.probe else make_image(MACHINES[args.machine], *(f.read_bytes() for f in files), args.extra_args,
+            image = make_probe(machine, args.feed_seconds or PROBE_SECONDS, Path(work)) if args.probe else make_image(machine, *(f.read_bytes() for f in files), args.extra_args,
                                tuple(args.script or SCRIPT), args.feed_seconds or FEED_SECONDS, Path(work))
     except (OSError, ValueError) as error:
         raise SystemExit(f"pack.py: {error}") from None

@@ -195,7 +195,7 @@ void worker(void *) {
         kpi_IOSleep(1u);
     int enable = 0;
     if (kpi_PE_parse_boot_argn("astro_ip", &enable, sizeof(enable)) && enable == 1) set_address();
-    /* Without this macOS puts the wake-ups of several threads together, and 1 ms becomes 5 */
+    /* So that other work does not keep frames waiting */
     if (const int error = make_current_thread_realtime(1000u, 500u)) klog("[ASTRO-NET] not real-time: %d\n", error);
     bool link = false;
     for (;;) {

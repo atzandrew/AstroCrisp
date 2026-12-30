@@ -34,8 +34,10 @@ static uint32_t take(const uint8_t *from, uint32_t *at, uint32_t size) {
     return v;
 }
 
+static int late; /* a SETUP comes right after the driver has read EPISR, with the flag that the transfer before it has ended */
 static uint32_t model_read(uint32_t at) {
     CHECK(!(at & 3) && at < sizeof(plain));
+    if (late && at == EP0CSR) late = 0, plain[EPISR / 4] |= SETUPEND, plain[EP0CSR / 4] |= EP0_SETUPPKTRDY;
     if (at == FIFO0) return take(ep0_out, &ep0_out_at, ep0_out_size);
     if (at == FIFO0 + 0x10) return take(bulk_out, &bulk_out_at, bulk_out_size);
     if (at == FIFO0 + 0x30) return take(net_out, &net_out_at, net_out_size);
@@ -58,8 +60,10 @@ static void model_write(uint32_t at, uint32_t v, uint32_t bytes) {
         const uint32_t clear = EP0_RXPKTRDY | EP0_SETUPPKTRDY | EP0_SENTSTALL;
         if (v & EP0_DATAEND) ended++;
         if (v & EP0_SENDSTALL) stalled++;
-        *r = ((*r & clear) & ~(v & clear)) | (v & ~clear & ~EP0_DATAEND & ~EP0_SENDSTALL);
-        if (v & EP0_TXPKTRDY) *r |= EP0_FIFOFULL;
+        *r = ((*r & clear) & ~(v & clear)) | (*r & EP0_FIFOFULL) | (v & ~clear & ~EP0_DATAEND & ~EP0_SENDSTALL & ~EP0_FIFOFULL);
+        /* As on the Astro: TXPKTRDY reads 0 at once, and FIFOFULL is there until the computer has taken the packet */
+        if (v & EP0_TXPKTRDY) *r = (*r & ~EP0_TXPKTRDY) | EP0_FIFOFULL;
+        if (v & EP0_DATAEND) CHECK(!(*r & EP0_FIFOFULL));
         return;
     }
     if (at == RXCSR0) { *r = ((*r & RX_RXPKTRDY) & ~v) | (v & ~RX_RXPKTRDY); return; }
@@ -74,11 +78,11 @@ static int control(uint8_t type, uint8_t request, uint16_t value, uint16_t index
     memcpy(ep0_out, s, 8);
     ep0_out_at = 0, ep0_out_size = 8, answer_size = 0;
     const uint32_t stalls = stalled, ends = ended;
-    plain[EP0CSR / 4] |= EP0_SETUPPKTRDY;
+    if (!late) plain[EP0CSR / 4] |= EP0_SETUPPKTRDY;
     for (int i = 0; i < 100; i++) {
         usb_poll(model_now += 1000, HZ);
         if (stalled != stalls) { plain[EP0CSR / 4] &= ~EP0_SETUPPKTRDY; plain[EP0CSR / 4] |= EP0_SENTSTALL; usb_poll(model_now, HZ); CHECK(!usb.state); return 0; }
-        if (plain[EP0CSR / 4] & EP0_TXPKTRDY) {
+        if (plain[EP0CSR / 4] & EP0_FIFOFULL) {
             CHECK(answer_size + ep0_in_size <= length);
             memcpy(answer + answer_size, ep0_in, ep0_in_size);
             answer_size += ep0_in_size;
@@ -265,6 +269,10 @@ int main(void) {
         CHECK(control(2, 3, 0, 0x81, 0, 0) && control(0x82, 0, 0, 0x81, 2, 0) && answer[0] == 1);
         CHECK(control(2, 1, 0, 0x81, 0, 0) && control(0x82, 0, 0, 0x81, 2, 0) && answer[0] == 0);
         ethernet(size);
+        late = 1;
+        CHECK(control(0x80, 6, 0x200, 0, 255, 0) && answer_size == 154);
+        late = 1;
+        CHECK(control(0x80, 6, 0x302, 0x409, 255, 0) && answer_size == 50);
         /* The computer gives up in the middle and starts again */
         const uint8_t s[8] = {0x80, 6, 0, 2, 0, 0, 154, 0};
         memcpy(ep0_out, s, 8), ep0_out_at = 0, ep0_out_size = 8;

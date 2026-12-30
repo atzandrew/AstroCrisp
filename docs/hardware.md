@@ -31,7 +31,7 @@ port uses. "Notes" are the documents in astro-linux618.
 | GPU | Mali-G57 at `0x13000000` | |
 | Private interrupts | 16-21, 24 and 31 are always asserted, all level-triggered | stage 2 log |
 | USB | MTU3 at `0x11201000` with an xHCI host at `0x11200000` | Linux: `mtu3`, `xhci-mtk`, USB 3 root hub |
-| Display | SH8802B AMOLED, 1080x2340, DSI **command mode** | Pixels written to memory do not appear until a frame is sent |
+| Display | SH8802B AMOLED, 1080x2340, DSI **command mode** | Pixels written to memory do not appear until a frame is sent. Path: OVL0, OVL0_2L, RDMA0, ..., DSI0 (`boot/screen.h`) |
 
 ## Memory
 

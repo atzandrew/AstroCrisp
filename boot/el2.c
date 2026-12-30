@@ -8,9 +8,12 @@
  * - Each such call feeds the watchdog, for FEED_SECONDS. The kernel asks for input all the time, so this stops when the
  *   kernel hangs, and a good run ends by itself, too. A key typed over USB gives it TYPED_SECONDS more,
  *   and a break on that serial port resets the board at once.
+ * - The console is on the panel, too (screen.h).
  * - The console is a serial port on the USB cable, too, and macOS's en0 is an Ethernet adapter there (usb.h, net.h).
  *
  * The MMU is off here, so all memory is Device memory: no unaligned access and no atomics. */
+static void also(char c);
+#define LOG_COPY(c) also(c)
 #include "log.h"
 
 #define TAG "[EL2] "
@@ -74,6 +77,16 @@ static uint64_t ticks(void) {
 #include "net_test.h"
 #endif
 
+#include "screen.h"
+
+static void also(char c) {
+    screen_putc((uint8_t)c, ticks());
+#ifdef USB_PA
+    if (c == '\n') usb_putc('\r');
+    usb_putc(c);
+#endif
+}
+
 static uint32_t g_polls;
 
 static void log_since_start(const char *what) {
@@ -83,12 +96,27 @@ static void log_since_start(const char *what) {
     log_value("ms", (ticks() - g_started) * 1000u / hz);
     log_value("longest_ms_without_food", g_longest * 1000u / hz);
     log_value("calls_for_input", g_polls);
+    log_value("pictures", screen.frames);
+    log_value("pictures_late", screen.late);
+    log_value("pictures_done", screen.done);
+#ifdef DISPLAY
+    if (screen.on) log_value("dsi", DISP(DSI_STATUS));
+#endif
 #ifdef USB_PA
     log_value("usb_setups", usb.setups);
     log_value("usb_resets", usb.resets);
+    log_value("usb_ends", usb.ends);
+    log_value("usb_ends_in_transfer", usb.ends_in_transfer);
+    log_value("usb_overtaken", usb.overtaken);
     log_value("usb_configured", usb.configured);
     log_value("frames_to_computer", usb.frames_out);
     log_value("frames_to_macos", usb.frames_in);
+    log_value("net_on", usb.net_on);
+    log_value("out_put", NET_AREA->to_host.put);
+    log_value("out_get", NET_AREA->to_host.get);
+    log_value("in_put", NET_AREA->from_host.put);
+    log_value("in_get", NET_AREA->from_host.get);
+    log_value("in_dropped", NET_AREA->from_host.dropped);
 #else
     log_value("arp_asked", far.asked);
     log_value("pings", far.sent);
@@ -124,6 +152,7 @@ static void feed(void) {
 
 static uint64_t console(uint32_t function, uint64_t value) {
     feed();
+    screen_poll(ticks(), READ(cntfrq_el0));
 #ifdef USB_PA
     usb_poll(ticks(), READ(cntfrq_el0));
     if (usb.broken) {
@@ -138,9 +167,6 @@ static uint64_t console(uint32_t function, uint64_t value) {
     case CONSOLE_SEND: {
         const char c = (char)value;
         log_putc(c);
-#ifdef USB_PA
-        usb_putc(c);
-#endif
         g_matched = c == g_prompt[g_matched] ? g_matched + 1u : c == g_prompt[0];
         if (g_prompt[g_matched]) return value;
         g_matched = 0;
@@ -220,6 +246,7 @@ static uint64_t answer(const uint64_t *x, uint64_t pc) {
     case PSCI_SYSTEM_OFF: /* the Astro's firmware does not switch off properly */
     case PSCI_SYSTEM_RESET:
         log_since_start(function == PSCI_SYSTEM_OFF ? "off: a reset instead;" : "restart;");
+        screen_finish(2);
         g_hungry = 1; /* if the firmware comes back, the watchdog does it */
         return firmware(PSCI_SYSTEM_RESET);
     case WHICH_HYPERVISOR:
@@ -243,6 +270,7 @@ void el2_from_el1(struct regs *r) {
 #else
             far_poll(ticks(), READ(cntfrq_el0));
 #endif
+            screen_poll(ticks(), READ(cntfrq_el0));
             return;
         }
         if ((iss & 0xffffu) >= CONSOLE_SEND && (iss & 0xffffu) <= CONSOLE_RECEIVE) r->x[0] = console(iss & 0xffffu, r->x[0]);
@@ -266,6 +294,7 @@ void el2_from_el1(struct regs *r) {
 void el2_not_expected(const struct regs *r) {
     line("stopped by an exception", "esr", READ(esr_el2), "elr", READ(elr_el2), "far", READ(far_el2));
     line("registers", "spsr", READ(spsr_el2), "x0", r->x[0], "x30", r->x[30]);
+    screen_finish(20);
     for (;;) __asm__ volatile("wfe");
 }
 
@@ -307,6 +336,8 @@ void el2_main(void) {
     log_puts("\n");
     usb_start(ticks(), READ(cntfrq_el0));
 #endif
+
+    screen_start(ticks());
 
     WRITE(hcr_el2, HCR_RW | HCR_TIDCP | HCR_TSC);
     WRITE(vttbr_el2, 0);

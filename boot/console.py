@@ -23,7 +23,10 @@ def main() -> int:
     port = os.open(PORT, os.O_RDWR | os.O_NOCTTY)
     tty.setraw(port)
     if sys.argv[1:] == ["--reset"]:
-        termios.tcsendbreak(port, 0)
+        try:
+            termios.tcsendbreak(port, 0)
+        except termios.error:
+            pass  # the board is gone before the break has ended
         return 0
     log = open(sys.argv[2], "ab", buffering=0) if len(sys.argv) > 2 else None
     keys, screen = sys.stdin.fileno(), sys.stdout.fileno()
