@@ -3,7 +3,8 @@
 An attempt to run macOS (desktop macOS, not iOS or iPadOS) on the bare metal of the Planet Computers
 Astro Slide 5G, which has a MediaTek Dimensity 800 (MT6873).
 
-**Status (2026-12-30): macOS 27.2.1 reaches its root shell in QEMU on a computer. Nothing has run on the Astro yet.**
+**Status (2026-12-30): the Astro's boot image starts macOS 27.2.1 to its root shell in QEMU, on a virtual machine set up
+like the Astro. Nothing has run on the Astro itself yet.**
 Apple's desktop shaders compile for the Astro's GPU, but have not run on it.
 
 It builds on [Project Malum](https://github.com/Cam396/ProjectMalum) (MIT), which runs macOS 27.2.1 on the
@@ -15,6 +16,7 @@ boards, which pair A76 and A55 cores as the Astro does. Those ports are our temp
 | [docs/first-boot-plan.md](docs/first-boot-plan.md) | How to get from nothing to a macOS shell, in stages |
 | [docs/gpu-plan.md](docs/gpu-plan.md) | Graphics: what can be reused, the steps, results so far |
 | [docs/hardware.md](docs/hardware.md) | Addresses, memory map and firmware behaviour, with sources |
+| [boot/](boot/README.md) | The loader, the EL2 stub, and the script that makes the boot image |
 | [gpu/shader-check](gpu/shader-check/README.md) | Compiles Apple's shaders for the Mali-G57 on Linux |
 | [AGENTS.md](AGENTS.md) | Rules for working in this repo |
 

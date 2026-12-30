@@ -1,0 +1,231 @@
+/* What stays at EL2 under macOS on one core of the Astro. After Malum's rk3588_el2.c (MIT, LICENSE.malum), whose
+ * rk3588_el2.S has the way in and the vectors.
+ *
+ * As there: the timer, the interrupt controller and the counters belong to EL1, PSCI goes to the firmware, and the calls
+ * of Apple's kernel and of Malum's EL1 shim get answers. New here:
+ * - The kernel's five serial port functions are calls to here (pack.py). Output goes to the log in RAM. Input comes from
+ *   a script, one line for each prompt of the shell.
+ * - Each such call feeds the watchdog, for FEED_SECONDS. The kernel asks for input all the time, so this stops when the
+ *   kernel hangs, and a good run ends by itself, too.
+ *
+ * The MMU is off here, so all memory is Device memory: no unaligned access and no atomics. */
+#include "log.h"
+
+#define TAG "[EL2] "
+#define STR_(x) #x
+#define STR(x) STR_(x)
+#define READ(name) ({ uint64_t v_; __asm__ volatile("mrs %0, " STR(name) : "=r"(v_)); v_; })
+#define WRITE(name, value) __asm__ volatile("msr " STR(name) ", %0" ::"r"((uint64_t)(value)))
+
+#define ICC_SRE_EL2 S3_4_C12_C9_5
+#define ICC_IGRPEN1_EL1 S3_0_C12_C12_7
+#define ICH_HCR_EL2 S3_4_C12_C11_0
+#define HCR_TSC (1ULL << 19)     /* SMC from EL1 comes here */
+#define HCR_TIDCP (1ULL << 20)   /* and so do registers that are not Arm's: Apple's own */
+#define HCR_RW (1ULL << 31)      /* EL1 is 64-bit */
+#define ICH_HCR_TALL0 (1u << 11) /* the GIC's registers for Group 0, which is Secure here */
+
+#define PSCI_VERSION 0x84000000u
+#define PSCI_SYSTEM_OFF 0x84000008u
+#define PSCI_SYSTEM_RESET 0x84000009u
+#define PSCI_FEATURES 0x8400000au
+#define WHICH_HYPERVISOR 0x8300ff01u
+#define NOT_SUPPORTED (~0ULL)
+#define SHIM_UNHANDLED 0x77770001u
+#define SHIM_REWROTE 0x77770002u
+#define SHIM_NOTE 0x77770003u
+#define SHIM_RELAYS 0x77770007u
+#define SHIM_RELAY_SET 0x77770008u
+
+/* The immediate of the HVC instructions that pack.py puts into the serial port functions */
+enum { CONSOLE_SEND = 0xA1, CONSOLE_HAS_INPUT = 0xA2, CONSOLE_RECEIVE = 0xA3 };
+
+struct regs {
+    uint64_t x[31];
+};
+void el2_main(void);
+void el2_from_el1(struct regs *r);
+void el2_not_expected(const struct regs *r) __attribute__((noreturn));
+
+static const char g_script[] = SCRIPT; /* lines end in \r, as from a keyboard */
+static const char g_prompt[] = "root# ";
+static uint32_t g_at, g_matched, g_line_open, g_done;
+static uint64_t g_feed_until, g_started, g_fed_at, g_longest;
+static uint32_t g_hungry;
+
+static uint64_t now(void) {
+    __asm__ volatile("isb");
+    return READ(cntpct_el0);
+}
+
+static void log_since_start(const char *what) {
+    const uint64_t hz = READ(cntfrq_el0);
+    log_puts(TAG);
+    log_puts(what);
+    log_value("ms", (now() - g_started) * 1000u / hz);
+    log_value("longest_ms_without_food", g_longest * 1000u / hz);
+    log_puts("\n");
+}
+
+/* The seconds register of the clock that pack.py describes. The kernel reads it once in a while, never right after a
+ * long time without a call to here. */
+static void tick(void) {
+    static uint64_t next;
+    const uint64_t t = now(), second = READ(cntfrq_el0);
+    if (!next) next = g_started + second;
+    for (; t >= next; next += second) ++*(volatile uint32_t *)(uintptr_t)CLOCK_PA;
+}
+
+static void feed(void) {
+    tick();
+    if (g_hungry) return;
+    const uint64_t t = now();
+    if (t - g_fed_at > g_longest) g_longest = t - g_fed_at;
+    g_fed_at = t;
+    if (t < g_feed_until) {
+        watchdog_feed();
+        return;
+    }
+    g_hungry = 1;
+    log_since_start("\n" TAG "time is up, the watchdog gets no more food;");
+}
+
+static uint64_t console(uint32_t function, uint64_t value) {
+    feed();
+    switch (function) {
+    case CONSOLE_SEND: {
+        const char c = (char)value;
+        log_putc(c);
+        g_matched = c == g_prompt[g_matched] ? g_matched + 1u : c == g_prompt[0];
+        if (g_prompt[g_matched]) return value;
+        g_matched = 0;
+        if (g_script[g_at]) g_line_open = 1;
+        else if (!g_done) {
+            g_done = 1;
+            log_since_start("\n" TAG "the script is done;");
+        }
+        return value;
+    }
+    case CONSOLE_HAS_INPUT:
+        return g_line_open;
+    default: {
+        if (!g_line_open) return 0;
+        const char c = g_script[g_at++];
+        if (c == '\r' || !g_script[g_at]) g_line_open = 0;
+        return (uint8_t)c;
+    }
+    }
+}
+
+/* A line for each of the first few times, so that a loop does not fill the log */
+enum { LINES_UNHANDLED, LINES_REWROTE, LINES_REGISTER, LINES_CALL };
+static uint32_t g_lines[4];
+static int again(uint32_t which, uint32_t most) {
+    if (g_lines[which] >= most) return 0;
+    ++g_lines[which];
+    return 1;
+}
+
+static void line(const char *what, const char *a_name, uint64_t a, const char *b_name, uint64_t b, const char *c_name, uint64_t c) {
+    log_puts(TAG);
+    log_puts(what);
+    if (a_name) log_value(a_name, a);
+    if (b_name) log_value(b_name, b);
+    if (c_name) log_value(c_name, c);
+    log_puts("\n");
+}
+
+static uint64_t firmware(uint64_t function) {
+    register uint64_t x0 __asm__("x0") = function;
+    __asm__ volatile("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+                     "x14", "x15", "x16", "x17", "memory");
+    return x0;
+}
+
+static uint64_t answer(const uint64_t *x, uint64_t pc) {
+    const uint64_t function = x[0];
+    switch (function) {
+    case SHIM_UNHANDLED:
+        if (again(LINES_UNHANDLED, 24u)) line("unknown instruction", "pc", x[1], "insn", x[2], "pa", x[3]);
+        return 0;
+    case SHIM_REWROTE:
+        if (again(LINES_REWROTE, 12u)) line("rewrote a page", "pc", x[1], "insn", x[2], "words", x[3]);
+        return 0;
+    case SHIM_NOTE:
+        line("note", "id", x[1], "a", x[2], "b", x[3]);
+        return 0;
+    case SHIM_RELAYS:
+    case SHIM_RELAY_SET:
+        return 0;
+    case PSCI_VERSION:
+        return 0x00010001u;
+    case PSCI_FEATURES:
+        return x[1] == PSCI_SYSTEM_OFF || x[1] == PSCI_SYSTEM_RESET ? 0ULL : NOT_SUPPORTED;
+    case PSCI_SYSTEM_OFF: /* the Astro's firmware does not switch off properly */
+    case PSCI_SYSTEM_RESET:
+        log_since_start(function == PSCI_SYSTEM_OFF ? "off: a reset instead;" : "restart;");
+        g_hungry = 1; /* if the firmware comes back, the watchdog does it */
+        return firmware(PSCI_SYSTEM_RESET);
+    case WHICH_HYPERVISOR:
+        return NOT_SUPPORTED;
+    default:
+        /* Apple's calls about pointer authentication keys. The kernel stops if the answer is not 0. */
+        if ((function & 0xffff0000ULL) == 0xc1000000ULL) return 0;
+        if (again(LINES_CALL, 8u)) line("unknown call", "function", function, "pc", pc, 0, 0);
+        return NOT_SUPPORTED;
+    }
+}
+
+void el2_from_el1(struct regs *r) {
+    const uint64_t esr = READ(esr_el2), pc = READ(elr_el2);
+    const uint32_t why = (uint32_t)(esr >> 26) & 0x3fu, iss = (uint32_t)esr & 0x1ffffffu;
+    switch (why) {
+    case 0x16: /* HVC: ELR is after it already */
+        if ((iss & 0xffffu) >= CONSOLE_SEND && (iss & 0xffffu) <= CONSOLE_RECEIVE) r->x[0] = console(iss & 0xffffu, r->x[0]);
+        else r->x[0] = answer(r->x, pc);
+        return;
+    case 0x17: /* SMC: ELR is at it */
+        r->x[0] = answer(r->x, pc);
+        break;
+    case 0x18: { /* a register that this CPU does not have, or one for Group 0: reads 0, ignores writes */
+        const uint32_t to = (iss >> 5) & 31u;
+        if (again(LINES_REGISTER, 24u)) line(iss & 1u ? "register read" : "register write", "iss", iss, "pc", pc, 0, 0);
+        if ((iss & 1u) && to != 31u) r->x[to] = 0;
+        break;
+    }
+    default:
+        el2_not_expected(r);
+    }
+    WRITE(elr_el2, pc + 4u);
+}
+
+void el2_not_expected(const struct regs *r) {
+    line("stopped by an exception", "esr", READ(esr_el2), "elr", READ(elr_el2), "far", READ(far_el2));
+    line("registers", "spsr", READ(spsr_el2), "x0", r->x[0], "x30", r->x[30]);
+    for (;;) __asm__ volatile("wfe");
+}
+
+void el2_main(void) {
+    g_started = g_fed_at = now();
+    g_feed_until = g_started + READ(cntfrq_el0) * FEED_SECONDS;
+    watchdog_feed();
+    line("one core;", "midr", READ(midr_el1), "mpidr", READ(mpidr_el1), "cntfrq", READ(cntfrq_el0));
+    line("features;", "mmfr0", READ(id_aa64mmfr0_el1), "mmfr1", READ(id_aa64mmfr1_el1), "isar0", READ(id_aa64isar0_el1));
+
+    WRITE(hcr_el2, HCR_RW | HCR_TIDCP | HCR_TSC);
+    WRITE(vttbr_el2, 0);
+    WRITE(cnthctl_el2, 3); /* EL1 may use the physical counter and timer */
+    WRITE(cntvoff_el2, 0);
+    WRITE(cptr_el2, 0x33ff);                       /* no trap for FP and SIMD: the bits that have to be 1 */
+    WRITE(mdcr_el2, (READ(pmcr_el0) >> 11) & 31u); /* every counter belongs to EL1; no debug traps */
+    WRITE(vpidr_el2, READ(midr_el1));
+    WRITE(vmpidr_el2, 0x80000000u); /* cpu0 of the device tree; it is core 0 of the GIC, too */
+    WRITE(ICC_SRE_EL2, 0xf);        /* EL1 has the GIC's CPU interface as registers */
+    __asm__ volatile("isb");
+    WRITE(ICC_IGRPEN1_EL1, 0); /* no interrupt before the kernel's driver is there */
+    WRITE(ICH_HCR_EL2, ICH_HCR_TALL0);
+    WRITE(sctlr_el1, 0x30d00800); /* MMU and caches off: the bits that have to be 1 */
+    WRITE(cpacr_el1, 3u << 20);   /* FP and SIMD on */
+    __asm__ volatile("isb");
+    line("to the kernel;", "entry", KERNEL_ENTRY_PA, "boot_args", BOOT_ARGS_PA, 0, 0);
+}

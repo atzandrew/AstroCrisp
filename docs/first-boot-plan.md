@@ -3,7 +3,8 @@
 **Goal:** macOS 27.2.1's kernel starts on one core of the Astro, mounts Apple's restore RAM disk, and a shell runs a
 few commands whose output we can read. No storage, no display, no flashing.
 
-Written 2026-12-30 against Malum commit `add7cab1`. Nothing here has been run on the Astro. Addresses are explained
+Written 2026-12-30 against Malum commit `add7cab1`. Stages 0 and 1 have
+passed in QEMU. Nothing here has been run on the Astro. Addresses are explained
 in [hardware.md](hardware.md).
 
 ## The approach
@@ -34,6 +35,7 @@ the Astro's RAM. That is enough for a shell and will be tight for a desktop.
 |---|---|
 | EL2 stub | `0x78000000` |
 | Copy of the Linux device tree, for our drivers | `0x78200000` |
+| RAM in place of devices: the hypervisor's description, serial port, clock | `0x7c000000` |
 | Log | `0x4d09f000` (pstore console zone) |
 | macOS memory | `0x140f04000` to `0x23fffc000`, 4080 MiB |
 | - trust cache | `0x140f04000` |
@@ -77,8 +79,8 @@ ls /
 
 ### Watchdog
 
-The watchdog allows 31 s at most, and a boot can take longer. The stub feeds it whenever the kernel prints or waits for an interrupt
-(trapped `WFI`), but only for the first 3 minutes. After that it stops feeding. So a hang resets within 31 s, and a
+The watchdog allows 31 s at most, and a boot can take longer. The stub feeds it whenever the kernel prints or asks for
+input, but only for the first 3 minutes. In QEMU the longest time between two feeds is 0.7 s. After that it stops feeding. So a hang resets within 31 s, and a
 working boot also ends by itself and brings Debian back.
 
 ## Stages
@@ -87,8 +89,7 @@ Each stage has a pass condition. Do not go on without it.
 
 ### 0. Preparation on the computer
 
-- Fork Malum, and add `drivers/experimental/mt6873/` and `boards/experimental/astro-slide/`, following its
-  `docs/BOARDS.md`.
+- Check out Malum at the pinned commit.
 - Install `qemu-system-aarch64`. Malum's scripts call `aarch64-linux-gnu-gcc`; on an arm64 host the native GCC needs
   that name.
 - Extract the files from the IPSW, translate the kernel, inject the shim.
@@ -98,7 +99,7 @@ Each stage has a pass condition. Do not go on without it.
 **Passed on 2026-12-30**, with Malum `add7cab` unchanged and QEMU 11.1.2 on an arm64 Linux computer. The prompt came
 after 7 seconds, and `uname`, `sysctl` and `ls` ran. It also reached the shell with `-cpu cortex-a55`, the
 type of core the Astro starts on. QEMU does not model that core's caches or errata, so this only shows that the
-instructions are there. The `mt6873` and `astro-slide` folders are not made yet. They belong to stage 1.
+instructions are there. Our code is in [`boot/`](../boot/README.md) of this repo, so Malum needs no fork.
 
 ### 1. The Astro's differences, in QEMU
 
@@ -107,11 +108,25 @@ from the script.
 
 **Pass:** the script's output is in the RAM log. This answers most of the open questions without the device.
 
+**Passed on 2026-12-30**, 5 of 5 runs of the same image (one of them on a machine with a single core), 5 s from the EL2 stub to the end of the script.
+[`boot/run_qemu.py`](../boot/README.md) has all the differences at once: a Cortex-A55 at 13 MHz with seven more cores
+that stay off, 8 GB at the Astro's addresses, a GICv3 with security on and no ITS, and an entry with VHE on. It found
+three things that would have failed on the Astro:
+
+- `AppleVirtualPlatform` reads `0x400000` and writes `0x4ffff8`, which belong to Apple's hypervisor. The Astro has no
+  RAM there. Both now go to a page of our own.
+- Without a clock chip the kernel waits a minute for one and says nothing, longer than the watchdog's 31 s. It now
+  finds a PL031 clock, which is a page of RAM whose seconds the EL2 stub counts. The time is that of packing the image.
+- The kernel does not need a GICv3 to have an ITS.
+
+QEMU cannot show: the caches and errata of the real cores, the vendor's TF-A, devices that Linux leaves running, and
+whether MediaTek's bus objects to an access.
+
 ### 2. kexec and the log, without macOS
 
 Test image: loader and EL2 stub only. It clears E2H, prints the CPU registers to the log, starts the watchdog and stops.
 
-Check `CONFIG_KEXEC=y` in the running kernel's `/proc/config.gz`. Then kexec the normal Astro kernel, to test kexec by itself. It needs seven cores to go offline through the vendor's PSCI, which has not been
+The running kernel has `CONFIG_KEXEC=y` and `CONFIG_KEXEC_FILE=y`. `kexec-tools` is not installed there. Kexec the normal Astro kernel, to test kexec by itself. It needs seven cores to go offline through the vendor's PSCI, which has not been
 tried here. If that fails, start Linux with `maxcpus=1`.
 
 **Pass:** the board resets by itself, Debian comes back, and pstore has our text. It must show EL2, MPIDR 0, 13 MHz
@@ -131,13 +146,24 @@ Add Apple's restore RAM disk (about 360 MiB) and its trust cache.
 
 ## After the first shell
 
-1. **More cores.** The four A55s, then the A76s. The cores are numbered in Aff1, which Malum notes Apple's GIC driver does not expect.
-   macOS also expects matching cores in a virtual machine, and the two types have different instruction caches.
-2. **Screen.** Send frames through the display path that Linux or LK set up, then a proper driver. Keep the OLED blank when idle.
-3. **Keyboard.** i2c8 and the AW9523.
-4. **Storage.** UFS, read-only first.
-5. **USB, touch, Wi-Fi, GPU.** Separate projects. For the GPU see the [GPU plan](gpu-plan.md): the
-   shader part of Malum's Mali-G610 driver carries over, its kernel part does not.
+The order is by what a usable setup needs first. The GPU comes late.
+
+1. **USB host.** The Astro's controller is a standard xHCI one (Linux uses `xhci-mtk`), and macOS's kernel has Apple's
+   xHCI driver, hubs, keyboards, storage and network adapters. Malum has already attached that driver to a controller
+   that is not a real PCI device, on the Pi 5 (its `docs/APPLE-USB-STACK.md`). It works there for a keyboard and a
+   mouse; storage and networking are untried. We need the glue for MediaTek's port logic, first with the state that
+   Linux leaves, then with our own set-up.
+2. **Network, over USB.** Apple's kernel has drivers for common USB Ethernet adapters (CDC ECM and NCM, ASIX). This
+   gives networking without a new network driver.
+3. **Storage.** An installed macOS needs a disk. A USB drive avoids the UFS, which holds Debian and the calibration data.
+   UFS itself comes later, read-only first.
+4. **Screen.** Send frames through the display path that Linux or LK set up, then a proper driver. Keep the OLED blank
+   when idle. macOS's setup assistant needs a screen, or remote access over the network.
+5. **Keyboard and touch.** i2c8 and the AW9523, then the GT9897.
+6. **More cores.** The four A55s, then the A76s. The cores are numbered in Aff1, which Malum notes Apple's GIC driver does
+   not expect. macOS also expects matching cores in a virtual machine, and the two types have different instruction caches.
+7. **Wi-Fi.** The radio is inside the MT6873 and macOS has no driver for it, so this is a new driver and a large one.
+8. **GPU.** See the [GPU plan](gpu-plan.md).
 
 Starting without Linux comes last. It needs a small first stage in `boot_a` that loads the rest from UFS.
 
@@ -145,9 +171,10 @@ Starting without Linux comes last. It needs a small first stage in `boot_a` that
 
 | Risk | Why it matters | Found in stage |
 |---|---|---|
-| No ITS | Malum describes one on every GICv3 machine so far. Apple's driver may insist on it | 1 |
-| 13 MHz timer | Malum changed the Pi's to 24 MHz because some macOS deadlines assume it. QEMU reaches a shell at 62.5 MHz, so a shell should work; the desktop may misbehave. The Astro's rate may not be changeable | 1, and later |
+| No ITS | No problem in QEMU | 1, passed |
+| 13 MHz timer | Malum changed the Pi's to 24 MHz because some macOS deadlines assume it. QEMU reaches a shell at 62.5 MHz, so a shell should work; the desktop may misbehave. The Astro's rate may not be changeable. The shell works at 13 MHz in QEMU | 1, passed; later for the desktop |
 | Vendor PSCI cannot take cores offline | kexec refuses to run | 2 |
+| A TLB erratum of the Cortex-A55 or A76 | Linux reports "Broken broadcast TLBI completion" on the Astro and repeats those instructions. Apple's kernel does not | with more cores |
 | Devices still writing to memory after kexec | Random corruption. Use a minimal Linux with display, Wi-Fi and video modules not loaded | 2, 3 |
 | Vendor TF-A resets on an unexpected access | One RK3588 vendor TF-A does, without a message | 3 |
 | 4 GiB for macOS | Tight for a desktop | later |

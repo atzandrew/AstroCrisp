@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Runs the qemu image on a virtual machine that is as much like the Astro as QEMU allows, and checks the log in RAM.
+
+QEMU's virt machine with 8 GB has its RAM at the Astro's addresses. It gets a Cortex-A55 with a 13 MHz timer, a GICv3 with
+security on and without an ITS, and an entry as from kexec. Passes if every line of the script had its turn.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import pack
+
+IMAGE_AT = 0xC000_0000
+
+
+class Monitor:
+    def __init__(self, path: Path) -> None:
+        self.socket = socket.socket(socket.AF_UNIX)
+        for _ in range(100):
+            try:
+                self.socket.connect(str(path))
+                break
+            except OSError:
+                time.sleep(0.1)
+        self.file = self.socket.makefile("rw")
+        self.file.readline()
+        self.call("qmp_capabilities")
+
+    def call(self, command: str, **arguments: object) -> object:
+        self.file.write(json.dumps({"execute": command, "arguments": arguments}) + "\n")
+        self.file.flush()
+        while True:
+            reply = json.loads(self.file.readline() or '{"error": "QEMU has ended"}')
+            if "error" in reply:
+                raise RuntimeError(reply["error"])
+            if "return" in reply:
+                return reply["return"]
+
+    def memory(self, at: int, size: int, into: Path) -> bytes:
+        self.call("pmemsave", val=at, size=size, filename=str(into))
+        return into.read_bytes()
+
+
+def read_log(zone: bytes) -> bytes:
+    """As Linux's persistent_ram_save_old()"""
+    signature, start, size = struct.unpack_from("<III", zone)
+    if signature != 0x43474244 or size > len(zone) - 12 or start > size:
+        return b""
+    data = zone[12:12 + size]
+    return data[start:] + data[:start]
+
+
+def where(monitor: Monitor) -> None:
+    """For a kernel that has stopped to print: the first core's place, five times"""
+    for _ in range(5):
+        text = str(monitor.call("human-monitor-command", **{"command-line": "info registers"}))
+        print(" ".join(re.findall(r"(?:PC|X30|SP)=[0-9a-f]+|PSTATE=\\S+", text)))
+        time.sleep(0.2)
+    # Of the first core's redistributor: groups, enabled, pending, active
+    base = pack.MACHINES["qemu"].gicr[0] + 0x10000
+    for name, offset in (("group", 0x80), ("enabled", 0x100), ("pending", 0x200), ("active", 0x300)):
+        print(name, str(monitor.call("human-monitor-command", **{"command-line": f"xp /1wx {base + offset:#x}"})).strip())
+
+
+def explain(monitor: Monitor, log: bytes) -> None:
+    """The physical address and the registers of the first panic that names a saved state (struct arm_saved_state64)"""
+    found = re.search(rb"state=(0x[0-9a-f]+) esr=(0x[0-9a-f]+) far=(0x[0-9a-f]+)", log)
+    if not found:
+        return
+    state, _, far = (int(n, 16) for n in found.groups())
+    ask = lambda command: str(monitor.call("human-monitor-command", **{"command-line": command})).strip()
+    print(f"fault address {far:#x}: {ask(f'gva2gpa {far:#x}')}")
+    print("x0-x28, fp, lr, sp, pc, far, cpsr+esr:\n" + ask(f"x /40gx {state:#x}"))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--image", type=Path, default=pack.HERE.parent / "build/boot/astrocrisp-qemu.img")
+    ap.add_argument("--timeout", type=int, default=60)
+    ap.add_argument("--smp", type=int, default=8, help="only the first core runs (default: 8, as on the Astro)")
+    ap.add_argument("--secure", choices=("on", "off"), default="on", help="security of the interrupt controller (default: on, as on the Astro)")
+    ap.add_argument("--trace", action="append", default=[], help="a QEMU trace event, for the .errors file")
+    ap.add_argument("--quiet", type=int, default=12, help="stop after this many seconds without output")
+    ap.add_argument("--stay", type=int, default=0, help="seconds to go on after the script")
+    ap.add_argument("--log", type=Path, default=pack.HERE.parent / "build/boot/qemu.log")
+    args = ap.parse_args()
+    args.log.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        pack.run(pack.tool("gcc"), "-nostdlib", "-static", "-march=armv8.2-a", "-Wl,-Ttext=0", "-Wl,--build-id=none", f"-DIMAGE_AT={IMAGE_AT:#x}",
+                 pack.HERE / "fake_kexec.S", "-o", work / "kexec.elf")
+        pack.run(pack.tool("objcopy"), "-O", "binary", work / "kexec.elf", work / "kexec.bin")
+        serial = work / "serial"
+        qemu = subprocess.Popen(
+            ["qemu-system-aarch64", "-M", f"virt,virtualization=on,secure={args.secure},gic-version=3,its=off", "-cpu", f"cortex-a55,cntfrq={pack.TIMER_HZ}",
+             "-smp", str(args.smp), "-m", "8G", "-display", "none", "-serial", f"file:{serial}", "-no-reboot",
+             "-d", "guest_errors,unimp", "-D", str(args.log.with_suffix(".errors")),
+             *(word for event in args.trace for word in ("-trace", event)),
+             "-qmp", f"unix:{work}/qmp,server=on,wait=off", "-kernel", str(work / "kexec.bin"),
+             "-device", f"loader,file={args.image},addr={IMAGE_AT:#x},force-raw=on"])
+        log, start, done, fed, last = b"", time.monotonic(), None, 0, (0, time.monotonic())
+        try:
+            monitor = Monitor(work / "qmp")
+            while time.monotonic() - start < args.timeout:
+                time.sleep(0.5)
+                if qemu.poll() is not None:
+                    break
+                try:
+                    log = read_log(monitor.memory(pack.LOG_PA, pack.LOG_BYTES, work / "log"))
+                    mode, length, reload = struct.unpack("<III", monitor.memory(pack.MACHINES["qemu"].watchdog, 12, work / "wdt"))
+                    if reload == 0x1971:
+                        fed += 1
+                        # So that the next look shows if it was fed again
+                        monitor.call("human-monitor-command", **{"command-line": f"xp /1wx {pack.MACHINES['qemu'].watchdog:#x}"})
+                except (RuntimeError, OSError):
+                    break
+                if len(log) != last[0]:
+                    last = len(log), time.monotonic()
+                elif done is None and time.monotonic() - last[1] > args.quiet:
+                    print(f"nothing new for {args.quiet} s")
+                    where(monitor)
+                    break
+                if done is None and b"the script is done" in log:
+                    done = time.monotonic()
+                if done and (time.monotonic() - done >= args.stay or b"time is up" in log):
+                    break
+                if any(end in log for end in (b"stopped by an exception", b"[LOADER] FAIL", b"panic(cpu")):
+                    time.sleep(2)  # for the rest of it
+                    log = read_log(monitor.memory(pack.LOG_PA, pack.LOG_BYTES, work / "log"))
+                    explain(monitor, log)
+                    break
+        finally:
+            qemu.terminate()
+            qemu.wait(10)
+        printed = serial.read_bytes() if serial.exists() else b""
+    args.log.write_bytes(log)
+    checks = {"the script is done": done is not None, "nothing on the serial port": not printed,
+              "the watchdog is on, 31 s": (mode, length) == (0x22000005, 0xF808), "the watchdog was fed": fed > 0}
+    for what, good in checks.items():
+        print(f"{'ok  ' if good else 'FAIL'} {what}")
+    print(f"{time.monotonic() - start:.0f} s, {len(log)} bytes of log in {args.log}")
+    return 0 if all(checks.values()) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

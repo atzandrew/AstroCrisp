@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Makes the boot image: one file, with the header of an arm64 Linux Image, that has the loader and everything it copies.
+
+Uses an unchanged checkout of ProjectMalum (commit MALUM) next to this repo, or in $MALUM, after its extract_ipsw.py,
+malum_xlate.py and inject_el1_shim.py. The image has Apple's files in it, so it must not be given to others.
+
+--machine astro is for the device, --machine qemu for run_qemu.py. The two differ only in struct Machine.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+MALUM = Path(os.environ.get("MALUM", HERE.parents[1] / "ProjectMalum")).resolve()
+MALUM_COMMIT = "add7cab1eb56b1d8dc82a5f5c1520ac754e51ad7"
+CHIP = MALUM / "drivers/experimental/rk3588/boot"
+sys.path[:0] = [str(CHIP), str(MALUM / "core/kernel")]
+from appledt import DeviceTree  # noqa: E402
+from nvram import NVRAMBootSpec, empty_bank  # noqa: E402
+import rk3588_console  # noqa: E402  (where the serial port functions are, and their hash)
+import rk3588_timer_irq  # noqa: E402  (nothing in it is about the RK3588: any GICv3 with security on)
+from rk3588_pack import CFLAGS, trustcache  # noqa: E402
+from rk3588_boot_data import KERNEL_ENTRY_VA, NOT_THERE, PREBOOT_UUID, VIRT_BASE  # noqa: E402
+
+EL2_PA, EL2_BYTES = 0x7800_0000, 0x2_0000
+FDT_PA, FDT_BYTES = 0x7820_0000, 0x10_0000
+LOG_PA, LOG_BYTES = 0x4D09_F000, 0x4_0000
+CONFIG_PA, CONFIG_BYTES = 0x7C00_0000, 0x10_0000  # the message address is its last word
+# Two devices that are only pages of RAM: the serial port, which the patched kernel maps and never touches, and a PL031
+# clock, whose seconds the EL2 stub counts. Without a clock the kernel waits a minute for one, longer than the watchdog.
+UART_PA, CLOCK_PA, RAM_DEVICES = CONFIG_PA + 0x1_0000, CONFIG_PA + 0x2_0000, (CONFIG_PA + 0x1_0000, 0x2_0000)
+PHYS_BASE, MEM_END = 0x1_40F0_4000, 0x2_3FFF_C000
+MEM_SIZE = MEM_END - PHYS_BASE
+TC_PA = PHYS_BASE
+KC_PA = 0x1_4100_4000
+DT_PA = 0x1_4620_0000
+BA_PA = 0x1_4628_0000
+RD_PA = 0x1_4640_0000
+ENTRY_PA = KERNEL_ENTRY_VA - VIRT_BASE + PHYS_BASE
+assert (PHYS_BASE - VIRT_BASE) % (32 << 20) == 0
+TIMER_HZ = 13_000_000
+CPU_HZ = 2_000_000_000  # only what the kernel says; the core runs as Linux has left it
+BOOT_ARGS = "debug=0x14e serial=3 -v -noprogressonce keepsyms=1 -vm_compressor_wk_sw"
+SCRIPT = ("uname -a", "sysctl hw.memsize hw.ncpu", "ls /")
+FEED_SECONDS = 180
+
+PLAN, COPY, MOST_COPIES, PLAN_MAGIC = struct.Struct("<IIQQ"), struct.Struct("<QQQ"), 8, 0x31525453
+LINE, BEHIND = 64, 0x1_0000
+
+
+@dataclass(frozen=True)
+class Machine:
+    arm_io: tuple[int, int]
+    gicd: tuple[int, int]
+    gicr: tuple[int, int]
+    watchdog: int
+
+
+MACHINES = {
+    "astro": Machine((0x0C00_0000, 0x1400_0000), (0x0C00_0000, 0x1_0000), (0x0C04_0000, 0x10_0000), 0x1000_7000),
+    # The watchdog is a page of RAM, which run_qemu.py reads.
+    "qemu": Machine((0x0800_0000, 0x3800_0000), (0x0800_0000, 0x1_0000), (0x080A_0000, 0x10_0000), 0x7840_0000),
+}
+
+
+class PackError(ValueError):
+    pass
+
+
+def run(*command: object) -> str:
+    done = subprocess.run([str(c) for c in command], capture_output=True, text=True)
+    if done.returncode:
+        raise PackError(f"{command[0]} failed:\n{done.stderr}")
+    return done.stdout
+
+
+def tool(name: str) -> str:
+    found = shutil.which(f"aarch64-linux-gnu-{name}") or (shutil.which(name) if os.uname().machine == "aarch64" else None)
+    if not found:
+        raise PackError(f"needs aarch64-linux-gnu-{name}")
+    return found
+
+
+def patch_console(kernel: bytes) -> bytes:
+    """The kernel's five serial port functions become calls to the EL2 stub (enum CONSOLE_* in el2.c)."""
+    first = rk3588_console.BLOCK_VA - rk3588_console.IMAGE_VA_BASE
+    block = kernel[first:first + rk3588_console.BLOCK_LEN]
+    if hashlib.sha256(block).hexdigest() != rk3588_console.BLOCK_SHA256:
+        raise PackError("the serial port functions are not those of 26B131, or are patched already")
+    ret, hvc = 0xD65F03C0, lambda number: 0xD4000002 | number << 5
+    out = bytearray(kernel)
+    for at, words in ((0x00, (hvc(0xA3), ret)),        # receive a byte
+                      (0x14, (hvc(0xA2), ret)),        # is there one
+                      (0x2C, (hvc(0xA1), ret)),        # send w0
+                      (0x3C, (0x52800020, ret)),       # is there room: mov w0, #1
+                      (0x54, (ret,))):                 # set up
+        struct.pack_into(f"<{len(words)}I", out, first + at, *words)
+    return bytes(out)
+
+
+def patch_hypervisor_pages(kernel: bytes) -> bytes:
+    """AppleVirtualPlatform uses two fixed addresses of Apple's hypervisor: 0x400000, where it describes the virtual
+    machine, and 0x4ffff8, where the kernel leaves the address of a message and then looks for a reply. The Astro has no
+    RAM there, and an access could hang the bus. On other boards of Malum both are RAM. So here they get RAM, too: a
+    description of zeros, and messages that nobody answers."""
+    out = bytearray(kernel)
+    for va, old, new in ((0xFFFF_FE00_08AB_8254, 0x91500118, 0xB2661118),   # add x24, x8, #0x400000 -> orr x24, x8, #CONFIG_PA
+                         (0xFFFF_FE00_08AB_8098, 0x72A009F9, 0x72AF81F9)):  # movk w25, #0x4f, lsl #16 -> #0x7c0f
+        at = va - rk3588_console.IMAGE_VA_BASE
+        if struct.unpack_from("<I", kernel, at)[0] != old:
+            raise PackError(f"the instruction at {va:#x} is not that of 26B131")
+        struct.pack_into("<I", out, at, new)
+    return bytes(out)
+
+
+def remove(dt: DeviceTree, path: str) -> None:
+    parent = path.rsplit("/", 1)[0]
+    if path in dt.children.get(parent, []):
+        dt.children[parent].remove(path)
+        dt.nodes.pop(path, None)
+        dt.children.pop(path, None)
+
+
+def description() -> bytes:
+    """The RAM at CONFIG_PA: zeros, but for the clock"""
+    page = bytearray(CONFIG_BYTES)
+    clock = CLOCK_PA - CONFIG_PA
+    struct.pack_into("<I", page, clock, int(time.time()))  # until the EL2 stub can ask the PMIC: when the image was made
+    struct.pack_into("<I", page, clock + 0x0C, 1)  # on
+    struct.pack_into("<8I", page, clock + 0xFE0, 0x31, 0x10, 0x04, 0x00, 0x0D, 0xF0, 0x05, 0xB1)  # its identity
+    return bytes(page)
+
+
+def device_tree(stock: bytes, machine: Machine, trust_bytes: int, ramdisk_bytes: int) -> bytes:
+    """Apple's tree of its virtual machine, changed to one core of the Astro. After Malum's rk3588_boot_data.py."""
+    dt = DeviceTree(stock)
+    dt.resolve_placeholders()
+    chosen, product, cpu, io = ("/device-tree/" + n for n in ("chosen", "product", "cpus/cpu0", "arm-io"))
+    dt.set_u32("/device-tree", "clock-frequency", TIMER_HZ)
+    dt.set("/device-tree", "platform-name", b"vma2macos\0")
+    dt.put_u64(chosen, "dram-base", PHYS_BASE)
+    dt.put_u64(chosen, "dram-size", MEM_SIZE)
+    dt.put(chosen, "dram-type", b"LPDDR4X\0")
+    dt.put(chosen, "random-seed", os.urandom(256))
+    dt.put(chosen, "protected-data-access", bytes(4))
+    dt.put(chosen, "sepfw-load-at-boot", bytes(4))
+    for node, name in (("defaults", "has-xart"), ("defaults", "force-sep-nonce"), ("filesystems-props", "isc_size")):
+        dt.nodes.get(f"/device-tree/{node}", {}).pop(name, None)
+    bank = 0x4000
+    dt.put(chosen, "nvram-proxy-data",
+           empty_bank(NVRAMBootSpec(format="chrp-v2", bank_size=bank, bank_count=1, common_end=0x2000)))
+    for name, value in (("nvram-bank-size", bank), ("nvram-bank-count", 1), ("nvram-current-bank", 0), ("nvram-total-size", bank)):
+        dt.put(chosen, name, struct.pack("<I", value))
+    dt.set("/device-tree/memory", "reg", struct.pack("<QQ", PHYS_BASE, MEM_SIZE))
+    dt.put(f"{chosen}/memory-map", "TrustCache", struct.pack("<QQ", TC_PA, trust_bytes))
+    dt.put(chosen, "boot-ramdmg-size", struct.pack("<Q", ramdisk_bytes))
+    dt.put(chosen, "boot-ramdmg-extents", struct.pack("<QQ", RD_PA, ramdisk_bytes))
+    dt.put(chosen, "apfs-preboot-uuid", PREBOOT_UUID)
+    dt.set(product, "product-name", b"Astro Slide 5G\0")
+    dt.set(product, "product-description", b"Astro Slide 5G running AstroCrisp\0")
+    dt.put(product, "product-soc-name", b"MediaTek MT6873\0")
+    for path in list(dt.children["/device-tree/cpus"]):
+        if path != cpu:
+            remove(dt, path)
+    dt.set(cpu, "reg", struct.pack("<I", 0))
+    dt.set(cpu, "cpu-id", struct.pack("<I", 0))
+    dt.set(cpu, "state", b"running\0")
+    for name, hz in (("timebase-frequency", TIMER_HZ), ("fixed-frequency", TIMER_HZ), ("clock-frequency", CPU_HZ)):
+        dt.set(cpu, name, struct.pack("<Q", hz))
+    base = machine.arm_io[0]
+    ram = machine.arm_io[1]  # where the pages of RAM are, as arm-io counts: behind the real devices
+    dt.set(io, "ranges", struct.pack("<6Q", 0, *machine.arm_io, ram, *RAM_DEVICES))
+    for name, at in (("uart0", UART_PA), ("pl031-rtc", CLOCK_PA)):
+        dt.set(f"{io}/{name}", "reg", struct.pack("<QQ", ram + at - RAM_DEVICES[0], 0x1000))
+        dt.nodes[f"{io}/{name}"].pop("interrupts", None)
+    dt.set(f"{io}/gic", "reg", b"".join(struct.pack("<QQ", at - base, size) for at, size in (machine.gicd, machine.gicr)))
+    for name in NOT_THERE:
+        if name != "pl031-rtc":
+            remove(dt, f"{io}/{name}")
+    remove(dt, "/device-tree/port-virtual-1")
+    return dt.serialize()
+
+
+def boot_args(tree_bytes: int, ramdisk_bytes: int, extra: str) -> bytes:
+    """struct boot_args, revision 2, version 2 (xnu, pexpert/pexpert/arm64/boot.h)"""
+    text = " ".join(p for p in (BOOT_ARGS, extra.strip(), "rd=disk1s1 -s") if p).encode()
+    if len(text) > 1023:
+        raise PackError(f"{len(text)} bytes of boot-args; there is room for 1023")
+    free = (RD_PA + ramdisk_bytes + 0x3F_FFFF) & ~0x3F_FFFF
+    args = bytearray(0x1000)
+    struct.pack_into("<HH", args, 0, 2, 2)
+    struct.pack_into("<QQQQ", args, 8, VIRT_BASE, PHYS_BASE, MEM_SIZE, free)
+    struct.pack_into("<QI", args, 0x60, VIRT_BASE + DT_PA - PHYS_BASE, tree_bytes)
+    args[0x6C:0x6C + len(text)] = text
+    struct.pack_into("<Q", args, 0x478, MEM_SIZE)
+    return bytes(args)
+
+
+def build(name: str, sources: list[Path], work: Path, machine: Machine, *flags: str) -> tuple[bytes, dict[str, int]]:
+    elf, binary = work / f"{name}.elf", work / f"{name}.bin"
+    run(tool("gcc"), *CFLAGS, f"-I{HERE}", f"-DWDT_BASE={machine.watchdog:#x}ULL", f"-DLOG_PA={LOG_PA:#x}ULL",
+        f"-DLOG_BYTES={LOG_BYTES:#x}u", *flags, *sources, "-o", elf)
+    if "R_AARCH64" in run(tool("readelf"), "-rW", elf):
+        raise PackError(f"{name} has relocations, and nobody applies them")
+    drop = [f"--remove-section={s}" for s in (".dynamic", ".rela.dyn", ".got", ".got.plt")]
+    run(tool("objcopy"), "-O", "binary", *drop, elf, binary)
+    symbols = {f[2]: int(f[0], 16) for f in (line.split() for line in run(tool("nm"), elf).splitlines()) if len(f) == 3}
+    return binary.read_bytes(), symbols
+
+
+def make_image(machine: Machine, kernel: bytes, stock_tree: bytes, ramdisk: bytes, trust: bytes, extra: str,
+               script: tuple[str, ...], feed_seconds: int, work: Path) -> bytes:
+    trust = trustcache(trust)
+    tree = device_tree(stock_tree, machine, len(trust), len(ramdisk))
+    text = "".join(line + "\r" for line in script)
+    if any(not (" " <= c <= "~" or c == "\r") for c in text):
+        raise PackError("the script has characters that are not plain ASCII")
+    quoted = '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("?", "\\?") + '"'
+    el2, symbols = build("el2", [CHIP / "rk3588_el2.S", HERE / "el2.c"], work, machine, "-static", "-Wl,-T", str(CHIP / "rk3588_el2.ld"),
+                         f"-Wl,--defsym=el2_pa={EL2_PA:#x}", f"-DKERNEL_ENTRY_PA={ENTRY_PA:#x}", f"-DBOOT_ARGS_PA={BA_PA:#x}", f"-DCLOCK_PA={CLOCK_PA:#x}ULL",
+                         f"-DFEED_SECONDS={feed_seconds}", f"-DSCRIPT={quoted}")
+    if symbols["__bss_end"] > EL2_PA + EL2_BYTES:
+        raise PackError("the EL2 stub is too large")
+    loader, symbols = build("loader", [HERE / "start.S", HERE / "loader.c"], work, machine, "-fpie", "-fno-plt", "-static-pie",
+                            "-Wl,--no-dynamic-linker", "-Wl,-z,text", "-Wl,--no-warn-rwx-segments", "-Wl,-T",
+                            str(CHIP / "rk3588_loader.ld"), f"-DFDT_PA={FDT_PA:#x}ULL", f"-DFDT_BYTES={FDT_BYTES:#x}ULL")
+    args = boot_args(len(tree), len(ramdisk), extra)
+    pieces = (("EL2 stub", EL2_PA, EL2_PA + EL2_BYTES, el2), ("description", CONFIG_PA, CONFIG_PA + CONFIG_BYTES, description()), ("trust cache", TC_PA, KC_PA, trust),
+              ("kernel", KC_PA, DT_PA, patch_hypervisor_pages(patch_console(rk3588_timer_irq.patch_image(kernel)))), ("device tree", DT_PA, BA_PA, tree),
+              ("boot_args", BA_PA, RD_PA, args), ("RAM disk", RD_PA, MEM_END - (256 << 20), ramdisk))
+    image = bytearray(loader) + bytes(-(-symbols["__bss_end"] // BEHIND) * BEHIND - len(loader))
+    copies = []
+    for name, first, limit, content in pieces:
+        size = -(-len(content) // LINE) * LINE
+        if first + size > limit:
+            raise PackError(f"the {name} ends at {first + size:#x}, after {limit:#x}")
+        copies.append((len(image), first, size))
+        image += content + bytes(size - len(content))
+    PLAN.pack_into(image, symbols["loader_plan"], PLAN_MAGIC, len(copies), len(image), EL2_PA)
+    for i, copy in enumerate(copies):
+        COPY.pack_into(image, symbols["loader_plan"] + PLAN.size + i * COPY.size, *copy)
+    if image[0x38:0x3C] != b"ARM\x64":
+        raise PackError("the loader does not start with the header of an arm64 Image")
+    struct.pack_into("<Q", image, 0x10, len(image))
+    return bytes(image)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--machine", choices=MACHINES, required=True)
+    ap.add_argument("--extra-args", default="", help="more boot-args for the kernel")
+    ap.add_argument("--script", action="append", help="a line for the shell; can be given more than once (default: %s)" % "; ".join(SCRIPT))
+    ap.add_argument("--feed-seconds", type=int, default=FEED_SECONDS,
+                    help="how long the watchdog is fed; the board resets up to 31 s later (default: %(default)s)")
+    ap.add_argument("--out", type=Path)
+    args = ap.parse_args()
+    out = args.out or HERE.parent / f"build/boot/astrocrisp-{args.machine}.img"
+    head = subprocess.run(["git", "-C", MALUM, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    if head != MALUM_COMMIT:
+        print(f"warning: {MALUM} is at {head or 'no commit'}, not at {MALUM_COMMIT}", file=sys.stderr)
+    files = [MALUM / "build" / f for f in ("work/vma2_arm64_e.img", "downloads/macos27-27.2.1-26B131/DeviceTree.vma2macosap.bin",
+                                           "work/ramdisk_gpt.raw", "macos27-rootfs/141-12288-179.dmg.trustcache")]
+    try:
+        with tempfile.TemporaryDirectory() as work:
+            image = make_image(MACHINES[args.machine], *(f.read_bytes() for f in files), args.extra_args,
+                               tuple(args.script or SCRIPT), args.feed_seconds, Path(work))
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"pack.py: {error}") from None
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(image)
+    print(f"{out}: {len(image) / 2**20:.0f} MiB, SHA-256 {hashlib.sha256(image).hexdigest()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

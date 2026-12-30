@@ -29,6 +29,7 @@ port uses. "Notes" are the documents in astro-linux618.
 | UART0 | `0x11002000` | **No pads known on the board** |
 | Keyboard | AW9523 at `0x5b` on i2c8 | The AP's I2C channel is at base + `0x100` |
 | GPU | Mali-G57 at `0x13000000` | |
+| USB | MTU3 at `0x11201000` with an xHCI host at `0x11200000` | Linux: `mtu3`, `xhci-mtk`, USB 3 root hub |
 | Display | SH8802B AMOLED, 1080x2340, DSI **command mode** | Pixels written to memory do not appear until a frame is sent |
 
 ## Memory
@@ -53,5 +54,5 @@ port uses. "Notes" are the documents in astro-linux618.
 ## Boot chain
 
 - `boot_a` is **40 MiB**. Malum's packed RK3588 image is 78 MiB before a RAM disk is added.
-- The Astro kernel is built with `CONFIG_KEXEC=y` (build config; not yet read from the running device). No record of kexec having been used on the Astro.
+- The Astro's running kernel has `CONFIG_KEXEC=y` and `CONFIG_KEXEC_FILE=y` (read on the device, 2026-12-30). No record of kexec having been used on the Astro.
 - Mainline's `mtk_wdt` is stopped on reboot, so after a kexec **the watchdog is off** until something starts it.
