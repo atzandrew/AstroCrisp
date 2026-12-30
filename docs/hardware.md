@@ -29,6 +29,7 @@ port uses. "Notes" are the documents in astro-linux618.
 | UART0 | `0x11002000` | **No pads known on the board** |
 | Keyboard | AW9523 at `0x5b` on i2c8 | The AP's I2C channel is at base + `0x100` |
 | GPU | Mali-G57 at `0x13000000` | |
+| Private interrupts | 16-21, 24 and 31 are always asserted, all level-triggered | stage 2 log |
 | USB | MTU3 at `0x11201000` with an xHCI host at `0x11200000` | Linux: `mtu3`, `xhci-mtk`, USB 3 root hub |
 | Display | SH8802B AMOLED, 1080x2340, DSI **command mode** | Pixels written to memory do not appear until a frame is sent |
 

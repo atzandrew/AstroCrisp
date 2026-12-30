@@ -5,7 +5,7 @@ few commands whose output we can read. No storage, no display, no flashing.
 
 Written 2026-12-30 against Malum commit `add7cab1`. Stages 0 and 1 have
 passed in QEMU. On the Astro, stage 2 has passed
-and macOS has reached its shell prompt, where it stopped (stage 4). Addresses are explained
+and macOS runs commands in its shell (stage 4, once so far). Addresses are explained
 in [hardware.md](hardware.md).
 
 ## The approach
@@ -171,9 +171,27 @@ the first typed character. The watchdog brought Debian back.
 The cause: Linux at EL2 sets EOImode in `ICC_CTLR_EL1` ("Using split EOI/Deactivate mode" in its log), and Apple's kernel
 leaves that bit as it is. Each interrupt then stays active for ever, so the kernel's timer ticked once, and everything
 stopped as soon as the shell had to wait. With this bit set, QEMU stops at the same line. The EL2 stub now puts the GIC
-back into its state after a reset, and the script passes in QEMU, 3 of 3 runs with the bit set before. Not yet run on the Astro.
+back into its state after a reset, and the script passes in QEMU, 3 of 3 runs with the bit set before.
 
 This can affect any board that starts macOS by kexec from a Linux at EL2.
+
+**Second try:** it stopped earlier, right after Apple's interrupt driver started. The driver turns on all of the core's private
+interrupts, 16 to 31. The longer stage 2 test found that eight of them are always asserted on the Astro: 16 to 21, 24 and
+31. Nobody handles them, so the core never left the interrupt path. In the first try EOImode had hidden this. `pack.py`
+now has the driver turn on only 27, the timer.
+
+**Third try: it works.** The three commands ran, 3.1 s after the EL2 stub started the kernel:
+
+```
+localhost:/ root# uname -a
+Darwin localhost 27.2.0 Darwin Kernel Version 27.2.0: ... root:xnu-13432.41.4~25/RELEASE_ARM64_VMAPPLE arm64
+localhost:/ root# sysctl hw.memsize hw.ncpu
+hw.memsize: 4279205888
+hw.ncpu: 1
+```
+
+macOS then ran until the 3 minutes were over, never more than 0.6 s without a call to the stub, and the watchdog brought
+Debian back. That is 1 of the 3 boots that this stage asks for; the image has not changed since.
 
 ## After the first shell
 

@@ -124,6 +124,20 @@ def patch_hypervisor_pages(kernel: bytes) -> bytes:
     return bytes(out)
 
 
+def patch_private_interrupts(kernel: bytes) -> bytes:
+    """AppleARMGICv3::initBankedInterface turns on all of a core's private interrupts, 16 to 31. On the Astro 16 to 21, 24
+    and 31 are always asserted (probe.c), so the core would never leave the interrupt path. The loop now does only 27, the
+    timer, the only one of them that the kernel uses here."""
+    out = bytearray(kernel)
+    for va, old, new in ((0xFFFF_FE00_07FA_FF64, 0x52800214, 0x52800374),   # mov w20, #16 -> #27
+                         (0xFFFF_FE00_07FA_FF94, 0x7100829F, 0x7100729F)):  # cmp w20, #32 -> #28
+        at = va - rk3588_console.IMAGE_VA_BASE
+        if struct.unpack_from("<I", kernel, at)[0] != old:
+            raise PackError(f"the instruction at {va:#x} is not that of 26B131")
+        struct.pack_into("<I", out, at, new)
+    return bytes(out)
+
+
 def remove(dt: DeviceTree, path: str) -> None:
     parent = path.rsplit("/", 1)[0]
     if path in dt.children.get(parent, []):
@@ -253,7 +267,7 @@ def make_image(machine: Machine, kernel: bytes, stock_tree: bytes, ramdisk: byte
     el2, _ = build_el2(machine, ENTRY_PA, script, feed_seconds, work)
     args = boot_args(len(tree), len(ramdisk), extra)
     pieces = (("EL2 stub", EL2_PA, EL2_PA + EL2_BYTES, el2), ("description", CONFIG_PA, CONFIG_PA + CONFIG_BYTES, description()), ("trust cache", TC_PA, KC_PA, trust),
-              ("kernel", KC_PA, DT_PA, patch_hypervisor_pages(patch_console(rk3588_timer_irq.patch_image(kernel)))), ("device tree", DT_PA, BA_PA, tree),
+              ("kernel", KC_PA, DT_PA, patch_private_interrupts(patch_hypervisor_pages(patch_console(rk3588_timer_irq.patch_image(kernel))))), ("device tree", DT_PA, BA_PA, tree),
               ("boot_args", BA_PA, RD_PA, args), ("RAM disk", RD_PA, MEM_END - (256 << 20), ramdisk))
     return assemble(machine, pieces, work)
 

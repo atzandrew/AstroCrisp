@@ -109,6 +109,45 @@ static void timer_interrupt(void) {
     R32(sgi + 0x180u) = 1u << 27;
 }
 
+/* Apple's driver turns all the private interrupts on, and has a handler for few. One that stays asserted keeps the core
+ * in the interrupt path for ever. */
+static void private_interrupts(void) {
+    const uint64_t sgi = GICR_PA + 0x10000u, hz = READ("cntfrq_el0");
+    put("\n[PROBE] private interrupts;");
+    value("group", R32(sgi + 0x80u));
+    value("enabled", R32(sgi + 0x100u));
+    value("pending", R32(sgi + 0x200u));
+    value("active", R32(sgi + 0x300u));
+    value("config", R32(sgi + 0xC04u));
+    for (uint32_t i = 16; i < 32u; i += 4u) value("priorities", R32(sgi + 0x400u + i));
+    WRITE("S3_0_C12_C12_7", 1u);
+    R32(sgi + 0x100u) = 0xFFFF0000u;
+    static uint32_t count[32];
+    uint32_t stuck = 0, other = 0;
+    for (uint64_t start = ticks(); ticks() - start < hz / 2u;) {
+        if (!(READ("isr_el1") & 0x80u)) continue;
+        const uint64_t which = READ("S3_0_C12_C12_0");
+        if (which < 1020u) WRITE("S3_0_C12_C12_1", which);
+        if (which >= 32u) {
+            if (which < 1020u) other = (uint32_t)which;
+        } else if (++count[which] == 100u) {
+            stuck |= 1u << which;
+            R32(sgi + 0x180u) = 1u << which;
+        }
+    }
+    for (uint32_t i = 0; i < 32u; i++) {
+        if (!count[i]) continue;
+        value("interrupt", i);
+        value("times", count[i]);
+    }
+    if (other) value("shared_interrupt", other);
+    value("enabled", R32(sgi + 0x100u));
+    value("pending", R32(sgi + 0x200u));
+    value("always_asserted", stuck); /* pack.py keeps these off */
+    WRITE("S3_0_C12_C12_7", 0u);
+    R32(sgi + 0x180u) = ~0u;
+}
+
 static void input(void) {
     static const char want[] = SCRIPT;
     const uint64_t hz = READ("cntfrq_el0");
@@ -139,6 +178,7 @@ void probe_main(void) {
     value("clock", R32(CLOCK_PA));
     memory();
     timer_interrupt();
+    private_interrupts();
     input();
     put(g_bad ? "\n[PROBE] SOME CHECKS FAILED;" : "\n[PROBE] ALL CHECKS PASSED;");
     value("failed", g_bad);

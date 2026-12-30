@@ -3,7 +3,7 @@
 Makes one file with the header of an arm64 Linux `Image`, for kexec. It holds a loader, a small EL2 stub, macOS's
 translated kernel, its device tree and Apple's RAM disk.
 
-**On the Astro, macOS has reached its shell prompt once and stopped there** ([why](../docs/first-boot-plan.md)). The macOS image contains Apple's files, so it must not be shared.
+**On the Astro, macOS runs commands in its shell** ([log and history](../docs/first-boot-plan.md)). The macOS image contains Apple's files, so it must not be shared.
 
 | File | What it does |
 |---|---|
@@ -39,5 +39,6 @@ is refused.
 
 - **Serial port:** the five functions become `hvc` calls to the EL2 stub.
 - **Timer:** Malum's RK3588 patch, unchanged. With the GIC's security on, the timer arrives as an IRQ and not as an FIQ.
+- **Private interrupts:** only the timer's is turned on. Eight others are always asserted on the Astro.
 - **Two fixed addresses of Apple's hypervisor**, `0x400000` and `0x4ffff8`, move to a page of RAM. On Malum's boards
   they are RAM already. The Astro has none there, so the access could hang the bus.
