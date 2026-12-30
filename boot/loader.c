@@ -20,6 +20,7 @@ struct copy {
 struct plan {
     uint32_t magic, count;
     uint64_t image_bytes, entry;
+    uint64_t clean_from, clean_to; /* what macOS gets */
     struct copy copies[MAX_COPIES];
 };
 struct plan loader_plan __attribute__((section(".data"), used));
@@ -40,6 +41,16 @@ static int overlap(uint64_t a, uint64_t a_bytes, uint64_t b, uint64_t b_bytes) {
 
 static void invalidate(uint64_t at, uint64_t bytes) {
     for (uint64_t a = at; a < at + bytes; a += LINE) __asm__ volatile("dc ivac, %0" ::"r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* Linux may leave changed lines in the caches, which would be written over macOS's memory at some later time. The device
+ * tree that it gives us can be there, so this also writes them back. */
+static void clean(uint64_t from, uint64_t to) {
+    for (uint64_t a = from & ~(uint64_t)(LINE - 1u); a < to; a += LINE) {
+        if (a % CHUNK == 0) watchdog_feed();
+        __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+    }
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
@@ -83,6 +94,7 @@ static void keep_device_tree(uint64_t from, uint64_t image, uint64_t image_bytes
 void loader_main(uint64_t image, uint64_t sctlr, uint64_t fdt, uint64_t hcr) {
     const struct plan *p = &loader_plan;
     watchdog_start();
+    clean(LOG_PA, LOG_PA + LOG_BYTES);
     log_start();
     log_puts(TAG "AstroCrisp");
     log_value("at", image);
@@ -98,6 +110,12 @@ void loader_main(uint64_t image, uint64_t sctlr, uint64_t fdt, uint64_t hcr) {
             fail("bad copy");
         if (overlap(image, p->image_bytes, c->to, c->bytes)) fail("the image is where one of its parts goes");
     }
+    if (overlap(image, p->image_bytes, p->clean_from, p->clean_to - p->clean_from)) fail("the image is in macOS's memory");
+    const uint64_t before = milliseconds();
+    clean(p->clean_from, p->clean_to);
+    log_puts(TAG "cleaned the caches");
+    log_value("ms", milliseconds() - before);
+    log_puts("\n");
     keep_device_tree(fdt, image, p->image_bytes);
     for (uint32_t i = 0; i < p->count; i++) {
         const struct copy *c = &p->copies[i];

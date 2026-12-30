@@ -124,13 +124,18 @@ whether MediaTek's bus objects to an access.
 
 ### 2. kexec and the log, without macOS
 
-Test image: loader and EL2 stub only. It clears E2H, prints the CPU registers to the log, starts the watchdog and stops.
+The real loader and the real EL2 stub start [`probe.c`](../boot/probe.c) at EL1 in the kernel's place. It has nothing
+from Apple. It checks 16 KiB page support, the 13 MHz timer, a 16 MiB copy, one word in every 16 MiB of macOS's memory,
+the timer's interrupt through the GIC, and the script's input. Then it says each second that it is alive. After 10 s the
+stub stops feeding the watchdog, which resets the board up to 31 s later.
 
-The running kernel has `CONFIG_KEXEC=y` and `CONFIG_KEXEC_FILE=y`. `kexec-tools` is not installed there. Kexec the normal Astro kernel, to test kexec by itself. It needs seven cores to go offline through the vendor's PSCI, which has not been
-tried here. If that fails, start Linux with `maxcpus=1`.
+[`stage2.sh`](../boot/stage2.sh) first switches seven cores off and on again under Debian, where systemd's watchdog still
+helps if the vendor's PSCI hangs. kexec needs that, and it has not been tried here.
 
-**Pass:** the board resets by itself, Debian comes back, and pstore has our text. It must show EL2, MPIDR 0, 13 MHz
-and 16 KiB page support (`ID_AA64MMFR0_EL1.TGran16` = 1) on the A55.
+**Pass:** the board resets by itself, Debian comes back, and pstore has our text with `ALL CHECKS PASSED`.
+
+**Ready, not run (2026-12-30).** It passes in QEMU. On the Astro the image was loaded and unloaded again: Linux puts it at
+`0xf0900000`, away from everything it needs. If the board does not come back, hold the power key for 8 s.
 
 ### 3. The kernel's first lines
 

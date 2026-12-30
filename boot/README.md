@@ -12,6 +12,8 @@ translated kernel, its device tree and Apple's RAM disk.
 | `log.h` | The log in pstore's console zone, and the watchdog registers |
 | `pack.py` | Apple's device tree and boot arguments for the Astro, the kernel patches, the image |
 | `run_qemu.py`, `fake_kexec.S` | Runs the QEMU image on a machine like the Astro, entered as from kexec |
+| `probe_start.S`, `probe.c` | Stage 2: a test program in macOS's place, without Apple files (`pack.py --probe`) |
+| `kexec_load.py`, `stage2.sh` | For the Astro, as root: load an image, and run stage 2 |
 
 It uses an unchanged checkout of [ProjectMalum](https://github.com/Cam396/ProjectMalum) at `add7cab`, next to this
 repo or in `$MALUM`. The files that started as copies of Malum's say so (MIT, `LICENSE.malum`).

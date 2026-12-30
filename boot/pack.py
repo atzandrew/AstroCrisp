@@ -52,9 +52,10 @@ TIMER_HZ = 13_000_000
 CPU_HZ = 2_000_000_000  # only what the kernel says; the core runs as Linux has left it
 BOOT_ARGS = "debug=0x14e serial=3 -v -noprogressonce keepsyms=1 -vm_compressor_wk_sw"
 SCRIPT = ("uname -a", "sysctl hw.memsize hw.ncpu", "ls /")
-FEED_SECONDS = 180
+FEED_SECONDS, PROBE_SECONDS = 180, 10
+PROBE_BYTES = 16 << 20
 
-PLAN, COPY, MOST_COPIES, PLAN_MAGIC = struct.Struct("<IIQQ"), struct.Struct("<QQQ"), 8, 0x31525453
+PLAN, COPY, MOST_COPIES, PLAN_MAGIC = struct.Struct("<IIQQQQ"), struct.Struct("<QQQ"), 8, 0x31525453
 LINE, BEHIND = 64, 0x1_0000
 
 
@@ -218,26 +219,51 @@ def build(name: str, sources: list[Path], work: Path, machine: Machine, *flags: 
     return binary.read_bytes(), symbols
 
 
-def make_image(machine: Machine, kernel: bytes, stock_tree: bytes, ramdisk: bytes, trust: bytes, extra: str,
-               script: tuple[str, ...], feed_seconds: int, work: Path) -> bytes:
-    trust = trustcache(trust)
-    tree = device_tree(stock_tree, machine, len(trust), len(ramdisk))
+def build_el2(machine: Machine, entry: int, script: tuple[str, ...], feed_seconds: int, work: Path) -> tuple[bytes, str]:
+    """The EL2 stub, with all of its memory, so that the loader cleans the caches there, too; and the script in C"""
     text = "".join(line + "\r" for line in script)
     if any(not (" " <= c <= "~" or c == "\r") for c in text):
         raise PackError("the script has characters that are not plain ASCII")
     quoted = '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("?", "\\?") + '"'
     el2, symbols = build("el2", [CHIP / "rk3588_el2.S", HERE / "el2.c"], work, machine, "-static", "-Wl,-T", str(CHIP / "rk3588_el2.ld"),
-                         f"-Wl,--defsym=el2_pa={EL2_PA:#x}", f"-DKERNEL_ENTRY_PA={ENTRY_PA:#x}", f"-DBOOT_ARGS_PA={BA_PA:#x}", f"-DCLOCK_PA={CLOCK_PA:#x}ULL",
+                         f"-Wl,--defsym=el2_pa={EL2_PA:#x}", f"-DKERNEL_ENTRY_PA={entry:#x}", f"-DBOOT_ARGS_PA={BA_PA:#x}", f"-DCLOCK_PA={CLOCK_PA:#x}ULL",
                          f"-DFEED_SECONDS={feed_seconds}", f"-DSCRIPT={quoted}")
     if symbols["__bss_end"] > EL2_PA + EL2_BYTES:
         raise PackError("the EL2 stub is too large")
-    loader, symbols = build("loader", [HERE / "start.S", HERE / "loader.c"], work, machine, "-fpie", "-fno-plt", "-static-pie",
-                            "-Wl,--no-dynamic-linker", "-Wl,-z,text", "-Wl,--no-warn-rwx-segments", "-Wl,-T",
-                            str(CHIP / "rk3588_loader.ld"), f"-DFDT_PA={FDT_PA:#x}ULL", f"-DFDT_BYTES={FDT_BYTES:#x}ULL")
+    return el2 + bytes(EL2_BYTES - len(el2)), quoted
+
+
+def make_probe(machine: Machine, feed_seconds: int, work: Path) -> bytes:
+    """The image for stage 2: probe.c in the kernel's place, and a pattern where the RAM disk goes. Nothing from Apple."""
+    el2, script = build_el2(machine, KC_PA, ("echo hello",), feed_seconds, work)
+    words = PROBE_BYTES // 8
+    pattern = struct.pack(f"<{words}Q", *((i * 0x9E3779B97F4A7C15) & (1 << 64) - 1 for i in range(1, words + 1)))
+    probe, symbols = build("probe", [HERE / "probe_start.S", HERE / "probe.c"], work, machine, "-static", "-Wl,-T", str(CHIP / "rk3588_el2.ld"),
+                           f"-Wl,--defsym=el2_pa={KC_PA:#x}", f"-DGICD_PA={machine.gicd[0]:#x}ULL", f"-DGICR_PA={machine.gicr[0]:#x}ULL",
+                           f"-DCLOCK_PA={CLOCK_PA:#x}ULL", f"-DMEM_END={MEM_END:#x}ULL", f"-DPATTERN_PA={RD_PA:#x}ULL",
+                           f"-DPATTERN_BYTES={PROBE_BYTES:#x}ULL", f"-DSCRIPT={script}")
+    probe += bytes(symbols["__bss_end"] - KC_PA - len(probe))
+    return assemble(machine, (("EL2 stub", EL2_PA, EL2_PA + EL2_BYTES, el2), ("description", CONFIG_PA, CONFIG_PA + CONFIG_BYTES, description()),
+                              ("probe", KC_PA, DT_PA, probe), ("pattern", RD_PA, MEM_END, pattern)), work)
+
+
+def make_image(machine: Machine, kernel: bytes, stock_tree: bytes, ramdisk: bytes, trust: bytes, extra: str,
+               script: tuple[str, ...], feed_seconds: int, work: Path) -> bytes:
+    trust = trustcache(trust)
+    tree = device_tree(stock_tree, machine, len(trust), len(ramdisk))
+    el2, _ = build_el2(machine, ENTRY_PA, script, feed_seconds, work)
     args = boot_args(len(tree), len(ramdisk), extra)
     pieces = (("EL2 stub", EL2_PA, EL2_PA + EL2_BYTES, el2), ("description", CONFIG_PA, CONFIG_PA + CONFIG_BYTES, description()), ("trust cache", TC_PA, KC_PA, trust),
               ("kernel", KC_PA, DT_PA, patch_hypervisor_pages(patch_console(rk3588_timer_irq.patch_image(kernel)))), ("device tree", DT_PA, BA_PA, tree),
               ("boot_args", BA_PA, RD_PA, args), ("RAM disk", RD_PA, MEM_END - (256 << 20), ramdisk))
+    return assemble(machine, pieces, work)
+
+
+def assemble(machine: Machine, pieces: tuple[tuple[str, int, int, bytes], ...], work: Path) -> bytes:
+    """The loader, the pieces (name, place, limit, content) behind it, and the plan that says where they go"""
+    loader, symbols = build("loader", [HERE / "start.S", HERE / "loader.c"], work, machine, "-fpie", "-fno-plt", "-static-pie",
+                            "-Wl,--no-dynamic-linker", "-Wl,-z,text", "-Wl,--no-warn-rwx-segments", "-Wl,-T",
+                            str(CHIP / "rk3588_loader.ld"), f"-DFDT_PA={FDT_PA:#x}ULL", f"-DFDT_BYTES={FDT_BYTES:#x}ULL")
     image = bytearray(loader) + bytes(-(-symbols["__bss_end"] // BEHIND) * BEHIND - len(loader))
     copies = []
     for name, first, limit, content in pieces:
@@ -246,7 +272,7 @@ def make_image(machine: Machine, kernel: bytes, stock_tree: bytes, ramdisk: byte
             raise PackError(f"the {name} ends at {first + size:#x}, after {limit:#x}")
         copies.append((len(image), first, size))
         image += content + bytes(size - len(content))
-    PLAN.pack_into(image, symbols["loader_plan"], PLAN_MAGIC, len(copies), len(image), EL2_PA)
+    PLAN.pack_into(image, symbols["loader_plan"], PLAN_MAGIC, len(copies), len(image), EL2_PA, PHYS_BASE, MEM_END)
     for i, copy in enumerate(copies):
         COPY.pack_into(image, symbols["loader_plan"] + PLAN.size + i * COPY.size, *copy)
     if image[0x38:0x3C] != b"ARM\x64":
@@ -260,11 +286,12 @@ def main() -> int:
     ap.add_argument("--machine", choices=MACHINES, required=True)
     ap.add_argument("--extra-args", default="", help="more boot-args for the kernel")
     ap.add_argument("--script", action="append", help="a line for the shell; can be given more than once (default: %s)" % "; ".join(SCRIPT))
-    ap.add_argument("--feed-seconds", type=int, default=FEED_SECONDS,
-                    help="how long the watchdog is fed; the board resets up to 31 s later (default: %(default)s)")
+    ap.add_argument("--probe", action="store_true", help="the test program of stage 2 instead of macOS; needs no Apple files")
+    ap.add_argument("--feed-seconds", type=int,
+                    help=f"how long the watchdog is fed; the board resets up to 31 s later (default: {FEED_SECONDS}, --probe {PROBE_SECONDS})")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
-    out = args.out or HERE.parent / f"build/boot/astrocrisp-{args.machine}.img"
+    out = args.out or HERE.parent / f"build/boot/{'probe' if args.probe else 'astrocrisp'}-{args.machine}.img"
     head = subprocess.run(["git", "-C", MALUM, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     if head != MALUM_COMMIT:
         print(f"warning: {MALUM} is at {head or 'no commit'}, not at {MALUM_COMMIT}", file=sys.stderr)
@@ -272,8 +299,8 @@ def main() -> int:
                                            "work/ramdisk_gpt.raw", "macos27-rootfs/141-12288-179.dmg.trustcache")]
     try:
         with tempfile.TemporaryDirectory() as work:
-            image = make_image(MACHINES[args.machine], *(f.read_bytes() for f in files), args.extra_args,
-                               tuple(args.script or SCRIPT), args.feed_seconds, Path(work))
+            image = make_probe(MACHINES[args.machine], args.feed_seconds or PROBE_SECONDS, Path(work)) if args.probe else make_image(MACHINES[args.machine], *(f.read_bytes() for f in files), args.extra_args,
+                               tuple(args.script or SCRIPT), args.feed_seconds or FEED_SECONDS, Path(work))
     except (OSError, ValueError) as error:
         raise SystemExit(f"pack.py: {error}") from None
     out.parent.mkdir(parents=True, exist_ok=True)
