@@ -39,6 +39,7 @@ CONFIG_PA, CONFIG_BYTES = 0x7C00_0000, 0x10_0000  # the message address is its l
 # Two devices that are only pages of RAM: the serial port, which the patched kernel maps and never touches, and a PL031
 # clock, whose seconds the EL2 stub counts. Without a clock the kernel waits a minute for one, longer than the watchdog.
 UART_PA, CLOCK_PA, RAM_DEVICES = CONFIG_PA + 0x1_0000, CONFIG_PA + 0x2_0000, (CONFIG_PA + 0x1_0000, 0x2_0000)
+NET_PA, NET_BYTES = CONFIG_PA + 0x4_0000, 0x2_4000  # the rings of net.h, for the driver in kext/
 PHYS_BASE, MEM_END = 0x1_40F0_4000, 0x2_3FFF_C000
 MEM_SIZE = MEM_END - PHYS_BASE
 TC_PA = PHYS_BASE
@@ -50,7 +51,7 @@ ENTRY_PA = KERNEL_ENTRY_VA - VIRT_BASE + PHYS_BASE
 assert (PHYS_BASE - VIRT_BASE) % (32 << 20) == 0
 TIMER_HZ = 13_000_000
 CPU_HZ = 2_000_000_000  # only what the kernel says; the core runs as Linux has left it
-BOOT_ARGS = "debug=0x14e serial=3 -v -noprogressonce keepsyms=1 -vm_compressor_wk_sw"
+BOOT_ARGS = "debug=0x14e serial=3 -v -noprogressonce keepsyms=1 -vm_compressor_wk_sw astro_ip=1"
 SCRIPT = ("uname -a", "sysctl hw.memsize hw.ncpu", "ls /")
 FEED_SECONDS, PROBE_SECONDS = 180, 10
 PROBE_BYTES = 16 << 20
@@ -225,7 +226,7 @@ def boot_args(tree_bytes: int, ramdisk_bytes: int, extra: str) -> bytes:
 def build(name: str, sources: list[Path], work: Path, machine: Machine, *flags: str) -> tuple[bytes, dict[str, int]]:
     elf, binary = work / f"{name}.elf", work / f"{name}.bin"
     run(tool("gcc"), *CFLAGS, f"-I{HERE}", f"-DWDT_BASE={machine.watchdog:#x}ULL", f"-DLOG_PA={LOG_PA:#x}ULL",
-        f"-DLOG_BYTES={LOG_BYTES:#x}u", f"-DGICD_PA={machine.gicd[0]:#x}ULL", f"-DGICR_PA={machine.gicr[0]:#x}ULL", *flags, *sources, "-o", elf)
+        f"-DLOG_BYTES={LOG_BYTES:#x}u", f"-DGICD_PA={machine.gicd[0]:#x}ULL", f"-DGICR_PA={machine.gicr[0]:#x}ULL", f"-DNET_PA={NET_PA:#x}ULL", *flags, *sources, "-o", elf)
     if "R_AARCH64" in run(tool("readelf"), "-rW", elf):
         raise PackError(f"{name} has relocations, and nobody applies them")
     drop = [f"--remove-section={s}" for s in (".dynamic", ".rela.dyn", ".got", ".got.plt")]
@@ -299,6 +300,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--machine", choices=MACHINES, required=True)
     ap.add_argument("--extra-args", default="", help="more boot-args for the kernel")
+    ap.add_argument("--kernel", type=Path, default=HERE.parent / "build/kext/vma2_astro.img",
+                    help="what kext/build.py made, or Malum's build/work/vma2_arm64_e.img without our drivers")
     ap.add_argument("--script", action="append", help="a line for the shell; can be given more than once (default: %s)" % "; ".join(SCRIPT))
     ap.add_argument("--probe", action="store_true", help="the test program of stage 2 instead of macOS; needs no Apple files")
     ap.add_argument("--feed-seconds", type=int,
@@ -309,7 +312,7 @@ def main() -> int:
     head = subprocess.run(["git", "-C", MALUM, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     if head != MALUM_COMMIT:
         print(f"warning: {MALUM} is at {head or 'no commit'}, not at {MALUM_COMMIT}", file=sys.stderr)
-    files = [MALUM / "build" / f for f in ("work/vma2_arm64_e.img", "downloads/macos27-27.2.1-26B131/DeviceTree.vma2macosap.bin",
+    files = [args.kernel] + [MALUM / "build" / f for f in ("downloads/macos27-27.2.1-26B131/DeviceTree.vma2macosap.bin",
                                            "work/ramdisk_gpt.raw", "macos27-rootfs/141-12288-179.dmg.trustcache")]
     try:
         with tempfile.TemporaryDirectory() as work:

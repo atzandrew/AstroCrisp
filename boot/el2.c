@@ -8,7 +8,7 @@
  * - Each such call feeds the watchdog, for FEED_SECONDS. The kernel asks for input all the time, so this stops when the
  *   kernel hangs, and a good run ends by itself, too. A key typed over USB gives it TYPED_SECONDS more,
  *   and a break on that serial port resets the board at once.
- * - The console is a serial port on the USB cable, too (usb.h).
+ * - The console is a serial port on the USB cable, too, and macOS's en0 is an Ethernet adapter there (usb.h, net.h).
  *
  * The MMU is off here, so all memory is Device memory: no unaligned access and no atomics. */
 #include "log.h"
@@ -62,10 +62,16 @@ static uint64_t ticks(void) {
     return READ(cntpct_el0);
 }
 
+#include "net.h"
+#define NET_AREA ((struct net_area *)(uintptr_t)NET_PA)
 #ifdef USB_PA
 #define USB_NOW() ticks()
+#define USB_NET NET_AREA
+#define USB_NET_AT NET_PA
 #include "usb.h"
 #define TYPED_SECONDS 900u
+#else
+#include "net_test.h"
 #endif
 
 static uint32_t g_polls;
@@ -81,6 +87,14 @@ static void log_since_start(const char *what) {
     log_value("usb_setups", usb.setups);
     log_value("usb_resets", usb.resets);
     log_value("usb_configured", usb.configured);
+    log_value("frames_to_computer", usb.frames_out);
+    log_value("frames_to_macos", usb.frames_in);
+#else
+    log_value("arp_asked", far.asked);
+    log_value("pings", far.sent);
+    log_value("answers", far.answered);
+    log_value("pings_from_macos", far.pinged);
+    log_value("tcp_refused", far.refused);
 #endif
     log_puts("\n");
 }
@@ -223,6 +237,14 @@ void el2_from_el1(struct regs *r) {
     const uint32_t why = (uint32_t)(esr >> 26) & 0x3fu, iss = (uint32_t)esr & 0x1ffffffu;
     switch (why) {
     case 0x16: /* HVC: ELR is after it already */
+        if ((iss & 0xffffu) == NET_POLL) {
+#ifdef USB_PA
+            usb_poll(ticks(), READ(cntfrq_el0));
+#else
+            far_poll(ticks(), READ(cntfrq_el0));
+#endif
+            return;
+        }
         if ((iss & 0xffffu) >= CONSOLE_SEND && (iss & 0xffffu) <= CONSOLE_RECEIVE) r->x[0] = console(iss & 0xffffu, r->x[0]);
         else r->x[0] = answer(r->x, pc);
         return;
@@ -272,7 +294,10 @@ void el2_main(void) {
     line("one core;", "midr", READ(midr_el1), "mpidr", READ(mpidr_el1), "cntfrq", READ(cntfrq_el0));
     line("features;", "mmfr0", READ(id_aa64mmfr0_el1), "mmfr1", READ(id_aa64mmfr1_el1), "isar0", READ(id_aa64isar0_el1));
 
+    NET_AREA->magic = NET_MAGIC; /* the rest is zeros from the image */
+    NET_AREA->link = 1;
 #ifdef USB_PA
+    NET_AREA->link = 0; /* until the computer switches it on */
     log_puts(TAG "USB as Linux left it;");
     log_value("clocks", USB_READ(PW_STS1));
     log_value("u2_ctrl", USB_READ(U2_CTRL));

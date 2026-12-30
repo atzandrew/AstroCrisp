@@ -12,6 +12,10 @@ static void model_write(uint32_t at, uint32_t v, uint32_t bytes);
 #define USB_READ(at) model_read(at)
 #define USB_WRITE(at, v) model_write(at, v, 4)
 #define USB_WRITE8(at, v) model_write(at, v, 1)
+#include "net.h"
+static uint8_t rings[NET_BYTES] __attribute__((aligned(16)));
+#define USB_NET ((struct net_area *)rings)
+#define USB_NET_AT ((uintptr_t)rings)
 #include "usb.h"
 
 #define HZ 1000000u
@@ -20,6 +24,9 @@ static void model_write(uint32_t at, uint32_t v, uint32_t bytes);
 static uint32_t plain[0x1000];
 static uint8_t ep0_out[64], ep0_in[64], bulk_out[512], bulk_in[2][600];
 static uint32_t ep0_out_at, ep0_out_size, ep0_in_size, bulk_out_at, bulk_out_size, bulk_in_size, bulk_in_packets, stalled, ended;
+static uint8_t net_out[512], net_in[600], notice[32];
+static uint32_t net_out_at, net_out_size, net_in_size, notice_size;
+enum { NET_TX = TXCSR0 + 0x20, NET_RX = RXCSR0 + 0x20, NOTICE_TX = TXCSR0 + 0x30 };
 
 static uint32_t take(const uint8_t *from, uint32_t *at, uint32_t size) {
     uint32_t v = 0;
@@ -31,6 +38,8 @@ static uint32_t model_read(uint32_t at) {
     CHECK(!(at & 3) && at < sizeof(plain));
     if (at == FIFO0) return take(ep0_out, &ep0_out_at, ep0_out_size);
     if (at == FIFO0 + 0x10) return take(bulk_out, &bulk_out_at, bulk_out_size);
+    if (at == FIFO0 + 0x30) return take(net_out, &net_out_at, net_out_size);
+    if (at == NET_RX + 0xC) return net_out_size << 16;
     if (at == RXCOUNT0) return ep0_out_size;
     if (at == RXCSR0 + 0xC) return bulk_out_size << 16;
     return plain[at / 4];
@@ -40,7 +49,10 @@ static void model_write(uint32_t at, uint32_t v, uint32_t bytes) {
     uint32_t *r = &plain[at / 4];
     if (at == FIFO0) { CHECK(ep0_in_size + bytes <= 64); memcpy(ep0_in + ep0_in_size, &v, bytes); ep0_in_size += bytes; return; }
     if (at == FIFO0 + 0x10) { CHECK(bulk_in_size + bytes <= 512); memcpy(bulk_in[bulk_in_packets & 1] + bulk_in_size, &v, bytes); bulk_in_size += bytes; return; }
+    if (at == FIFO0 + 0x30) { CHECK(net_in_size + bytes <= 512); memcpy(net_in + net_in_size, &v, bytes); net_in_size += bytes; return; }
+    if (at == FIFO0 + 0x40) { CHECK(notice_size + bytes <= 16); memcpy(notice + notice_size, &v, bytes); notice_size += bytes; return; }
     CHECK(bytes == 4);
+    if (at == NET_RX) { *r = ((*r & RX_RXPKTRDY) & ~v) | (v & ~RX_RXPKTRDY); return; }
     if (at == EPISR || at == COMMON_INTR || at == LINK_INTR) { *r &= ~v; return; }
     if (at == EP0CSR) {
         const uint32_t clear = EP0_RXPKTRDY | EP0_SETUPPKTRDY | EP0_SENTSTALL;
@@ -100,6 +112,96 @@ static uint32_t receive(char *to) {
     return n;
 }
 
+static void pump(void) {
+    usb_poll(model_now += 1000, HZ);
+}
+
+static uint8_t pattern(uint32_t i) {
+    return (uint8_t)(i * 7u + (i >> 8));
+}
+
+/* macOS sends a frame, and the computer puts its packets together */
+static void net_send(uint32_t bytes, uint32_t size) {
+    struct net_area *const net = USB_NET;
+    uint8_t *slot = (uint8_t *)NET_SLOT(USB_NET_AT, 1, net->to_host.put);
+    uint32_t got = 0;
+    memcpy(slot, &bytes, 4);
+    for (uint32_t i = 0; i < bytes; i++) slot[8 + i] = pattern(i);
+    net->to_host.put++;
+    for (int packets = 0;; packets++) {
+        CHECK(packets < 40);
+        for (int i = 0; i < 4 && !(plain[NET_TX / 4] & TX_TXPKTRDY); i++) pump();
+        CHECK(plain[NET_TX / 4] & TX_TXPKTRDY);
+        for (uint32_t i = 0; i < net_in_size; i++, got++) CHECK(net_in[i] == pattern(got));
+        const uint32_t n = net_in_size;
+        net_in_size = 0;
+        plain[NET_TX / 4] &= ~TX_TXPKTRDY;
+        if (n < size) break;
+    }
+    CHECK(got == bytes);
+}
+
+static void net_type(uint32_t bytes, uint32_t size) { /* the computer sends a frame, with an empty packet if it has to */
+    for (uint32_t at = 0;; at += size) {
+        const uint32_t n = bytes - at < size ? bytes - at : size;
+        for (uint32_t i = 0; i < n; i++) net_out[i] = pattern(at + i);
+        net_out_at = 0, net_out_size = n;
+        plain[NET_RX / 4] |= RX_RXPKTRDY;
+        for (int i = 0; i < 4 && plain[NET_RX / 4] & RX_RXPKTRDY; i++) pump();
+        if (plain[NET_RX / 4] & RX_RXPKTRDY) return; /* the ring is full: it waits */
+        if (n < size) return;
+    }
+}
+
+static void net_take(uint32_t bytes) {
+    struct net_area *const net = USB_NET;
+    CHECK(net->from_host.put != net->from_host.get);
+    const uint8_t *slot = (uint8_t *)NET_SLOT(USB_NET_AT, 0, net->from_host.get++);
+    CHECK(!memcmp(slot, &bytes, 4));
+    for (uint32_t i = 0; i < bytes; i++) CHECK(slot[8 + i] == pattern(i));
+}
+
+static void ethernet(uint32_t size) {
+    static const uint32_t sizes[] = {14, 60, 63, 64, 65, 128, 511, 512, 513, 1024, 1025, 1513, 1514};
+    struct net_area *const net = USB_NET;
+    CHECK(control(0x81, 10, 0, 3, 1, 0) && answer[0] == 0);
+    CHECK(control(1, 11, 1, 3, 0, 0) && net->link && usb.net_on && !control(1, 11, 2, 3, 0, 0) && !control(1, 11, 1, 1, 0, 0));
+    CHECK(control(0x81, 10, 0, 3, 1, 0) && answer[0] == 1 && control(0x21, 0x43, 0xE, 2, 0, 0));
+    CHECK((plain[NET_TX / 4] & 0x7FF) == size && (plain[NET_RX / 4] & 0x7FF) == size);
+    CHECK(notice_size == 8 && notice[1] == 0 && notice[2] == 1); /* connected, */
+    notice_size = 0, plain[NOTICE_TX / 4] &= ~TX_TXPKTRDY;
+    pump();
+    CHECK(notice_size == 16 && notice[1] == 0x2A); /* and how fast */
+    notice_size = 0, plain[NOTICE_TX / 4] &= ~TX_TXPKTRDY;
+    for (uint32_t round = 0; round < 5; round++)
+        for (uint32_t i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) net_send(sizes[i], size), net_type(sizes[i], size), net_take(sizes[i]);
+    pump();
+    CHECK(notice_size == 0 && net->from_host.put == net->from_host.get && net->to_host.put == net->to_host.get);
+    /* Too long or too short: gone, and the next one is good */
+    const uint32_t dropped = net->from_host.dropped;
+    net_type(1515, size), net_type(4000, size), net_type(9, size), net_type(300, size), net_take(300);
+    CHECK(net->from_host.dropped == dropped + 3 && net->from_host.put == net->from_host.get);
+    /* A full ring stops the computer, and nothing is lost */
+    for (uint32_t i = 0; i < NET_SLOTS; i++) net_type(100 + i, size);
+    net_type(40, size);
+    CHECK(plain[NET_RX / 4] & RX_RXPKTRDY);
+    for (uint32_t i = 0; i < NET_SLOTS; i++) net_take(100 + i);
+    pump();
+    net_take(40);
+    /* Both at once with the console */
+    usb_putc('x');
+    char text[600];
+    net_type(200, size);
+    CHECK(receive(text) == 1 && text[0] == 'x');
+    net_take(200);
+    CHECK(control(2, 3, 0, 0x83, 0, 0) && control(0x82, 0, 0, 0x83, 2, 0) && answer[0] == 1 && control(2, 1, 0, 0x83, 0, 0));
+    CHECK(control(1, 11, 0, 3, 0, 0) && !net->link && !control(0x82, 0, 0, 0x83, 2, 0));
+    net->to_host.put++, pump();
+    CHECK(net->to_host.get == net->to_host.put); /* off: frames are lost and not kept */
+    CHECK(control(1, 11, 1, 3, 0, 0) && net->link);
+    notice_size = 0, plain[NOTICE_TX / 4] &= ~TX_TXPKTRDY, pump(), notice_size = 0, plain[NOTICE_TX / 4] &= ~TX_TXPKTRDY;
+}
+
 static void bus_reset(uint32_t speed) {
     plain[COMMON_INTR / 4] = BUS_RESET;
     usb_poll(model_now += 1000, HZ);
@@ -120,18 +222,18 @@ int main(void) {
         bus_reset((uint32_t)speed);
         CHECK(control(0x80, 6, 0x100, 0, 64, 0) && answer_size == 18 && answer[7] == 64);
         CHECK(control(0, 5, 9, 0, 0, 0) && plain[DEVICE_CONF / 4] == (9u << 24 | (uint32_t)speed));
-        CHECK(control(0x80, 6, 0x200, 0, 9, 0) && answer_size == 9 && answer[2] == 67);
-        CHECK(control(0x80, 6, 0x200, 0, 255, 0) && answer_size == 67);
+        CHECK(control(0x80, 6, 0x200, 0, 9, 0) && answer_size == 9 && answer[2] == 154);
+        CHECK(control(0x80, 6, 0x200, 0, 255, 0) && answer_size == 154);
         uint32_t at = 0, endpoints = 0, interfaces = 0;
-        for (; at < 67; at += answer[at]) {
+        for (; at < 154; at += answer[at]) {
             CHECK(answer[at] >= 2);
             interfaces += answer[at + 1] == 4;
             if (answer[at + 1] == 5) { endpoints++; if (answer[at + 3] == 2) CHECK((answer[at + 4] | answer[at + 5] << 8) == (int)size); }
         }
-        CHECK(at == 67 && endpoints == 3 && interfaces == 2);
-        for (uint16_t i = 0; i < 4; i++) CHECK(control(0x80, 6, 0x300 | i, 0x409, 255, 0) && answer_size == answer[0] && answer[1] == 3);
-        CHECK(control(0x80, 6, 0x302, 0x409, 255, 0) && answer_size == 66); /* more than one packet */
-        CHECK(!control(0x80, 6, 0x304, 0x409, 255, 0));
+        CHECK(at == 154 && endpoints == 6 && interfaces == 5);
+        for (uint16_t i = 0; i < 5; i++) CHECK(control(0x80, 6, 0x300 | i, 0x409, 255, 0) && answer_size == answer[0] && answer[1] == 3);
+        CHECK(control(0x80, 6, 0x302, 0x409, 255, 0) && answer_size == 50);
+        CHECK(!control(0x80, 6, 0x305, 0x409, 255, 0));
         CHECK(!control(0x80, 6, 0xF00, 0, 255, 0));
         CHECK(control(0x80, 6, 0x600, 0, 10, 0) && answer_size == 10);
         CHECK(control(0, 9, 1, 0, 0, 0) && usb.configured && (plain[TXCSR0 / 4] & 0x7FF) == size && (plain[RXCSR0 / 4] & 0x7FF) == size);
@@ -162,8 +264,9 @@ int main(void) {
         CHECK(got == OUT_ROOM - 1);
         CHECK(control(2, 3, 0, 0x81, 0, 0) && control(0x82, 0, 0, 0x81, 2, 0) && answer[0] == 1);
         CHECK(control(2, 1, 0, 0x81, 0, 0) && control(0x82, 0, 0, 0x81, 2, 0) && answer[0] == 0);
+        ethernet(size);
         /* The computer gives up in the middle and starts again */
-        const uint8_t s[8] = {0x80, 6, 0, 2, 0, 0, 67, 0};
+        const uint8_t s[8] = {0x80, 6, 0, 2, 0, 0, 154, 0};
         memcpy(ep0_out, s, 8), ep0_out_at = 0, ep0_out_size = 8;
         plain[EP0CSR / 4] |= EP0_SETUPPKTRDY;
         usb_poll(model_now += 1000, HZ);

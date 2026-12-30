@@ -1,12 +1,13 @@
-/* A USB serial port (CDC ACM) for the console, on MediaTek's MTU3 controller in device mode. By polling, without DMA and
- * without interrupts. Linux has set up the PHY, the clocks and the device role, and kexec leaves them on.
+/* A USB serial port (CDC ACM) for the console and a USB Ethernet adapter (CDC ECM) for macOS's en0, on MediaTek's MTU3
+ * controller in device mode. By polling, without DMA and without interrupts. Linux has set up the PHY, the clocks and the device role, and kexec leaves them on.
  *
  * What the registers do is from Linux's drivers/usb/mtu3 and MediaTek's older mu3d driver; the code is new.
  *
- * The test (usb_test.c) defines USB_READ and USB_WRITE itself. */
+ * The frames are in the rings of net.h, at USB_NET. The test (usb_test.c) defines USB_READ and USB_WRITE itself. */
 #ifndef ASTRO_USB_H
 #define ASTRO_USB_H
 #include <stdint.h>
+#include "net.h"
 
 #ifndef USB_READ
 #define USB_READ(at) (*(volatile uint32_t *)(uintptr_t)(USB_PA + (at)))
@@ -47,15 +48,18 @@ enum {
 #define SUSPENDM (1u << 0)
 #define BUS_RESET (1u << 2)
 
-#define DATA_EP 1u   /* in and out */
-#define NOTICE_EP 2u /* in; ACM wants one, and nothing is ever sent on it */
+/* Endpoints. The FIFO's units are 16 bytes. Both directions have 8 KiB of their own. */
+#define DATA_EP 1u       /* the console, in and out */
+#define NOTICE_EP 2u     /* in; ACM wants one, and nothing is ever sent on it */
+#define NET_EP 3u        /* Ethernet, in and out */
+#define NET_NOTICE_EP 4u /* in: that the cable is there */
 #define OUT_ROOM 0x4000u
 
 static struct {
-    uint32_t state;        /* the control transfer: 0 waits for a SETUP, 1 sends, 2 receives */
+    uint32_t state;        /* the control transfer: 0 waits for a SETUP, 1 sends, 2 receives, 3 has sent the last packet */
     const uint8_t *send;
     uint32_t left, zero;   /* zero: an empty packet has to follow */
-    uint32_t configured, open, broken, in_stall, out_stall;
+    uint32_t configured, open, broken, stalled; /* stalled: a bit for each endpoint, in ones from 16 on */
     uint64_t open_since, connect_at, connected;
     uint32_t setups, resets;
     uint8_t reply[2], line_coding[8];
@@ -63,45 +67,86 @@ static struct {
     uint32_t in_at, in_size;
     uint8_t out[OUT_ROOM]; /* what the console has printed: a ring */
     uint32_t out_from, out_to;
+    uint32_t net_on, notices;            /* the computer has switched the network on; notices still to send */
+    uint32_t sending, sent, send_bytes;  /* the frame to the computer */
+    uint32_t received, receive_too_long; /* the frame from it */
+    uint32_t frames_out, frames_in;
 } usb;
 
-static const uint8_t usb_device[18] = {18, 1, 0x00, 0x02, 2, 0, 0, 64, 0x09, 0x12, 0x01, 0x00, /* pid.codes' number for tests */
-                                       0x00, 0x01, 1, 2, 3, 1};
-static const uint8_t usb_qualifier[10] = {10, 6, 0x00, 0x02, 2, 0, 0, 64, 1, 0};
+static const uint8_t usb_device[18] = {18, 1, 0x00, 0x02, 0xEF, 2, 1, 64, 0x09, 0x12, 0x01, 0x00, /* pid.codes' number for tests */
+                                       0x01, 0x01, 1, 2, 3, 1};
+static const uint8_t usb_qualifier[10] = {10, 6, 0x00, 0x02, 0xEF, 2, 1, 64, 1, 0};
+#define USB_CONFIG_BYTES 154
 #define USB_CONFIG(name, type, size_low, size_high)                                                                          \
-    static const uint8_t name[67] = {9, type, 67, 0, 2, 1, 0, 0xC0, 0, /* own power */                                       \
-                                     9, 4, 0, 0, 1, 2, 2, 0, 0, /* the control interface, no AT commands */                  \
-                                     5, 0x24, 0, 0x10, 0x01, 5, 0x24, 1, 0, 1, 4, 0x24, 2, 6, 5, 0x24, 6, 0, 1,              \
-                                     7, 5, 0x80 | NOTICE_EP, 3, 16, 0, 9,                                                    \
-                                     9, 4, 1, 0, 2, 10, 0, 0, 0, /* the data interface */                                    \
-                                     7, 5, DATA_EP, 2, size_low, size_high, 0, 7, 5, 0x80 | DATA_EP, 2, size_low, size_high, 0}
+    static const uint8_t name[USB_CONFIG_BYTES] = {                                                                          \
+        9, type, USB_CONFIG_BYTES, 0, 4, 1, 0, 0xC0, 0, /* own power */                                                      \
+        8, 11, 0, 2, 2, 2, 0, 0, /* two interfaces are the serial port */                                                    \
+        9, 4, 0, 0, 1, 2, 2, 0, 0, /* no AT commands */                                                                      \
+        5, 0x24, 0, 0x10, 0x01, 5, 0x24, 1, 0, 1, 4, 0x24, 2, 6, 5, 0x24, 6, 0, 1,                                           \
+        7, 5, 0x80 | NOTICE_EP, 3, 16, 0, 9,                                                                                 \
+        9, 4, 1, 0, 2, 10, 0, 0, 0,                                                                                          \
+        7, 5, DATA_EP, 2, size_low, size_high, 0, 7, 5, 0x80 | DATA_EP, 2, size_low, size_high, 0,                           \
+        8, 11, 2, 2, 2, 6, 0, 0, /* and two are Ethernet */                                                                  \
+        9, 4, 2, 0, 1, 2, 6, 0, 0,                                                                                           \
+        5, 0x24, 0, 0x10, 0x01, 5, 0x24, 6, 2, 3,                                                                            \
+        13, 0x24, 15, 4, 0, 0, 0, 0, NET_FRAME_MAX & 255, NET_FRAME_MAX >> 8, 0, 0, 0,                                       \
+        7, 5, 0x80 | NET_NOTICE_EP, 3, 16, 0, 9,                                                                             \
+        9, 4, 3, 0, 0, 10, 0, 0, 0, /* off */                                                                                \
+        9, 4, 3, 1, 2, 10, 0, 0, 0, /* on */                                                                                 \
+        7, 5, NET_EP, 2, size_low, size_high, 0, 7, 5, 0x80 | NET_EP, 2, size_low, size_high, 0}
 USB_CONFIG(usb_config_high, 2, 0, 2);
 USB_CONFIG(usb_config_full, 2, 64, 0);
 USB_CONFIG(usb_other_high, 7, 0, 2);
 USB_CONFIG(usb_other_full, 7, 64, 0);
 static const uint8_t usb_languages[4] = {4, 3, 0x09, 0x04};
-static const char *const usb_strings[3] = {"AstroCrisp", "macOS console on the Astro Slide", "1"};
+/* The last one is the computer's MAC address. macOS has 02:41:43:00:00:02. */
+static const char *const usb_strings[4] = {"AstroCrisp", "macOS on the Astro Slide", "1", "024143000001"};
 
 static uint32_t usb_high_speed(void) {
     return (USB_READ(DEVICE_CONF) & 7u) == 3u;
 }
 
+static uint32_t usb_is_in(uint32_t endpoint) {
+    return endpoint >> 7;
+}
+
+static uint32_t usb_csr(uint32_t endpoint) {
+    return (usb_is_in(endpoint) ? TXCSR0 : RXCSR0) + 0x10u * ((endpoint & 15u) - 1u);
+}
+
+static uint32_t usb_bit(uint32_t endpoint) {
+    return (usb_is_in(endpoint) ? 1u << 16 : 1u) << (endpoint & 15u);
+}
+
+static void usb_endpoint(uint32_t endpoint, uint32_t on, uint32_t type, uint32_t size, uint32_t fifo, uint32_t packets) {
+    const uint32_t csr = usb_csr(endpoint);
+    USB_WRITE(EP_RST, usb_bit(endpoint)); /* the data toggle */
+    USB_WRITE(EP_RST, 0);
+    USB_WRITE(csr, on ? size : 0);
+    USB_WRITE(csr + 4u, on ? (packets - 1u) << 8 | type << 4 : 0);
+    USB_WRITE(csr + 8u, on ? (type ? 9u << 24 : 0) | 9u << 16 | fifo >> 4 : 0); /* 9: 512 bytes for each packet */
+    usb.stalled &= ~usb_bit(endpoint);
+}
+
+static void usb_net_switch(uint32_t on) {
+    const uint32_t size = usb_high_speed() ? 512u : 64u;
+    usb_endpoint(0x80u | NET_EP, on, 0, size, 0x800u, 4);
+    usb_endpoint(NET_EP, on, 0, size, 0x800u, 4);
+    usb.net_on = on;
+    usb.notices = on ? 2u : 0;
+    usb.sending = usb.received = usb.receive_too_long = 0;
+    USB_NET->link = on;
+}
+
 static void usb_endpoints(uint32_t on) {
     const uint32_t size = usb_high_speed() ? 512u : 64u;
-    USB_WRITE(EP_RST, 6u << 16 | 2u); /* the data toggles */
-    USB_WRITE(EP_RST, 0);
-    /* Room for two packets in each FIFO, whose units are 16 bytes; 9 is 512 bytes for a packet; type 1 is interrupt */
-    USB_WRITE(TXCSR0, on ? size : 0);
-    USB_WRITE(TXCSR0 + 4u, on ? 1u << 8 : 0);
-    USB_WRITE(TXCSR0 + 8u, on ? 9u << 16 : 0);
-    USB_WRITE(TXCSR0 + 0x10u, on ? 16u : 0);
-    USB_WRITE(TXCSR0 + 0x14u, on ? 1u << 4 : 0);
-    USB_WRITE(TXCSR0 + 0x18u, on ? 9u << 24 | 9u << 16 | 0x400u >> 4 : 0);
-    USB_WRITE(RXCSR0, on ? size : 0);
-    USB_WRITE(RXCSR0 + 4u, on ? 1u << 8 : 0);
-    USB_WRITE(RXCSR0 + 8u, on ? 9u << 16 : 0);
+    usb_endpoint(0x80u | DATA_EP, on, 0, size, 0, 2);
+    usb_endpoint(DATA_EP, on, 0, size, 0, 2);
+    usb_endpoint(0x80u | NOTICE_EP, on, 1, 16, 0x400u, 1);
+    usb_endpoint(0x80u | NET_NOTICE_EP, on, 1, 16, 0x600u, 1);
+    usb_net_switch(0);
     usb.configured = on;
-    usb.in_at = usb.in_size = usb.in_stall = usb.out_stall = 0;
+    usb.in_at = usb.in_size = 0;
 }
 
 static void usb_forget(void) { /* after a reset of the bus */
@@ -141,7 +186,7 @@ static const uint8_t *usb_string(uint32_t which, uint32_t *bytes) {
         *bytes = sizeof(usb_languages);
         return usb_languages;
     }
-    if (which > 3u) return 0;
+    if (which > 4u) return 0;
     uint32_t n = 2;
     for (const char *s = usb_strings[which - 1u]; *s && n < sizeof(text); s++) {
         text[n++] = (uint8_t)*s;
@@ -155,7 +200,7 @@ static const uint8_t *usb_string(uint32_t which, uint32_t *bytes) {
 
 static const uint8_t *usb_descriptor(uint32_t type, uint32_t which, uint32_t *bytes) {
     const uint32_t high = usb_high_speed();
-    *bytes = 67;
+    *bytes = USB_CONFIG_BYTES;
     switch (type) {
     case 1: *bytes = sizeof(usb_device); return usb_device;
     case 2: return which ? 0 : high ? usb_config_high : usb_config_full;
@@ -167,19 +212,24 @@ static const uint8_t *usb_descriptor(uint32_t type, uint32_t which, uint32_t *by
 }
 
 static void usb_halt(uint32_t endpoint, uint32_t on) {
-    const uint32_t in = endpoint >> 7, number = endpoint & 15u, csr = (in ? TXCSR0 : RXCSR0) + 0x10u * (number - 1u);
-    const uint32_t value = USB_READ(csr) & (in ? ~TX_SENTSTALL : ~(RX_SENTSTALL | RX_RXPKTRDY));
-    if (on) USB_WRITE(csr, value | TX_SENDSTALL); /* the bits are the same for both */
-    else {
+    const uint32_t csr = usb_csr(endpoint);
+    const uint32_t value = USB_READ(csr) & (usb_is_in(endpoint) ? ~TX_SENTSTALL : ~(RX_SENTSTALL | RX_RXPKTRDY));
+    if (on) {
+        USB_WRITE(csr, value | TX_SENDSTALL); /* the bits are the same for both */
+        usb.stalled |= usb_bit(endpoint);
+    } else {
         USB_WRITE(csr, (value & ~TX_SENDSTALL) | TX_SENTSTALL);
-        USB_WRITE(EP_RST, (in ? 1u << 16 : 1u) << number);
+        USB_WRITE(EP_RST, usb_bit(endpoint));
         USB_WRITE(EP_RST, 0);
+        usb.stalled &= ~usb_bit(endpoint);
     }
-    if (number == DATA_EP) *(in ? &usb.in_stall : &usb.out_stall) = on;
 }
 
 static uint32_t usb_is_endpoint(uint32_t endpoint) {
-    return usb.configured && (endpoint == DATA_EP || endpoint == (0x80u | DATA_EP) || endpoint == (0x80u | NOTICE_EP));
+    const uint32_t number = endpoint & 15u;
+    if (!usb.configured || endpoint & ~0x8Fu) return 0;
+    if (number == NET_EP) return usb.net_on;
+    return number == DATA_EP || (usb_is_in(endpoint) && (number == NOTICE_EP || number == NET_NOTICE_EP));
 }
 
 static void usb_setup(uint64_t now) {
@@ -199,7 +249,7 @@ static void usb_setup(uint64_t now) {
         break;
     case 0x8200:
         good = !(index & 15u) || usb_is_endpoint(index);
-        usb.reply[0] = (uint8_t)(index == (0x80u | DATA_EP) ? usb.in_stall : index == DATA_EP ? usb.out_stall : 0);
+        usb.reply[0] = (index & 15u) && good && (usb.stalled & usb_bit(index));
         usb.reply[1] = 0;
         data = usb.reply;
         bytes = 2;
@@ -225,12 +275,17 @@ static void usb_setup(uint64_t now) {
         if (good) usb_endpoints(value);
         break;
     case 0x810A:
-        usb.reply[0] = 0;
+        good = usb.configured && index < 4u;
+        usb.reply[0] = index == 3u && usb.net_on;
         data = usb.reply;
         bytes = 1;
         break;
     case 0x010B:
-        good = usb.configured && !value;
+        good = usb.configured && index < 4u && value <= (index == 3u);
+        if (good && index == 3u) usb_net_switch(value);
+        break;
+    case 0x2143: /* which frames the computer wants: it gets all */
+        good = index == 2u;
         break;
     case 0x2120: /* speed and format of the serial line: kept, without any effect */
         good = length == 7u;
@@ -309,7 +364,7 @@ static void usb_data(uint64_t now, uint64_t hz) {
             usb.in_size = !ready ? 0 : bytes < sizeof(usb.in) ? bytes : sizeof(usb.in);
         }
     }
-    if (!ready || usb.in_stall || usb.out_from == usb.out_to) return;
+    if (!ready || (usb.stalled & usb_bit(0x80u | DATA_EP)) || usb.out_from == usb.out_to) return;
     const uint32_t csr = USB_READ(TXCSR0);
     if (csr & (TX_FIFOFULL | TX_TXPKTRDY)) return;
     /* One byte less than a full packet, so that no empty one has to follow */
@@ -321,6 +376,81 @@ static void usb_data(uint64_t now, uint64_t hz) {
     }
     usb_fifo_write(FIFO0 + 0x10u * DATA_EP, packet, bytes);
     USB_WRITE(TXCSR0, (csr & ~TX_SENTSTALL) | TX_TXPKTRDY);
+}
+
+static void usb_notice(void) {
+    static const uint8_t text[2][16] = {{0xA1, 0x2A, 0, 0, 2, 0, 8, 0, 0, 0x84, 0xD7, 0x17, 0, 0x84, 0xD7, 0x17}, /* 400 Mbit/s */
+                                        {0xA1, 0x00, 1, 0, 2, 0, 0, 0}};                                    /* connected */
+    const uint32_t csr = USB_READ(usb_csr(0x80u | NET_NOTICE_EP));
+    if (csr & (TX_FIFOFULL | TX_TXPKTRDY)) return;
+    usb.notices--;
+    usb_fifo_write(FIFO0 + 0x10u * NET_NOTICE_EP, text[usb.notices], usb.notices ? 8u : 16u);
+    USB_WRITE(usb_csr(0x80u | NET_NOTICE_EP), (csr & ~TX_SENTSTALL) | TX_TXPKTRDY);
+}
+
+/* One packet of a frame each way; whether something moved. The rings are Device memory, so words only. */
+static uint32_t usb_net_step(void) {
+    const uint32_t size = usb_high_speed() ? 512u : 64u, fifo = FIFO0 + 0x10u * NET_EP, tx = usb_csr(0x80u | NET_EP), rx = usb_csr(NET_EP);
+    struct net_area *const net = USB_NET;
+    uint32_t moved = 0;
+    if (!usb.sending && net->to_host.get != net->to_host.put) {
+        const uint32_t bytes = *(volatile uint32_t *)NET_SLOT(USB_NET_AT, 1, net->to_host.get);
+        if (bytes < 14u || bytes > NET_FRAME_MAX) net->to_host.get++, net->to_host.dropped++;
+        else usb.sending = 1, usb.sent = 0, usb.send_bytes = bytes;
+    }
+    if (usb.sending) {
+        const uint32_t csr = USB_READ(tx);
+        if (!(csr & (TX_FIFOFULL | TX_TXPKTRDY))) {
+            const uint32_t left = usb.send_bytes - usb.sent, bytes = left < size ? left : size;
+            const uintptr_t from = NET_SLOT(USB_NET_AT, 1, net->to_host.get) + 8u + usb.sent;
+            uint32_t at = 0;
+            for (; at + 4u <= bytes; at += 4u) USB_WRITE(fifo, *(volatile uint32_t *)(from + at));
+            for (; at < bytes; at++) USB_WRITE8(fifo, *(volatile uint8_t *)(from + at));
+            USB_WRITE(tx, (csr & ~TX_SENTSTALL) | TX_TXPKTRDY);
+            usb.sent += bytes;
+            if (bytes < size) { /* a short packet, also an empty one, ends the frame */
+                usb.sending = 0;
+                usb.frames_out++;
+                net->to_host.get++;
+            }
+            moved = 1;
+        }
+    }
+    const uint32_t csr = USB_READ(rx);
+    if ((csr & RX_RXPKTRDY) && net->from_host.put - net->from_host.get < NET_SLOTS) {
+        const uint32_t bytes = USB_READ(rx + 0xCu) >> 16;
+        const uintptr_t to = NET_SLOT(USB_NET_AT, 0, net->from_host.put);
+        for (uint32_t at = 0; at < bytes; at += 4u) {
+            const uint32_t word = USB_READ(fifo);
+            if (8u + usb.received + at + 4u <= NET_SLOT_BYTES) *(volatile uint32_t *)(to + 8u + usb.received + at) = word;
+        }
+        USB_WRITE(rx, (csr & ~RX_SENTSTALL) | RX_RXPKTRDY);
+        if (usb.received + bytes <= NET_FRAME_MAX) usb.received += bytes;
+        else usb.receive_too_long = 1;
+        if (bytes < size) {
+            if (usb.receive_too_long || usb.received < 14u) net->from_host.dropped += usb.receive_too_long || usb.received;
+            else {
+                *(volatile uint32_t *)to = usb.received;
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                net->from_host.put++;
+                usb.frames_in++;
+            }
+            usb.received = usb.receive_too_long = 0;
+        }
+        moved = 1;
+    }
+    return moved;
+}
+
+/* Goes on while there is something to do, but not for ever: macOS stands still in the meantime */
+static void usb_net(uint64_t hz) {
+    if (!usb.net_on) {
+        USB_NET->to_host.get = USB_NET->to_host.put; /* no cable: frames are lost */
+        return;
+    }
+    if (usb.notices) usb_notice();
+    for (uint64_t start = USB_NOW(), last = start, t = start; t - start < hz / 2000u && t - last < hz / 50000u; t = USB_NOW())
+        if (usb_net_step()) last = t;
 }
 
 /* Off the bus, with the controller's device part as after a reset. usb_poll() connects it again, after a time in which
@@ -372,6 +502,7 @@ static void usb_poll(uint64_t now, uint64_t hz) {
     usb_control(now);
     for (uint64_t end = now + hz / 500u; (usb.state || usb.setups != setups) && USB_NOW() < end;) usb_control(now);
     usb_data(now, hz);
+    usb_net(hz);
 }
 
 static void usb_putc(char c) {
