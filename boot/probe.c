@@ -184,7 +184,8 @@ void probe_main(void) {
     value("failed", g_bad);
     put("\nroot# "); /* the EL2 stub now says that the script is done */
     for (uint64_t start = ticks(), n = 1;; n++) {
-        while (ticks() - start < n * hz) CALL(0xA2, 0);
+        while (ticks() - start < n * hz) /* echo what comes over USB */
+            if (CALL(0xA2, 0)) CALL(0xA1, (uint8_t)CALL(0xA3, 0));
         put("\n[PROBE] alive;");
         value("seconds", n);
     }

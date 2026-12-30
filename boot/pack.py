@@ -65,10 +65,11 @@ class Machine:
     gicd: tuple[int, int]
     gicr: tuple[int, int]
     watchdog: int
+    usb: int | None = None  # MTU3 in device mode, for the console
 
 
 MACHINES = {
-    "astro": Machine((0x0C00_0000, 0x1400_0000), (0x0C00_0000, 0x1_0000), (0x0C04_0000, 0x10_0000), 0x1000_7000),
+    "astro": Machine((0x0C00_0000, 0x1400_0000), (0x0C00_0000, 0x1_0000), (0x0C04_0000, 0x10_0000), 0x1000_7000, 0x1120_0000),
     # The watchdog is a page of RAM, which run_qemu.py reads.
     "qemu": Machine((0x0800_0000, 0x3800_0000), (0x0800_0000, 0x1_0000), (0x080A_0000, 0x10_0000), 0x7840_0000),
 }
@@ -241,7 +242,7 @@ def build_el2(machine: Machine, entry: int, script: tuple[str, ...], feed_second
     quoted = '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("?", "\\?") + '"'
     el2, symbols = build("el2", [CHIP / "rk3588_el2.S", HERE / "el2.c"], work, machine, "-static", "-Wl,-T", str(CHIP / "rk3588_el2.ld"),
                          f"-Wl,--defsym=el2_pa={EL2_PA:#x}", f"-DKERNEL_ENTRY_PA={entry:#x}", f"-DBOOT_ARGS_PA={BA_PA:#x}", f"-DCLOCK_PA={CLOCK_PA:#x}ULL",
-                         f"-DFEED_SECONDS={feed_seconds}", f"-DSCRIPT={quoted}")
+                         f"-DFEED_SECONDS={feed_seconds}", f"-DSCRIPT={quoted}", *([f"-DUSB_PA={machine.usb:#x}ULL"] if machine.usb else []))
     if symbols["__bss_end"] > EL2_PA + EL2_BYTES:
         raise PackError("the EL2 stub is too large")
     return el2 + bytes(EL2_BYTES - len(el2)), quoted

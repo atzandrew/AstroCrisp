@@ -197,13 +197,17 @@ Debian back. That is 1 of the 3 boots that this stage asks for; the image has no
 
 The order is by what a usable setup needs first. The GPU comes late.
 
-1. **USB host.** The Astro's controller is a standard xHCI one (Linux uses `xhci-mtk`), and macOS's kernel has Apple's
-   xHCI driver, hubs, keyboards, storage and network adapters. Malum has already attached that driver to a controller
-   that is not a real PCI device, on the Pi 5 (its `docs/APPLE-USB-STACK.md`). It works there for a keyboard and a
-   mouse; storage and networking are untried. We need the glue for MediaTek's port logic, first with the state that
-   Linux leaves, then with our own set-up.
-2. **Network, over USB.** Apple's kernel has drivers for common USB Ethernet adapters (CDC ECM and NCM, ASIX). This
-   gives networking without a new network driver.
+1. **USB, with the Astro as the device.** Its port is in device mode when Linux hands over, so this needs no hub, no
+   adapter and no 5 V from the Astro.
+   - **A serial console first,** in the EL2 stub (`boot/usb.h`), so the macOS side needs no driver. It gives a live shell.
+     Written on 2026-12-30 and tested against a model of the controller; not yet run on the Astro.
+   - **Then Ethernet over the same cable.** Apple's kernel has the function for it (`AppleUSBDeviceNCM`, on
+     `IOUSBDeviceFamily`), but its only device-mode controller driver is `AppleVirtIOUSBDeviceController`. So either that
+     driver gets a virtual controller from us, or a kext of our own does the whole job as an Ethernet interface.
+2. **USB host.** The controller is a standard xHCI one (Linux uses `xhci-mtk`), and macOS's kernel has Apple's xHCI
+   driver, hubs, keyboards, storage and network adapters (CDC ECM and NCM, ASIX). Malum has already attached that driver to
+   a controller that is not a real PCI device, on the Pi 5 (its `docs/APPLE-USB-STACK.md`). We need the glue for MediaTek's
+   port logic, the switch to the host role, and 5 V on the port from the MT6360.
 3. **Storage.** An installed macOS needs a disk. A USB drive avoids the UFS, which holds Debian and the calibration data.
    UFS itself comes later, read-only first.
 4. **Screen.** Send frames through the display path that Linux or LK set up, then a proper driver. Keep the OLED blank

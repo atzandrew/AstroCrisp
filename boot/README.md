@@ -9,6 +9,8 @@ translated kernel, its device tree and Apple's RAM disk.
 |---|---|
 | `start.S`, `loader.c` | Turns VHE off, starts the watchdog and the log, copies the parts into place |
 | `el2.c` | Stays at EL2: answers the kernel's hypervisor calls, keeps the log, types the script, feeds the watchdog |
+| `usb.h`, `usb_test.c` | The console as a USB serial port, on the MTU3 controller in device mode; its test on the computer against a model |
+| `70-astrocrisp.rules` | udev rule for the computer at the other end of the cable |
 | `log.h` | The log in pstore's console zone, and the watchdog registers |
 | `pack.py` | Apple's device tree and boot arguments for the Astro, the kernel patches, the image |
 | `run_qemu.py`, `fake_kexec.S` | Runs the QEMU image on a machine like the Astro, entered as from kexec |

@@ -6,7 +6,8 @@
  * - The kernel's five serial port functions are calls to here (pack.py). Output goes to the log in RAM. Input comes from
  *   a script, one line for each prompt of the shell.
  * - Each such call feeds the watchdog, for FEED_SECONDS. The kernel asks for input all the time, so this stops when the
- *   kernel hangs, and a good run ends by itself, too.
+ *   kernel hangs, and a good run ends by itself, too. A key typed over USB gives it TYPED_SECONDS more.
+ * - The console is a serial port on the USB cable, too (usb.h).
  *
  * The MMU is off here, so all memory is Device memory: no unaligned access and no atomics. */
 #include "log.h"
@@ -55,17 +56,31 @@ static uint32_t g_at, g_matched, g_line_open, g_done;
 static uint64_t g_feed_until, g_started, g_fed_at, g_longest;
 static uint32_t g_hungry;
 
-static uint64_t now(void) {
+static uint64_t ticks(void) {
     __asm__ volatile("isb");
     return READ(cntpct_el0);
 }
+
+#ifdef USB_PA
+#define USB_NOW() ticks()
+#include "usb.h"
+#define TYPED_SECONDS 900u
+#endif
+
+static uint32_t g_polls;
 
 static void log_since_start(const char *what) {
     const uint64_t hz = READ(cntfrq_el0);
     log_puts(TAG);
     log_puts(what);
-    log_value("ms", (now() - g_started) * 1000u / hz);
+    log_value("ms", (ticks() - g_started) * 1000u / hz);
     log_value("longest_ms_without_food", g_longest * 1000u / hz);
+    log_value("calls_for_input", g_polls);
+#ifdef USB_PA
+    log_value("usb_setups", usb.setups);
+    log_value("usb_resets", usb.resets);
+    log_value("usb_configured", usb.configured);
+#endif
     log_puts("\n");
 }
 
@@ -73,7 +88,7 @@ static void log_since_start(const char *what) {
  * long time without a call to here. */
 static void tick(void) {
     static uint64_t next;
-    const uint64_t t = now(), second = READ(cntfrq_el0);
+    const uint64_t t = ticks(), second = READ(cntfrq_el0);
     if (!next) next = g_started + second;
     for (; t >= next; next += second) ++*(volatile uint32_t *)(uintptr_t)CLOCK_PA;
 }
@@ -81,7 +96,7 @@ static void tick(void) {
 static void feed(void) {
     tick();
     if (g_hungry) return;
-    const uint64_t t = now();
+    const uint64_t t = ticks();
     if (t - g_fed_at > g_longest) g_longest = t - g_fed_at;
     g_fed_at = t;
     if (t < g_feed_until) {
@@ -94,10 +109,16 @@ static void feed(void) {
 
 static uint64_t console(uint32_t function, uint64_t value) {
     feed();
+#ifdef USB_PA
+    usb_poll(ticks(), READ(cntfrq_el0));
+#endif
     switch (function) {
     case CONSOLE_SEND: {
         const char c = (char)value;
         log_putc(c);
+#ifdef USB_PA
+        usb_putc(c);
+#endif
         g_matched = c == g_prompt[g_matched] ? g_matched + 1u : c == g_prompt[0];
         if (g_prompt[g_matched]) return value;
         g_matched = 0;
@@ -109,8 +130,19 @@ static uint64_t console(uint32_t function, uint64_t value) {
         return value;
     }
     case CONSOLE_HAS_INPUT:
+        ++g_polls;
+#ifdef USB_PA
+        if (!g_line_open) return usb_has_input();
+#endif
         return g_line_open;
     default: {
+#ifdef USB_PA
+        if (!g_line_open && usb_has_input()) {
+            const uint64_t until = ticks() + READ(cntfrq_el0) * TYPED_SECONDS;
+            if (!g_hungry && until > g_feed_until) g_feed_until = until;
+            return usb_getc();
+        }
+#endif
         if (!g_line_open) return 0;
         const char c = g_script[g_at++];
         if (c == '\r' || !g_script[g_at]) g_line_open = 0;
@@ -226,11 +258,22 @@ static void reset_gic(void) {
 }
 
 void el2_main(void) {
-    g_started = g_fed_at = now();
+    g_started = g_fed_at = ticks();
     g_feed_until = g_started + READ(cntfrq_el0) * FEED_SECONDS;
     watchdog_feed();
     line("one core;", "midr", READ(midr_el1), "mpidr", READ(mpidr_el1), "cntfrq", READ(cntfrq_el0));
     line("features;", "mmfr0", READ(id_aa64mmfr0_el1), "mmfr1", READ(id_aa64mmfr1_el1), "isar0", READ(id_aa64isar0_el1));
+
+#ifdef USB_PA
+    log_puts(TAG "USB as Linux left it;");
+    log_value("clocks", USB_READ(PW_STS1));
+    log_value("u2_ctrl", USB_READ(U2_CTRL));
+    log_value("power", USB_READ(POWER));
+    log_value("device_control", USB_READ(DEVICE_CONTROL));
+    log_value("opstate", USB_READ(OPSTATE));
+    log_puts("\n");
+    usb_start(ticks(), READ(cntfrq_el0));
+#endif
 
     WRITE(hcr_el2, HCR_RW | HCR_TIDCP | HCR_TSC);
     WRITE(vttbr_el2, 0);
