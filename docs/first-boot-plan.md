@@ -191,7 +191,8 @@ hw.ncpu: 1
 ```
 
 macOS then ran until the 3 minutes were over, never more than 0.6 s without a call to the stub, and the watchdog brought
-Debian back. That is 1 of the 3 boots that this stage asks for; the image has not changed since.
+Debian back. That is 1 of the 3 boots that this stage asks for. The second, with the USB console added to the EL2
+stub, went well on the same day.
 
 ## After the first shell
 
@@ -201,7 +202,7 @@ The order is by what a usable setup needs first. The GPU comes late.
    adapter and no 5 V from the Astro.
    - **A serial console first,** in the EL2 stub (`boot/usb.h`), so the macOS side needs no driver. It gives a live shell.
      **It works on the Astro (2026-12-30)** with the stage 2 test program: high speed, and texts of 1 to
-     4000 bytes came back whole. With macOS it has not run yet.
+     4000 bytes came back whole. With macOS it is a live root shell: `boot/console.py` on the computer.
    - **Then Ethernet over the same cable.** Apple's kernel has the function for it (`AppleUSBDeviceNCM`, on
      `IOUSBDeviceFamily`), but its only device-mode controller driver is `AppleVirtIOUSBDeviceController`. So either that
      driver gets a virtual controller from us, or a kext of our own does the whole job as an Ethernet interface.
