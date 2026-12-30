@@ -216,7 +216,9 @@ The order is by what a usable setup needs first. The GPU comes late.
 4. **Screen.** **The console works on the panel (2026-12-30):** Linux leaves the display on, and the EL2 stub draws the text
    and sends the pictures (`boot/screen.h`). It shows everything from the kernel's first line, also a panic. Next is a
    framebuffer that macOS itself can draw into, for the setup assistant and the desktop.
-5. **Keyboard and touch.** i2c8 and the AW9523, then the GT9897.
+5. **Keyboard and touch.** **The keyboard types into the console (2026-12-30):** the EL2 stub reads the AW9523 on i2c8
+   (`boot/keyboard.h`). The desktop needs it as a HID keyboard, through a kext. Then the GT9897 touchscreen as a pointer,
+   once there is something to point at.
 6. **More cores.** The four A55s, then the A76s. The cores are numbered in Aff1, which Malum notes Apple's GIC driver does
    not expect. macOS also expects matching cores in a virtual machine, and the two types have different instruction caches.
 7. **Wi-Fi.** The radio is inside the MT6873 and macOS has no driver for it, so this is a new driver and a large one.
@@ -228,6 +230,8 @@ Starting without Linux comes last. It needs a small first stage in `boot_a` that
 
 - **EP0 of the MTU3:** `TXPKTRDY` reads 0 right after it is written. `FIFOFULL` shows if the computer has taken the packet.
   Setting `DATAEND` before that loses the packet, and the computer waits five seconds. Linux waits for an interrupt instead.
+- **I2C clocks:** `i2c_sel`, `infra_i2c0` and the gate of the bus itself have to come on in that order. Linux switches all three
+  off between transfers. An access to the inner ones without the outer ones blocks the core, and the bus needs a reset.
 - **A bus reset** may only clear the address in `DEVICE_CONF`. The rest of the register belongs to the speed negotiation.
 - **pstore after a reset:** LK saves the log to `expdb` after a watchdog timeout. After any other reset it restores the last
   saved one, so Debian shows an old log. The EL2 stub therefore resets the board by a timeout of a second.

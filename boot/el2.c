@@ -6,9 +6,9 @@
  * - The kernel's five serial port functions are calls to here (pack.py). Output goes to the log in RAM. Input comes from
  *   a script, one line for each prompt of the shell.
  * - Each such call feeds the watchdog, for FEED_SECONDS. The kernel asks for input all the time, so this stops when the
- *   kernel hangs, and a good run ends by itself, too. A key typed over USB gives it TYPED_SECONDS more,
+ *   kernel hangs, and a good run ends by itself, too. A key typed on the Astro or over USB gives it TYPED_SECONDS more,
  *   and a break on that serial port resets the board at once.
- * - The console is on the panel, too (screen.h).
+ * - The console is on the panel, too (screen.h), and the Astro's own keyboard types into it (keyboard.h).
  * - The console is a serial port on the USB cable, too, and macOS's en0 is an Ethernet adapter there (usb.h, net.h).
  *
  * The MMU is off here, so all memory is Device memory: no unaligned access and no atomics. */
@@ -72,11 +72,14 @@ static uint64_t ticks(void) {
 #define USB_NET NET_AREA
 #define USB_NET_AT NET_PA
 #include "usb.h"
-#define TYPED_SECONDS 900u
 #else
 #include "net_test.h"
 #endif
 
+#define TYPED_SECONDS 900u
+#ifdef KEYBOARD
+#include "keyboard.h"
+#endif
 #include "screen.h"
 
 static void also(char c) {
@@ -88,6 +91,30 @@ static void also(char c) {
 }
 
 static uint32_t g_polls;
+
+/* What somebody types, on the Astro or on the computer */
+static uint32_t typed(void) {
+#ifdef KEYBOARD
+    if (kb_has_input()) return 1;
+#endif
+#ifdef USB_PA
+    if (usb_has_input()) return 1;
+#endif
+    return 0;
+}
+
+static uint64_t typed_char(void) {
+    const uint64_t until = ticks() + READ(cntfrq_el0) * TYPED_SECONDS;
+    if (!g_hungry && until > g_feed_until) g_feed_until = until;
+#ifdef KEYBOARD
+    if (kb_has_input()) return (uint8_t)kb_getc();
+#endif
+#ifdef USB_PA
+    return usb_getc();
+#else
+    return 0;
+#endif
+}
 
 static void log_since_start(const char *what) {
     const uint64_t hz = READ(cntfrq_el0);
@@ -101,6 +128,12 @@ static void log_since_start(const char *what) {
     log_value("pictures_done", screen.done);
 #ifdef DISPLAY
     if (screen.on) log_value("dsi", DISP(DSI_STATUS));
+#endif
+#ifdef KEYBOARD
+    log_value("kb_on", kb.on);
+    log_value("kb_keys", kb.keys);
+    log_value("kb_errors", kb.errors);
+    log_value("kb_ghosts", kb.ghosts);
 #endif
 #ifdef USB_PA
     log_value("usb_setups", usb.setups);
@@ -153,6 +186,9 @@ static void feed(void) {
 static uint64_t console(uint32_t function, uint64_t value) {
     feed();
     screen_poll(ticks(), READ(cntfrq_el0));
+#ifdef KEYBOARD
+    kb_poll(ticks(), READ(cntfrq_el0));
+#endif
 #ifdef USB_PA
     usb_poll(ticks(), READ(cntfrq_el0));
     if (usb.broken) {
@@ -179,19 +215,9 @@ static uint64_t console(uint32_t function, uint64_t value) {
     }
     case CONSOLE_HAS_INPUT:
         ++g_polls;
-#ifdef USB_PA
-        if (!g_line_open) return usb_has_input();
-#endif
-        return g_line_open;
+        return g_line_open || typed();
     default: {
-#ifdef USB_PA
-        if (!g_line_open && usb_has_input()) {
-            const uint64_t until = ticks() + READ(cntfrq_el0) * TYPED_SECONDS;
-            if (!g_hungry && until > g_feed_until) g_feed_until = until;
-            return usb_getc();
-        }
-#endif
-        if (!g_line_open) return 0;
+        if (!g_line_open) return typed() ? typed_char() : 0;
         const char c = g_script[g_at++];
         if (c == '\r' || !g_script[g_at]) g_line_open = 0;
         return (uint8_t)c;
@@ -270,6 +296,9 @@ void el2_from_el1(struct regs *r) {
 #else
             far_poll(ticks(), READ(cntfrq_el0));
 #endif
+#ifdef KEYBOARD
+            kb_poll(ticks(), READ(cntfrq_el0));
+#endif
             screen_poll(ticks(), READ(cntfrq_el0));
             return;
         }
@@ -338,6 +367,12 @@ void el2_main(void) {
 #endif
 
     screen_start(ticks());
+#ifdef KEYBOARD
+    kb_start(READ(cntfrq_el0));
+    line("keyboard;", "id", kb.id, "tries", kb.tries, "result", kb.result);
+    line("its bus;", "clock", KB_REG32(0x100000b0u), "gate", KB_REG32(0x10001090u), "inner_gate", KB_REG32(0x11d03e00u));
+    line("its pins;", "mode", KB_REG32(0x100053f0u), "in", KB_REG32(0x10005200u), "debug", KB_I2C(0xe4));
+#endif
 
     WRITE(hcr_el2, HCR_RW | HCR_TIDCP | HCR_TSC);
     WRITE(vttbr_el2, 0);

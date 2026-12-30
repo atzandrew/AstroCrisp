@@ -11,6 +11,7 @@ translated kernel, its device tree and Apple's RAM disk.
 | `el2.c` | Stays at EL2: answers the kernel's hypervisor calls, keeps the log, types the script, feeds the watchdog |
 | `usb.h`, `usb_test.c` | The console as a USB serial port and macOS's network as a USB Ethernet adapter (CDC ECM), on the MTU3 controller in device mode; its test on the computer against a model |
 | `net.h`, `net_test.h` | The frames between macOS's driver (`../kext`) and the EL2 stub; for QEMU, a computer at the other end that answers and sends pings |
+| `keyboard.h`, `keyboard_test.c` | The Astro's keyboard as input for the console, with Planet's US layout; Fn+Tab is Escape. Its test on the computer against a model |
 | `screen.h`, `font.h` | The console as text on the panel; the font is Spleen (BSD-2-Clause, in the file) |
 | `console.py`, `70-astrocrisp.rules` | For the computer at the other end of the cable: a terminal for the shell, or `--reset`; and its udev rule |
 | `log.h` | The log in pstore's console zone, and the watchdog registers |

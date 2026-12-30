@@ -4,7 +4,7 @@ An attempt to run macOS (desktop macOS, not iOS or iPadOS) on the bare metal of 
 Astro Slide 5G, which has a MediaTek Dimensity 800 (MT6873).
 
 **Status (2026-12-30): on the Astro, macOS 27.2.1 boots to its root shell, on one core. Its console is on the Astro's
-screen and, for typing, on a USB cable. The same cable is macOS's network, `en0`. No storage, keyboard, touch or desktop yet.**
+screen, and the Astro's own keyboard types into it. It is on a USB cable, too. The same cable is macOS's network, `en0`. No storage, touch or desktop yet.**
 Apple's desktop shaders compile for the Astro's GPU, but have not run on it.
 
 It builds on [Project Malum](https://github.com/Cam396/ProjectMalum) (MIT), which runs macOS 27.2.1 on the
