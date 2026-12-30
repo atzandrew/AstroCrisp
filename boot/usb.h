@@ -55,7 +55,7 @@ static struct {
     uint32_t state;        /* the control transfer: 0 waits for a SETUP, 1 sends, 2 receives */
     const uint8_t *send;
     uint32_t left, zero;   /* zero: an empty packet has to follow */
-    uint32_t configured, open, in_stall, out_stall;
+    uint32_t configured, open, broken, in_stall, out_stall;
     uint64_t open_since, connect_at, connected;
     uint32_t setups, resets;
     uint8_t reply[2], line_coding[8];
@@ -71,7 +71,7 @@ static const uint8_t usb_qualifier[10] = {10, 6, 0x00, 0x02, 2, 0, 0, 64, 1, 0};
 #define USB_CONFIG(name, type, size_low, size_high)                                                                          \
     static const uint8_t name[67] = {9, type, 67, 0, 2, 1, 0, 0xC0, 0, /* own power */                                       \
                                      9, 4, 0, 0, 1, 2, 2, 0, 0, /* the control interface, no AT commands */                  \
-                                     5, 0x24, 0, 0x10, 0x01, 5, 0x24, 1, 0, 1, 4, 0x24, 2, 2, 5, 0x24, 6, 0, 1,              \
+                                     5, 0x24, 0, 0x10, 0x01, 5, 0x24, 1, 0, 1, 4, 0x24, 2, 6, 5, 0x24, 6, 0, 1,              \
                                      7, 5, 0x80 | NOTICE_EP, 3, 16, 0, 9,                                                    \
                                      9, 4, 1, 0, 2, 10, 0, 0, 0, /* the data interface */                                    \
                                      7, 5, DATA_EP, 2, size_low, size_high, 0, 7, 5, 0x80 | DATA_EP, 2, size_low, size_high, 0}
@@ -238,6 +238,9 @@ static void usb_setup(uint64_t now) {
     case 0xA121:
         data = usb.line_coding;
         bytes = 7;
+        break;
+    case 0x2123: /* a break; 0 is its end */
+        usb.broken |= value != 0;
         break;
     case 0x2122: /* bit 0, DTR: a program on the computer has the port open */
         if ((value & 1u) && !usb.open) usb.open_since = now;

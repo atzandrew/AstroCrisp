@@ -139,6 +139,8 @@ int main(void) {
         const uint8_t coding[7] = {0, 0x10, 0x0E, 0, 0, 0, 8};
         CHECK(control(0x21, 0x20, 0, 0, 7, coding) && control(0xA1, 0x21, 0, 0, 7, 0) && !memcmp(answer, coding, 7));
         CHECK(!control(0x21, 0x02, 0, 0, 4, coding) && !control(0x40, 0x33, 0, 0, 0, 0));
+        CHECK(control(0x21, 0x23, 0, 0, 0, 0) && !usb.broken && control(0x21, 0x23, 0xFFFF, 0, 0, 0) && usb.broken);
+        usb.broken = 0;
         /* Nobody has the port open: nothing goes out. In the first half second typing is dropped. */
         usb.out_from = usb.out_to = 0;
         for (const char *s = "hello"; *s; s++) usb_putc(*s);

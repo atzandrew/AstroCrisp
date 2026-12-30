@@ -200,7 +200,8 @@ The order is by what a usable setup needs first. The GPU comes late.
 1. **USB, with the Astro as the device.** Its port is in device mode when Linux hands over, so this needs no hub, no
    adapter and no 5 V from the Astro.
    - **A serial console first,** in the EL2 stub (`boot/usb.h`), so the macOS side needs no driver. It gives a live shell.
-     Written on 2026-12-30 and tested against a model of the controller; not yet run on the Astro.
+     **It works on the Astro (2026-12-30)** with the stage 2 test program: high speed, and texts of 1 to
+     4000 bytes came back whole. With macOS it has not run yet.
    - **Then Ethernet over the same cable.** Apple's kernel has the function for it (`AppleUSBDeviceNCM`, on
      `IOUSBDeviceFamily`), but its only device-mode controller driver is `AppleVirtIOUSBDeviceController`. So either that
      driver gets a virtual controller from us, or a kext of our own does the whole job as an Ethernet interface.

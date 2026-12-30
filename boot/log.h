@@ -19,6 +19,10 @@ static inline void watchdog_feed(void) {
     WDT(0x08) = 0x1971u;
 }
 
+static inline void watchdog_reset(void) {
+    WDT(0x14) = 0x1209u;
+}
+
 static inline void watchdog_start(void) {
     WDT(0x04) = (WDT_SECONDS << 6) << 5 | 0x8u;
     watchdog_feed();

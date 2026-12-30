@@ -6,7 +6,8 @@
  * - The kernel's five serial port functions are calls to here (pack.py). Output goes to the log in RAM. Input comes from
  *   a script, one line for each prompt of the shell.
  * - Each such call feeds the watchdog, for FEED_SECONDS. The kernel asks for input all the time, so this stops when the
- *   kernel hangs, and a good run ends by itself, too. A key typed over USB gives it TYPED_SECONDS more.
+ *   kernel hangs, and a good run ends by itself, too. A key typed over USB gives it TYPED_SECONDS more,
+ *   and a break on that serial port resets the board at once.
  * - The console is a serial port on the USB cable, too (usb.h).
  *
  * The MMU is off here, so all memory is Device memory: no unaligned access and no atomics. */
@@ -111,6 +112,13 @@ static uint64_t console(uint32_t function, uint64_t value) {
     feed();
 #ifdef USB_PA
     usb_poll(ticks(), READ(cntfrq_el0));
+    if (usb.broken) {
+        log_since_start("\n" TAG "a break on USB: reset;");
+        g_hungry = 1;
+        __asm__ volatile("dsb sy");
+        watchdog_reset();
+        for (;;) __asm__ volatile("wfe");
+    }
 #endif
     switch (function) {
     case CONSOLE_SEND: {
