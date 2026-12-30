@@ -16,7 +16,7 @@ import build_malum_kext  # noqa: E402
 import gen_vma2_kpi  # noqa: E402
 
 WORK, BUILD = pack.MALUM / "build/work", HERE.parent / "build/kext"
-SOURCES = ("astro_entry.cpp", "astro_net.cpp", "astro_display.cpp", "astro_iomfb.cpp", "astro_frames.cpp", "rk3588_eth_registry.cpp", "osmetaclass_lock.cpp", "kext_runtime.cpp")
+SOURCES = ("astro_entry.cpp", "astro_net.cpp", "astro_display.cpp", "astro_gpu.cpp", "astro_iomfb.cpp", "astro_frames.cpp", "rk3588_eth_registry.cpp", "osmetaclass_lock.cpp", "kext_runtime.cpp")
 
 
 # What macOS sees of the display is Malum's service for the RK3588's HDMI output. These copies are for the Astro's panel.
@@ -71,7 +71,7 @@ def main() -> None:
     lines += [f"#define ASTRO_NET_PA {pack.NET_PA:#x}ULL", f"#define ASTRO_NET_BYTES {pack.NET_BYTES:#x}u", f"#define PICTURES_PA {pack.PICTURES_PA:#x}ULL"]
     (BUILD / "astro_addresses.h").write_text("/* made by build.py */\n#pragma once\n" + "\n".join(lines) + "\n")
     board = board_file.Board(folder=HERE, name="Astro Slide 5G", sources=SOURCES,
-                             folders=(BUILD, pack.MALUM / "core/kext", pack.MALUM / "drivers/experimental/rk3588", HERE))
+                             folders=(BUILD, pack.MALUM / "core/kext", pack.MALUM / "drivers/experimental/rk3588", pack.MALUM / "drivers/experimental/mali-g610", HERE))
     board_file.find = lambda name, experimental=False: board
     sys.argv = [sys.argv[0], "--kc-ref", str(WORK / "vma2_arm64.img"), "--kc-in", str(WORK / "vma2_arm64_e.img"),
                 "--kc-out", str(BUILD / "vma2_astro.img"), "--build-dir", str(BUILD)]

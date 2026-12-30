@@ -2,7 +2,7 @@
 
 The goal is Metal on the Astro's Mali-G57 MC4, enough for macOS to draw its desktop. The work can start before
 macOS boots on the device. Apple's window server shaders draw correctly on the Astro's GPU under Debian (step 2).
-macOS itself does not use the GPU yet.
+In macOS, our kernel driver starts the GPU and has run a first job (steps 3 and 4). Nothing draws with it yet.
 
 ## What exists
 
@@ -67,10 +67,27 @@ Not tried on the GPU: blurs, shadows, colour correction, noise, YCbCr, and all o
 The part of the kernel driver that does not depend on macOS: page tables, job slots, interrupts, faults and
 resets. Test it on a computer against a model of the registers, as Malum does for the G610.
 
+**Started (2026-12-30).** [`kext/gpu_hw.hpp`](../kext/gpu_hw.hpp) starts the GPU and runs one job at a time, by looking at the
+registers and not with interrupts. Page tables and address spaces are Malum's for the G610, unchanged. `kext/gpu_test.cpp`
+is its test against a model.
+
+**In macOS on the Astro** ([`kext/astro_gpu.cpp`](../kext/astro_gpu.cpp), `pack.py --extra-args astro_gpu=1`) it starts in about
+0.1 ms, and a job writes a 64-bit value to RAM through our page tables. macOS reads the right value.
+
+Still to do: interrupts, faults and resets while in use, buffers and address spaces for programs, tiler heaps, and an
+interface like the one of Malum's driver.
+
 ### 4. Record how the GPU is powered up
 
 Clocks, rails, power domains and their order, from the working Linux driver. The GPU's supply is a PMIC rail, and
 the first macOS boots leave the PMIC alone, so this is a record only.
+
+**Not needed for now (2026-12-30).** Our Linux never switches the GPU off, also when idle: supply 0.5625 V, clock 358 MHz, MFG0 to
+MFG6 on. `boot/stage2.sh` also keeps the driver awake until kexec, and macOS takes the GPU over like that. The driver reads the
+power controller's status (`0x1000616c` and `0x10006170`, bits 2 to 8) before it touches the GPU. It changes no voltage, clock or
+domain, so the GPU stays at 358 MHz, the lowest of Linux's steps. The highest is 748 MHz.
+
+Interrupts, from Linux's device tree: SPI 365 (job), 364 (MMU), 363 (GPU), all level, active high.
 
 ## Later
 

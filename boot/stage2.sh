@@ -19,6 +19,8 @@ if [ -e "$here/keep_display.ko" ]; then
     insmod "$here/keep_display.ko" || echo "the display will be off"
     echo 0 > /sys/class/graphics/fb0/blank || true
 fi
+# The GPU stays awake, with its power and clock on, for macOS's driver (kext/astro_gpu.cpp)
+echo on > /sys/bus/platform/devices/13000000.gpu/power/control || echo "no GPU"
 sync
 echo "kexec now"
 systemctl kexec
