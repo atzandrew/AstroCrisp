@@ -87,14 +87,22 @@ static void timer_interrupt(void) {
     WRITE("S3_0_C4_C6_0", 0xFFu);                         /* ICC_PMR_EL1 */
     WRITE("S3_0_C12_C12_7", 1u);                          /* ICC_IGRPEN1_EL1 */
     R32(sgi + 0x100u) = 1u << 27;
-    const uint64_t start = ticks(); /* before the timer, or the time comes out too short */
-    WRITE("cntv_tval_el0", hz / 100u);
-    WRITE("cntv_ctl_el0", 1u);
-    while (!(READ("isr_el1") & 0x80u) && ticks() - start < hz) {}
-    const uint64_t took = ticks() - start, which = READ("S3_0_C12_C12_0"); /* ICC_IAR1_EL1 */
-    WRITE("cntv_ctl_el0", 0u);
-    if (which < 1020u) WRITE("S3_0_C12_C12_1", which); /* ICC_EOIR1_EL1 */
-    result("the timer interrupts;", which == 27u && took >= hz / 100u && took < hz / 50u);
+    /* More than one: with EOImode left on, only the first comes */
+    uint32_t good = 0;
+    uint64_t took = 0, which = 0;
+    for (uint32_t i = 0; i < 5u && good == i; i++) {
+        const uint64_t start = ticks(); /* before the timer, or the time comes out too short */
+        WRITE("cntv_tval_el0", hz / 100u);
+        WRITE("cntv_ctl_el0", 1u);
+        while (!(READ("isr_el1") & 0x80u) && ticks() - start < hz) {}
+        took = ticks() - start;
+        which = READ("S3_0_C12_C12_0"); /* ICC_IAR1_EL1 */
+        WRITE("cntv_ctl_el0", 0u);
+        if (which < 1020u) WRITE("S3_0_C12_C12_1", which); /* ICC_EOIR1_EL1 */
+        good += which == 27u && took >= hz / 100u && took < hz / 50u;
+    }
+    result("the timer interrupts, five times;", good == 5u);
+    value("good", good);
     value("interrupt", which);
     value("after_us", took * 1000000u / hz);
     WRITE("S3_0_C12_C12_7", 0u);

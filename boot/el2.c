@@ -19,6 +19,8 @@
 
 #define ICC_SRE_EL2 S3_4_C12_C9_5
 #define ICC_IGRPEN1_EL1 S3_0_C12_C12_7
+#define ICC_CTLR_EL1 S3_0_C12_C12_4
+#define ICC_AP1R0_EL1 S3_0_C12_C9_0
 #define ICH_HCR_EL2 S3_4_C12_C11_0
 #define HCR_TSC (1ULL << 19)     /* SMC from EL1 comes here */
 #define HCR_TIDCP (1ULL << 20)   /* and so do registers that are not Arm's: Apple's own */
@@ -205,6 +207,24 @@ void el2_not_expected(const struct regs *r) {
     for (;;) __asm__ volatile("wfe");
 }
 
+/* The GIC as after a reset, not as Linux leaves it. Linux at EL2 sets EOImode: the end of an interrupt then does not
+ * deactivate it. Apple's kernel does not change that bit, so it would get each interrupt once: one tick of its timer, and
+ * it stops at the first thing that has to wait. What belongs to the Secure side ignores these writes. */
+static void reset_gic(void) {
+    WRITE(ICC_IGRPEN1_EL1, 0); /* no interrupt before the kernel's driver is there */
+    WRITE(ICC_CTLR_EL1, 0);
+    WRITE(ICC_AP1R0_EL1, 0);
+    __asm__ volatile("isb");
+    const uint64_t sgi = GICR_PA + 0x10000u;
+    const uint32_t banks = (*(volatile uint32_t *)(uintptr_t)(GICD_PA + 4u) & 31u) + 1u;
+    for (uint32_t i = 0; i < banks; i++) {
+        const uint64_t at = (i ? GICD_PA : sgi) + 4u * i;
+        *(volatile uint32_t *)(uintptr_t)(at + 0x180u) = ~0u; /* disabled */
+        *(volatile uint32_t *)(uintptr_t)(at + 0x380u) = ~0u; /* not active */
+    }
+    __asm__ volatile("dsb sy\n\tisb");
+}
+
 void el2_main(void) {
     g_started = g_fed_at = now();
     g_feed_until = g_started + READ(cntfrq_el0) * FEED_SECONDS;
@@ -222,7 +242,8 @@ void el2_main(void) {
     WRITE(vmpidr_el2, 0x80000000u); /* cpu0 of the device tree; it is core 0 of the GIC, too */
     WRITE(ICC_SRE_EL2, 0xf);        /* EL1 has the GIC's CPU interface as registers */
     __asm__ volatile("isb");
-    WRITE(ICC_IGRPEN1_EL1, 0); /* no interrupt before the kernel's driver is there */
+    line("Linux left;", "icc_ctlr", READ(ICC_CTLR_EL1), 0, 0, 0, 0);
+    reset_gic();
     WRITE(ICH_HCR_EL2, ICH_HCR_TALL0);
     WRITE(sctlr_el1, 0x30d00800); /* MMU and caches off: the bits that have to be 1 */
     WRITE(cpacr_el1, 3u << 20);   /* FP and SIMD on */

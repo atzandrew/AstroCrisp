@@ -22,6 +22,11 @@ _start:
     msr     cntp_ctl_el0, x1
     msr     cntv_cval_el0, xzr
     msr     cntv_ctl_el0, x1
+    mov     x1, #0xf
+    msr     S3_4_C12_C9_5, x1       /* ICC_SRE_EL2 */
+    isb
+    mov     x1, #2
+    msr     S3_0_C12_C12_4, x1      /* ICC_CTLR_EL1: EOImode, the end of an interrupt does not deactivate it */
     mov     x1, xzr
     mov     x2, xzr
     mov     x3, xzr

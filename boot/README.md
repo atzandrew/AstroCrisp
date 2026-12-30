@@ -3,7 +3,7 @@
 Makes one file with the header of an arm64 Linux `Image`, for kexec. It holds a loader, a small EL2 stub, macOS's
 translated kernel, its device tree and Apple's RAM disk.
 
-**On the Astro only the test of stage 2 has run, not macOS.** The macOS image contains Apple's files, so it must not be shared.
+**On the Astro, macOS has reached its shell prompt once and stopped there** ([why](../docs/first-boot-plan.md)). The macOS image contains Apple's files, so it must not be shared.
 
 | File | What it does |
 |---|---|

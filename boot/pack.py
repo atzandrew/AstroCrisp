@@ -210,7 +210,7 @@ def boot_args(tree_bytes: int, ramdisk_bytes: int, extra: str) -> bytes:
 def build(name: str, sources: list[Path], work: Path, machine: Machine, *flags: str) -> tuple[bytes, dict[str, int]]:
     elf, binary = work / f"{name}.elf", work / f"{name}.bin"
     run(tool("gcc"), *CFLAGS, f"-I{HERE}", f"-DWDT_BASE={machine.watchdog:#x}ULL", f"-DLOG_PA={LOG_PA:#x}ULL",
-        f"-DLOG_BYTES={LOG_BYTES:#x}u", *flags, *sources, "-o", elf)
+        f"-DLOG_BYTES={LOG_BYTES:#x}u", f"-DGICD_PA={machine.gicd[0]:#x}ULL", f"-DGICR_PA={machine.gicr[0]:#x}ULL", *flags, *sources, "-o", elf)
     if "R_AARCH64" in run(tool("readelf"), "-rW", elf):
         raise PackError(f"{name} has relocations, and nobody applies them")
     drop = [f"--remove-section={s}" for s in (".dynamic", ".rela.dyn", ".got", ".got.plt")]
@@ -239,8 +239,7 @@ def make_probe(machine: Machine, feed_seconds: int, work: Path) -> bytes:
     words = PROBE_BYTES // 8
     pattern = struct.pack(f"<{words}Q", *((i * 0x9E3779B97F4A7C15) & (1 << 64) - 1 for i in range(1, words + 1)))
     probe, symbols = build("probe", [HERE / "probe_start.S", HERE / "probe.c"], work, machine, "-static", "-Wl,-T", str(CHIP / "rk3588_el2.ld"),
-                           f"-Wl,--defsym=el2_pa={KC_PA:#x}", f"-DGICD_PA={machine.gicd[0]:#x}ULL", f"-DGICR_PA={machine.gicr[0]:#x}ULL",
-                           f"-DCLOCK_PA={CLOCK_PA:#x}ULL", f"-DMEM_END={MEM_END:#x}ULL", f"-DPATTERN_PA={RD_PA:#x}ULL",
+                           f"-Wl,--defsym=el2_pa={KC_PA:#x}", f"-DCLOCK_PA={CLOCK_PA:#x}ULL", f"-DMEM_END={MEM_END:#x}ULL", f"-DPATTERN_PA={RD_PA:#x}ULL",
                            f"-DPATTERN_BYTES={PROBE_BYTES:#x}ULL", f"-DSCRIPT={script}")
     probe += bytes(symbols["__bss_end"] - KC_PA - len(probe))
     return assemble(machine, (("EL2 stub", EL2_PA, EL2_PA + EL2_BYTES, el2), ("description", CONFIG_PA, CONFIG_PA + CONFIG_BYTES, description()),

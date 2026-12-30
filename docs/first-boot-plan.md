@@ -4,7 +4,8 @@
 few commands whose output we can read. No storage, no display, no flashing.
 
 Written 2026-12-30 against Malum commit `add7cab1`. Stages 0 and 1 have
-passed in QEMU. Stage 2 has run on the Astro, macOS has not. Addresses are explained
+passed in QEMU. On the Astro, stage 2 has passed
+and macOS has reached its shell prompt, where it stopped (stage 4). Addresses are explained
 in [hardware.md](hardware.md).
 
 ## The approach
@@ -163,6 +164,16 @@ The full image without a RAM disk, on one core.
 Add Apple's restore RAM disk (about 360 MiB) and its trust cache.
 
 **Pass:** the output of the three commands is in the log, in 3 of 3 boots.
+
+**First try on the Astro, 2026-12-30, stages 3 and 4 in one:** macOS booted to `localhost:/ root#` and stopped there, before
+the first typed character. The watchdog brought Debian back.
+
+The cause: Linux at EL2 sets EOImode in `ICC_CTLR_EL1` ("Using split EOI/Deactivate mode" in its log), and Apple's kernel
+leaves that bit as it is. Each interrupt then stays active for ever, so the kernel's timer ticked once, and everything
+stopped as soon as the shell had to wait. With this bit set, QEMU stops at the same line. The EL2 stub now puts the GIC
+back into its state after a reset, and the script passes in QEMU, 3 of 3 runs with the bit set before. Not yet run on the Astro.
+
+This can affect any board that starts macOS by kexec from a Linux at EL2.
 
 ## After the first shell
 
