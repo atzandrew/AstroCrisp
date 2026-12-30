@@ -5,7 +5,7 @@ Astro Slide 5G, which has a MediaTek Dimensity 800 (MT6873).
 
 **Status (2026-12-30): on the Astro, macOS 27.2.1 boots to its root shell, on one core. Its console is on the Astro's
 screen, and the Astro's own keyboard types into it. It is on a USB cable, too. The same cable is macOS's network, `en0`. No storage, touch or desktop yet.**
-Apple's desktop shaders compile for the Astro's GPU, but have not run on it.
+Under Debian, Apple's window server shaders draw correctly on the Astro's GPU. macOS has no driver for it yet.
 
 It builds on [Project Malum](https://github.com/Cam396/ProjectMalum) (MIT), which runs macOS 27.2.1 on the
 Raspberry Pi 5. The Pi's Cortex-A76 is also the Astro's big core. Malum has experimental ports to RK3588
@@ -20,6 +20,7 @@ boards, which pair A76 and A55 cores as the Astro does. Those ports are our temp
 | [kext/](kext) | Our drivers inside macOS's kernel: `en0`. `build.py` puts them in, with Malum's build script |
 | [linux/](linux) | A small module for Debian on the Astro that leaves the panel on for macOS (GPL-2.0) |
 | [gpu/shader-check](gpu/shader-check/README.md) | Compiles Apple's shaders for the Mali-G57 on Linux |
+| [gpu/device-test](gpu/device-test/README.md) | Draws with Apple's shaders on the Astro's GPU under Debian and checks the pixels |
 | [AGENTS.md](AGENTS.md) | Rules for working in this repo |
 
 ## What you need

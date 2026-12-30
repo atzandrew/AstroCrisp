@@ -196,7 +196,14 @@ the screen added, all reached the shell, too. So this stage has passed.
 
 ## After the first shell
 
-The order is by what a usable setup needs first. The GPU comes late.
+The order is by what a usable setup needs first. The next steps, decided on 2026-12-30:
+
+- a display driver in macOS, whose buffers the GPU can draw into later
+- one short try at Recovery's screens without the GPU, and no workarounds if it fails
+- the GPU's kernel driver and Metal plug-in ([GPU plan](gpu-plan.md))
+- the full macOS over the network, with touch
+
+USB host mode waits, because the port cannot be a host and carry the console and the network at once.
 
 1. **USB, with the Astro as the device.** Its port is in device mode when Linux hands over, so this needs no hub, no
    adapter and no 5 V from the Astro.

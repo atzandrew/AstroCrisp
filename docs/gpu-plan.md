@@ -1,7 +1,8 @@
 # GPU plan
 
 The goal is Metal on the Astro's Mali-G57 MC4, enough for macOS to draw its desktop. The work can start before
-macOS boots on the device. Nothing here has run on a G57 yet.
+macOS boots on the device. Apple's window server shaders draw correctly on the Astro's GPU under Debian (step 2).
+macOS itself does not use the GPU yet.
 
 ## What exists
 
@@ -42,10 +43,24 @@ values that these do not cover, and may never use some of them.
 - Some QuartzCore variants are very large: up to 270 KB of code, and 105 of them need stack memory. They may be slow.
 - Compiling is not drawing. Whether the results are right is step 2.
 
-### 2. Run them on the Astro under Debian
+### 2. Run them on the Astro under Debian (done, 2026-12-30)
 
-Run a few of the compiled shaders through `panfrost` on the Astro, starting with a plain colour and a textured
-rectangle. Compare the pixels with a reference drawn on the CPU. No macOS is needed.
+[gpu/device-test](../gpu/device-test/README.md) runs Malum's render code for macOS on Linux's `panfrost`, with Apple's
+shaders from `SkyLightShaders.air64`. Every pixel is compared with a calculation on the CPU.
+
+| Case | Shaders | Result |
+|---|---|---|
+| Colours, also blended | `SimpleColorVertex`, `SimpleColorFragment` | right |
+| Texture, same size and enlarged | `SimpleVertex`, `SimpleTextureFragment` | right |
+| Tint, group fade, grayscale | `SimpleTextureTintFragment`, `GroupFadeTextureFragment`, `SimpleGrayscale` | right |
+| Reading the target while drawing on it | `InPlaceSover`, `InPlaceAlphaUnpremultiply` | right |
+| A window: plain, with five effects on, warped | `UberCompositeVertex`, `UberCompositeFragment` | right |
+| Compute | Malum's own function for filling a buffer | right |
+
+"Right" means that no channel of any pixel is off by more than 1 of 255. A frame of the panel's size takes 1.3 ms from start
+to finish. That is one rectangle on an idle system, not a desktop.
+
+Not tried on the GPU: blurs, shadows, colour correction, noise, YCbCr, and all of QuartzCore's shaders.
 
 ### 3. Write the job-manager core
 
