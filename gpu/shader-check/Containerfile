@@ -1,0 +1,4 @@
+FROM registry.fedoraproject.org/fedora:44
+RUN dnf -y install --setopt=install_weak_deps=False gcc gcc-c++ clang llvm-devel llvm-static llvm-test meson ninja-build cmake \
+  python3-mako python3-pyyaml python3-packaging python3-cryptography lzfse-libs libdrm-devel zlib-devel libzstd-devel expat-devel \
+  elfutils-libelf-devel bison flex glslang spirv-tools spirv-tools-devel spirv-llvm-translator-devel libclc-devel clang-devel patch diffutils xz git-core pkgconf file && dnf clean all

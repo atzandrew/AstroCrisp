@@ -95,6 +95,11 @@ Each stage has a pass condition. Do not go on without it.
 
 **Pass:** Malum's own `boot_vma2_qemu.py` reaches the shell.
 
+**Passed on 2026-12-30**, with Malum `add7cab` unchanged and QEMU 11.1.2 on an arm64 Linux computer. The prompt came
+after 7 seconds, and `uname`, `sysctl` and `ls` ran. It also reached the shell with `-cpu cortex-a55`, the
+type of core the Astro starts on. QEMU does not model that core's caches or errata, so this only shows that the
+instructions are there. The `mt6873` and `astro-slide` folders are not made yet. They belong to stage 1.
+
 ### 1. The Astro's differences, in QEMU
 
 Change one thing at a time from the working setup: one core, 13 MHz timer, no ITS, 4080 MiB of RAM, console through `hvc`, input
@@ -131,8 +136,8 @@ Add Apple's restore RAM disk (about 360 MiB) and its trust cache.
 2. **Screen.** Send frames through the display path that Linux or LK set up, then a proper driver. Keep the OLED blank when idle.
 3. **Keyboard.** i2c8 and the AW9523.
 4. **Storage.** UFS, read-only first.
-5. **USB, touch, Wi-Fi, GPU.** Separate projects. Malum's experimental Mali-G610 driver uses a newer command
-   interface than the G57, so it will not carry over directly.
+5. **USB, touch, Wi-Fi, GPU.** Separate projects. For the GPU see the [GPU plan](gpu-plan.md): the
+   shader part of Malum's Mali-G610 driver carries over, its kernel part does not.
 
 Starting without Linux comes last. It needs a small first stage in `boot_a` that loads the rest from UFS.
 
