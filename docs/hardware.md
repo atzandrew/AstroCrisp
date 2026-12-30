@@ -13,7 +13,7 @@ port uses. "Notes" are the documents in astro-linux618.
 | VHE | Present, and Linux uses it | log |
 | PAC | None | Cortex-A55 and A76 are ARMv8.2 |
 | LSE atomics, LDAPR | Present | log |
-| 16 KiB pages | Supported by both core types according to Malum's guide; not read on the Astro | to check |
+| 16 KiB pages | Supported on the A55 (`ID_AA64MMFR0_EL1` = `0x101122`) | stage 2 log; the A76 not read |
 | GIC | GICv3, `GICD_CTLR.DS=0` (security on, as on RK3588) | log |
 | GICD | `0x0c000000`, size `0x40000` | DTS |
 | GICR | `0x0c040000`, `0x20000` per core | DTS, log |
@@ -54,5 +54,5 @@ port uses. "Notes" are the documents in astro-linux618.
 ## Boot chain
 
 - `boot_a` is **40 MiB**. Malum's packed RK3588 image is 78 MiB before a RAM disk is added.
-- The Astro's running kernel has `CONFIG_KEXEC=y` and `CONFIG_KEXEC_FILE=y` (read on the device, 2026-12-30). No record of kexec having been used on the Astro.
+- The Astro's running kernel has `CONFIG_KEXEC=y` and `CONFIG_KEXEC_FILE=y` (read on the device, 2026-12-30). kexec works (stage 2).
 - Mainline's `mtk_wdt` is stopped on reboot, so after a kexec **the watchdog is off** until something starts it.

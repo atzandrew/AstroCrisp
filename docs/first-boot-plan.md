@@ -4,7 +4,7 @@
 few commands whose output we can read. No storage, no display, no flashing.
 
 Written 2026-12-30 against Malum commit `add7cab1`. Stages 0 and 1 have
-passed in QEMU. Nothing here has been run on the Astro. Addresses are explained
+passed in QEMU. Stage 2 has run on the Astro, macOS has not. Addresses are explained
 in [hardware.md](hardware.md).
 
 ## The approach
@@ -134,8 +134,23 @@ helps if the vendor's PSCI hangs. kexec needs that, and it has not been tried he
 
 **Pass:** the board resets by itself, Debian comes back, and pstore has our text with `ALL CHECKS PASSED`.
 
-**Ready, not run (2026-12-30).** It passes in QEMU. On the Astro the image was loaded and unloaded again: Linux puts it at
-`0xf0900000`, away from everything it needs. If the board does not come back, hold the power key for 8 s.
+**Run on the Astro on 2026-12-30: it works, with one FAIL that was the test's own mistake.** Debian was reachable again
+about two minutes after the start, without a hand on the device, and pstore had the whole log.
+
+| Seen on the device | |
+|---|---|
+| Cores 1-7 off and on by PSCI, then kexec | work |
+| State after kexec | EL2, `HCR_EL2` = `0x48800003a` (VHE on), MMU and data cache off |
+| Core | Cortex-A55 r2p0, MPIDR `0x81000000`, 13 MHz |
+| `ID_AA64MMFR0_EL1` | `0x101122`: 16 KiB pages, 40 bits of address |
+| Cleaning the caches over 4080 MiB | 3.5 s |
+| Copying 16 MiB | 0.24 s, so about 7 s for the whole macOS image |
+| macOS's memory | the pattern was whole, and every sampled word kept its value |
+| GIC | `GICD_CTLR` = `0x12`; the virtual timer arrives as INTID 27 in Group 1 |
+| Watchdog | fed for 10 s; the last line in the log is from second 40 |
+
+The check of the timer said FAIL because the interrupt came after 9,999 us and the test wanted 10,000. The test had
+started its own clock after the timer. This is corrected and passes in QEMU; the corrected test has not run on the device.
 
 ### 3. The kernel's first lines
 
