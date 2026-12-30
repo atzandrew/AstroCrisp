@@ -1,9 +1,9 @@
 # Boot code
 
 Makes one file with the header of an arm64 Linux `Image`, for kexec. It holds a loader, a small EL2 stub, macOS's
-translated kernel, its device tree and Apple's RAM disk.
+translated kernel and its device tree. The RAM disk with Apple's system is a second file, which kexec puts straight into its place.
 
-**On the Astro, macOS runs commands in its shell** ([log and history](../docs/first-boot-plan.md)). The macOS image contains Apple's files, so it must not be shared.
+**On the Astro, macOS runs commands in its shell** ([log and history](../docs/first-boot-plan.md)). Both files contain Apple's, so they must not be shared.
 
 | File | What it does |
 |---|---|
@@ -19,7 +19,8 @@ translated kernel, its device tree and Apple's RAM disk.
 | `pack.py` | Apple's device tree and boot arguments for the Astro, the kernel patches, the image |
 | `run_qemu.py`, `fake_kexec.S` | Runs the QEMU image on a machine like the Astro, entered as from kexec |
 | `probe_start.S`, `probe.c` | Stage 2: a test program in macOS's place, without Apple files (`pack.py --probe`) |
-| `kexec_load.py`, `stage2.sh` | For the Astro, as root: load an image, and run stage 2 |
+| `make_isc.py` | A small container that Recovery needs, made by Apple's own program in QEMU |
+| `kexec_load.py`, `stage2.sh` | For the Astro, as root: load an image and its RAM disk, and start them |
 
 It uses an unchanged checkout of [ProjectMalum](https://github.com/Cam396/ProjectMalum) at `add7cab`, next to this
 repo or in `$MALUM`. The files that started as copies of Malum's say so (MIT, `LICENSE.malum`).
@@ -29,15 +30,33 @@ cd ../ProjectMalum     # with aarch64-linux-gnu-gcc and python3
 python3 core/kernel/extract_ipsw.py UniversalMac_27.2.1_26B131_Restore.ipsw --ramdisk
 python3 core/kernel/malum_xlate.py
 python3 core/kernel/inject_el1_shim.py
+mkdir -p ../AstroCrisp/build/recovery                     # with 7-Zip; the GPT image is from the first command
+7z x -so -tGPT build/work/ramdisk_gpt.raw 0.ramdisk.apfs > ../AstroCrisp/build/recovery/restore.apfs
 cd ../AstroCrisp/boot
 python3 ../kext/build.py                                  # with clang, lld and llvm
 python3 pack.py --machine qemu && python3 run_qemu.py     # about 10 s; the log is build/boot/qemu.log
-python3 pack.py --machine astro
+python3 pack.py --machine astro                           # build/boot/astrocrisp-astro.img and restore.disk
 ```
+
+On the Astro, next to `kexec_load.py`: `stage2.sh astrocrisp-astro.img restore.disk`.
 
 `pack.py --script 'ls /bin'` gives the shell other commands, one `--script` for each line. When a run fails,
 `run_qemu.py` shows the physical address of a panic, or where the core is when the output stops. `--trace 'arm_gt_*'`
 adds QEMU's own events to the `.errors` file. `build/boot/qemu.png` is what the panel would show.
+
+## Recovery
+
+`pack.py --recovery` takes the system of macOS's Recovery instead: 1.9 GB, with the real window server. It needs two files:
+
+```sh
+7z e -tdmg 022-22150-178.dmg 4.apfs -obuild/recovery      # from the IPSW, decrypted
+python3 boot/make_isc.py                                  # build/recovery/isc.apfs
+python3 boot/pack.py --machine astro --recovery --multi-user --extra-args 'bs_data_size=1024 fips_mode=0x40' --feed-seconds 900
+```
+
+`fips_mode=0x40` leaves out one of the crypto library's self-tests, the hash over its own code, as Malum's translation changes
+that code. The other tests run. `bs_data_size` is the size in MB of the writable part, in RAM. [What happens
+then](../docs/first-boot-plan.md#recovery).
 
 ## Network
 

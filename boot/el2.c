@@ -55,7 +55,7 @@ void el2_from_el1(struct regs *r);
 void el2_not_expected(const struct regs *r) __attribute__((noreturn));
 
 static const char g_script[] = SCRIPT; /* lines end in \r, as from a keyboard */
-static const char g_prompt[] = "root# ";
+static const char g_prompt[] = "# ";
 static uint32_t g_at, g_matched, g_line_open, g_done;
 static uint64_t g_feed_until, g_started, g_fed_at, g_longest;
 static uint32_t g_hungry;

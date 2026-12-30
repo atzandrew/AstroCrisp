@@ -28,6 +28,8 @@ SERVICE = {
         ('    kpi_IORegistryEntry_setPropU64(mfb, "CursorPlane", cursor_layer, 32u);\n', "", 1),
         ("constexpr unsigned cursor_layer = 1;\n", "", 1),
         ('dict_set_u32(layers, "MaxNumLayers", 2u);', 'dict_set_u32(layers, "MaxNumLayers", 1u);', 1),
+        # Built in: IOMobileFramebufferGetMainDisplay only takes such a one
+        ('setPropBool(mfb, "external", true)', 'setPropBool(mfb, "external", false)', 1),
         # The text comes back when the program that has shown pictures ends
         ("    notify_forget(self);\n    return kpi_IOService_terminate", "    notify_forget(self);\n    if (st->last_surface_id[0]) show_console();\n    return kpi_IOService_terminate", 1),
         ("namespace malum::rk3588_hdmi {\nnamespace {", "namespace malum::rk3588_hdmi {\nvoid show_console() noexcept;\nnamespace {", 1))),

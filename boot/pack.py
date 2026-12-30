@@ -36,6 +36,7 @@ from rk3588_boot_data import KERNEL_ENTRY_VA, NOT_THERE, PREBOOT_UUID, VIRT_BASE
 
 EL2_PA, EL2_BYTES = 0x7800_0000, 0x2_0000
 FDT_PA, FDT_BYTES = 0x7820_0000, 0x10_0000
+RECOVERY_UUID = b"F8F791DE-D5B6-45E2-8E34-CA058F274722\0"  # of the volume in 022-22150-178.dmg
 LOG_PA, LOG_BYTES = 0x4D09_F000, 0x4_0000
 CONFIG_PA, CONFIG_BYTES = 0x7C00_0000, 0x10_0000  # the message address is its last word
 # Two devices that are only pages of RAM: the serial port, which the patched kernel maps and never touches, and a PL031
@@ -164,7 +165,7 @@ def description() -> bytes:
     return bytes(page)
 
 
-def device_tree(stock: bytes, machine: Machine, trust_bytes: int, ramdisk_bytes: int) -> bytes:
+def device_tree(stock: bytes, machine: Machine, trust_bytes: int, ramdisk_bytes: int, system_root: bool) -> bytes:
     """Apple's tree of its virtual machine, changed to one core of the Astro. After Malum's rk3588_boot_data.py."""
     dt = DeviceTree(stock)
     dt.resolve_placeholders()
@@ -188,6 +189,10 @@ def device_tree(stock: bytes, machine: Machine, trust_bytes: int, ramdisk_bytes:
     dt.put(f"{chosen}/memory-map", "TrustCache", struct.pack("<QQ", TC_PA, trust_bytes))
     dt.put(chosen, "boot-ramdmg-size", struct.pack("<Q", ramdisk_bytes))
     dt.put(chosen, "boot-ramdmg-extents", struct.pack("<QQ", RD_PA, ramdisk_bytes))
+    if system_root:  # comes before rd=, as Recovery's second container can get the number disk1
+        dt.put(chosen, "root-matching", b"<dict><key>IOProviderClass</key><string>AppleAPFSVolume</string><key>IOPropertyMatch</key>"
+                                        b"<dict><key>Role</key><array><string>System</string></array></dict></dict>\0")
+        dt.put(chosen, "boot-uuid", RECOVERY_UUID)  # Apple's boot loader gives it; /usr/libexec/prebootensurer stops without
     dt.put(chosen, "apfs-preboot-uuid", PREBOOT_UUID)
     dt.set(product, "product-name", b"Astro Slide 5G\0")
     dt.set(product, "product-description", b"Astro Slide 5G running AstroCrisp\0")
@@ -211,12 +216,18 @@ def device_tree(stock: bytes, machine: Machine, trust_bytes: int, ramdisk_bytes:
         if name != "pl031-rtc":
             remove(dt, f"{io}/{name}")
     remove(dt, "/device-tree/port-virtual-1")
+    # Apple's display library counts these nodes, and looks for as many displays. kext/astro_display.cpp makes the one.
+    display = f"{io}/disp0"
+    dt.children.setdefault(io, []).append(display)
+    dt.children[display], dt.nodes[display] = [], {}
+    dt.put(display, "name", b"disp0\0")
+    dt.put(display, "device_type", b"display-subsystem\0")
     return dt.serialize()
 
 
-def boot_args(tree_bytes: int, ramdisk_bytes: int, extra: str) -> bytes:
+def boot_args(tree_bytes: int, ramdisk_bytes: int, extra: str, shell: bool) -> bytes:
     """struct boot_args, revision 2, version 2 (xnu, pexpert/pexpert/arm64/boot.h)"""
-    text = " ".join(p for p in (BOOT_ARGS, extra.strip(), "rd=disk1s1 -s") if p).encode()
+    text = " ".join(p for p in (BOOT_ARGS, extra.strip(), "rd=disk1s1", "-s" if shell else "") if p).encode()
     if len(text) > 1023:
         raise PackError(f"{len(text)} bytes of boot-args; there is room for 1023")
     free = (RD_PA + ramdisk_bytes + 0x3F_FFFF) & ~0x3F_FFFF
@@ -268,51 +279,62 @@ def make_probe(machine: Machine, feed_seconds: int, work: Path) -> bytes:
                               ("probe", KC_PA, DT_PA, probe), ("pattern", RD_PA, MEM_END, pattern)), work)
 
 
-def add_program(ramdisk: bytes, trust: bytes, program: Path) -> tuple[bytes, bytes]:
-    """A program from ../macos as the second partition of the RAM disk, whose file system stays as it is, and its hash in
-    a trust cache of its own. In the shell: dd if=/dev/disk0s2 of=/mnt1/NAME, with a tmpfs on /mnt1"""
-    content, cdhash = program.read_bytes(), bytes.fromhex(program.with_suffix(".cdhash").read_text())
-    header, sector = bytearray(ramdisk[512:604]), 512
-    last_usable, entries_at, count, size = *struct.unpack_from("<Q", header, 48), *struct.unpack_from("<QII", header, 72)
-    entries = bytearray(ramdisk[entries_at * sector:entries_at * sector + count * size])
-    if header[:8] != b"EFI PART" or count < 2 or any(entries[size:2 * size]):
-        raise PackError("the RAM disk has no partition table with a free second entry")
-    first = -(-(last_usable + 1) // 8) * 8
-    last = first + -(-len(content) // sector) - 1
+def write_disk(apfs: Path, isc: Path | None, program: Path | None, to: Path) -> int:
+    """A disk for the kernel's RAM disk: Apple's file system as it is, a program from ../macos as the second partition
+    (in the shell: dd if=/dev/disk0s2 of=/mnt1/NAME, with a tmpfs on /mnt1), and the container for the settings of a Mac's hardware,
+    without which Recovery does not start."""
+    sector, entries = 512, bytearray(128 * 128)
     table = len(entries) // sector
-    total = last + 1 + table + 1
-    struct.pack_into("<16s16sQQQ72s", entries, size, uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le, uuid.uuid4().bytes_le,
-                     first, last, 0, "program".encode("utf-16-le"))
+    parts = [("7C3457EF-0000-11AA-AA11-00306543ECAC", "ramdisk", apfs)]
+    if program:
+        parts.append(("0FC63DAF-8483-4772-8E79-3D69D8477DE4", "program", program))
+    if isc:
+        parts.append(("69646961-6700-11AA-AA11-00306543ECAC", "isc", isc))
+    with to.open("wb") as disk:
+        at = 40
+        for i, (kind, name, path) in enumerate(parts):
+            sectors = -(-path.stat().st_size // sector)
+            struct.pack_into("<16s16sQQQ72s", entries, 128 * i, uuid.UUID(kind).bytes_le, uuid.uuid5(uuid.NAMESPACE_OID, name).bytes_le, at, at + sectors - 1, 0,
+                             name.encode("utf-16-le"))
+            disk.seek(at * sector)
+            with path.open("rb") as content:
+                shutil.copyfileobj(content, disk, 16 << 20)
+            at = -(-(at + sectors) // 8) * 8
+        total, own = at + table + 1, uuid.uuid5(uuid.NAMESPACE_OID, to.name).bytes_le
 
-    def head(own: int, other: int, at: int) -> bytes:
-        struct.pack_into("<I", header, 16, 0)
-        struct.pack_into("<QQ", header, 24, own, other)
-        struct.pack_into("<Q", header, 48, last)
-        struct.pack_into("<Q", header, 72, at)
-        struct.pack_into("<I", header, 88, zlib.crc32(entries))
-        struct.pack_into("<I", header, 16, zlib.crc32(header))
-        return bytes(header).ljust(sector, b"\0")
+        def head(here: int, other: int, table_at: int) -> bytes:
+            fields = [b"EFI PART", 0x10000, 92, 0, 0, here, other, 2 + table, at - 1, own, table_at, 128, 128, zlib.crc32(entries)]
+            fields[3] = zlib.crc32(struct.pack("<8sIIIIQQQQ16sQIII", *fields))
+            return struct.pack("<8sIIIIQQQQ16sQIII", *fields).ljust(sector, b"\0")
 
-    disk = bytearray(ramdisk[:(last_usable + 1) * sector]).ljust(total * sector, b"\0")
-    struct.pack_into("<I", disk, 446 + 12, total - 1)
-    disk[sector:2 * sector] = head(1, total - 1, entries_at)
-    disk[entries_at * sector:entries_at * sector + len(entries)] = entries
-    disk[first * sector:first * sector + len(content)] = content
-    disk[(total - 1 - table) * sector:(total - 1) * sector] = entries
-    disk[(total - 1) * sector:] = head(total - 1, 1, total - 1 - table)
+        disk.seek(0)
+        disk.write(bytes(446) + struct.pack("<B3sB3sII", 0, b"\0\x02\0", 0xEE, b"\xff\xff\xff", 1, total - 1) + bytes(48) + b"\x55\xaa")
+        disk.write(head(1, total - 1, 2) + entries)
+        disk.seek(at * sector)
+        disk.write(entries + head(total - 1, 1, at))
+    return total * sector
+
+
+def trust_program(trust: bytes, program: Path | None) -> bytes:
+    """Apple's trust cache, and one of its own for the program"""
     apple = trustcache(trust)
-    own = struct.pack("<I16sI20sBB", 1, uuid.uuid4().bytes, 1, cdhash, 2, 0)
-    return bytes(disk), struct.pack("<III", 2, 12, len(apple) - 8 + 12) + apple[8:] + own
+    if not program:
+        return apple
+    own = struct.pack("<I16sI20sBB", 1, uuid.uuid4().bytes, 1, bytes.fromhex(program.with_suffix(".cdhash").read_text()), 2, 0)
+    return struct.pack("<III", 2, 12, len(apple) - 8 + 12) + apple[8:] + own
 
 
-def make_image(machine: Machine, kernel: bytes, stock_tree: bytes, ramdisk: bytes, trust: bytes, extra: str,
-               script: tuple[str, ...], feed_seconds: int, work: Path) -> bytes:
-    tree = device_tree(stock_tree, machine, len(trust), len(ramdisk))
+def make_image(machine: Machine, kernel: bytes, stock_tree: bytes, disk_bytes: int, trust: bytes, extra: str,
+               shell: bool, system_root: bool, script: tuple[str, ...], feed_seconds: int, work: Path) -> bytes:
+    """All but the RAM disk, which goes to RD_PA from a file of its own"""
+    if RD_PA + disk_bytes > MEM_END - (1 << 30):
+        raise PackError("the RAM disk leaves less than 1 GiB for macOS")
+    tree = device_tree(stock_tree, machine, len(trust), disk_bytes, system_root)
     el2, _ = build_el2(machine, ENTRY_PA, script, feed_seconds, work)
-    args = boot_args(len(tree), len(ramdisk), extra)
+    args = boot_args(len(tree), disk_bytes, extra, shell)
     pieces = (("EL2 stub", EL2_PA, EL2_PA + EL2_BYTES, el2), ("description", CONFIG_PA, CONFIG_PA + CONFIG_BYTES, description()), ("trust cache", TC_PA, KC_PA, trust),
               ("kernel", KC_PA, DT_PA, patch_private_interrupts(patch_hypervisor_pages(patch_console(rk3588_timer_irq.patch_image(kernel))))), ("device tree", DT_PA, BA_PA, tree),
-              ("boot_args", BA_PA, RD_PA, args), ("RAM disk", RD_PA, MEM_END - (256 << 20), ramdisk))
+              ("boot_args", BA_PA, RD_PA, args))
     return assemble(machine, pieces, work)
 
 
@@ -345,28 +367,33 @@ def main() -> int:
     ap.add_argument("--kernel", type=Path, default=HERE.parent / "build/kext/vma2_astro.img",
                     help="what kext/build.py made, or Malum's build/work/vma2_arm64_e.img without our drivers")
     ap.add_argument("--script", action="append", help="a line for the shell; can be given more than once (default: %s)" % "; ".join(SCRIPT))
+    ap.add_argument("--recovery", action="store_true", help="Apple's Recovery system instead of the smaller one that installs macOS")
+    ap.add_argument("--multi-user", action="store_true", help="boot all the way and not to the shell")
     ap.add_argument("--program", type=Path, help="one that macos/build.py has made, for the second partition of the RAM disk")
     ap.add_argument("--probe", action="store_true", help="the test program of stage 2 instead of macOS; needs no Apple files")
     ap.add_argument("--feed-seconds", type=int,
                     help=f"how long the watchdog is fed; the board resets up to 31 s later (default: {FEED_SECONDS}, --probe {PROBE_SECONDS})")
     ap.add_argument("--usb-cycles", type=int, default=0, help="a test: leave the USB cable and come back this many times")
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--disk", type=Path, help="where the RAM disk goes (default: build/boot/restore.disk or recovery.disk)")
     args = ap.parse_args()
     machine = replace(MACHINES[args.machine], usb_cycles=args.usb_cycles)
     out = args.out or HERE.parent / f"build/boot/{'probe' if args.probe else 'astrocrisp'}-{args.machine}.img"
     head = subprocess.run(["git", "-C", MALUM, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     if head != MALUM_COMMIT:
         print(f"warning: {MALUM} is at {head or 'no commit'}, not at {MALUM_COMMIT}", file=sys.stderr)
-    files = [args.kernel] + [MALUM / "build" / f for f in ("downloads/macos27-27.2.1-26B131/DeviceTree.vma2macosap.bin",
-                                           "work/ramdisk_gpt.raw", "macos27-rootfs/141-12288-179.dmg.trustcache")]
+    build = HERE.parent / "build"
+    system, trusted = (build / "recovery/4.apfs", "022-22150-178.dmg.aea") if args.recovery else (build / "recovery/restore.apfs", "141-12288-179.dmg")
+    files = [args.kernel] + [MALUM / "build" / f for f in ("downloads/macos27-27.2.1-26B131/DeviceTree.vma2macosap.bin", f"macos27-rootfs/{trusted}.trustcache")]
+    disk = args.disk or build / f"boot/{'recovery' if args.recovery else 'restore'}.disk"
     try:
         with tempfile.TemporaryDirectory() as work:
             if args.probe:
                 image = make_probe(machine, args.feed_seconds or PROBE_SECONDS, Path(work))
             else:
-                kernel, tree, ramdisk, trust = (f.read_bytes() for f in files)
-                ramdisk, trust = add_program(ramdisk, trust, args.program) if args.program else (ramdisk, trustcache(trust))
-                image = make_image(machine, kernel, tree, ramdisk, trust, args.extra_args, tuple(args.script or SCRIPT),
+                kernel, tree, trust = (f.read_bytes() for f in files)
+                disk_bytes = write_disk(system, build / "recovery/isc.apfs" if args.recovery else None, args.program, disk)
+                image = make_image(machine, kernel, tree, disk_bytes, trust_program(trust, args.program), args.extra_args, not args.multi_user, args.recovery, tuple(args.script or SCRIPT),
                                    args.feed_seconds or FEED_SECONDS, Path(work))
     except (OSError, ValueError) as error:
         raise SystemExit(f"pack.py: {error}") from None

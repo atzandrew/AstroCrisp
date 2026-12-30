@@ -1,10 +1,10 @@
 #!/bin/sh
-# On the Astro, as root: stage2.sh IMAGE. Starts the image by kexec, after a check that the cores can be switched off.
+# On the Astro, as root: stage2.sh IMAGE [DISK]. Starts the image, with its RAM disk, by kexec, after a check that the cores can be switched off.
 # The board leaves Debian at once and should be back by itself within about two minutes.
 set -eu
 here=$(dirname "$(readlink -f "$0")")
-image=$1
-python3 "$here/kexec_load.py" "$image" | tail -2
+
+python3 "$here/kexec_load.py" "$@"
 echo "cores off and on again, while systemd's 30 s watchdog still runs:"
 sync
 for n in 7 6 5 4 3 2 1; do echo 0 > /sys/devices/system/cpu/cpu$n/online; done

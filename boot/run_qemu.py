@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -20,7 +21,7 @@ from pathlib import Path
 
 import pack
 
-IMAGE_AT = 0xC000_0000
+IMAGE_AT, RAM_AT, RAM_BYTES = 0xC000_0000, 0x4000_0000, 8 << 30
 
 
 class Monitor:
@@ -75,6 +76,17 @@ def save_picture(pixels: bytes, to: Path) -> None:
                    + chunk(b"IDAT", zlib.compress(bytes(rows), 1)) + chunk(b"IEND", b""))
 
 
+def ram_with(disk: Path) -> Path:
+    """The machine's RAM as a file with holes, and the RAM disk in its place. QEMU keeps its changes to itself."""
+    ram = disk.with_suffix(".ram")
+    if not ram.exists() or ram.stat().st_mtime < disk.stat().st_mtime:
+        with ram.open("wb") as to, disk.open("rb") as content:
+            to.truncate(RAM_BYTES)
+            to.seek(pack.RD_PA - RAM_AT)
+            shutil.copyfileobj(content, to, 16 << 20)
+    return ram
+
+
 def where(monitor: Monitor) -> None:
     """For a kernel that has stopped to print: the first core's place, five times"""
     for _ in range(5):
@@ -101,6 +113,7 @@ def explain(monitor: Monitor, log: bytes) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--image", type=Path, default=pack.HERE.parent / "build/boot/astrocrisp-qemu.img")
+    ap.add_argument("--disk", type=Path, default=pack.HERE.parent / "build/boot/restore.disk", help="the RAM disk that pack.py has made with the image")
     ap.add_argument("--timeout", type=int, default=60)
     ap.add_argument("--smp", type=int, default=8, help="only the first core runs (default: 8, as on the Astro)")
     ap.add_argument("--secure", choices=("on", "off"), default="on", help="security of the interrupt controller (default: on, as on the Astro)")
@@ -117,8 +130,8 @@ def main() -> int:
         pack.run(pack.tool("objcopy"), "-O", "binary", work / "kexec.elf", work / "kexec.bin")
         serial = work / "serial"
         qemu = subprocess.Popen(
-            ["qemu-system-aarch64", "-M", f"virt,virtualization=on,secure={args.secure},gic-version=3,its=off", "-cpu", f"cortex-a55,cntfrq={pack.TIMER_HZ}",
-             "-smp", str(args.smp), "-m", "8G", "-display", "none", "-serial", f"file:{serial}", "-no-reboot",
+            ["qemu-system-aarch64", "-M", f"virt,virtualization=on,secure={args.secure},gic-version=3,its=off,memory-backend=ram", "-cpu", f"cortex-a55,cntfrq={pack.TIMER_HZ}",
+             "-smp", str(args.smp), "-m", "8G", "-object", f"memory-backend-file,id=ram,size=8G,mem-path={ram_with(args.disk)},share=off", "-display", "none", "-serial", f"file:{serial}", "-no-reboot",
              "-d", "guest_errors,unimp", "-D", str(args.log.with_suffix(".errors")),
              *(word for event in args.trace for word in ("-trace", event)),
              "-qmp", f"unix:{work}/qmp,server=on,wait=off", "-kernel", str(work / "kexec.bin"),
@@ -140,6 +153,7 @@ def main() -> int:
                 except (RuntimeError, OSError):
                     break
                 if len(log) != last[0]:
+                    args.log.write_bytes(log)
                     last = len(log), time.monotonic()
                 elif done is None and time.monotonic() - last[1] > args.quiet:
                     print(f"nothing new for {args.quiet} s")

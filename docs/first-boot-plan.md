@@ -228,7 +228,8 @@ USB host mode waits, because the port cannot be a host and carry the console and
    with Malum's service for the RK3588. A test program (`macos/picture.c`) showed 663 pictures in 20 s through Apple's own
    library, without an error. The CPU copies and turns each picture. The first one took 34 ms, so 33 a second is about the
    limit until the GPU draws them. The panel link needs 16 ms.
-   Still open: `IOMobileFramebufferGetMainDisplay` does not find this display, only opening it by its class works. The pointer
+   `IOMobileFramebufferGetMainDisplay` finds it: that needs a `display-subsystem` node in the device tree and a display that
+   is not external. Still open: the pointer
    has no layer of its own, and there is no signal from the panel for the right moment.
 5. **Keyboard and touch.** **The keyboard types into the console (2026-12-30):** the EL2 stub reads the AW9523 on i2c8
    (`boot/keyboard.h`). The desktop needs it as a HID keyboard, through a kext. Then the GT9897 touchscreen as a pointer,
@@ -239,6 +240,25 @@ USB host mode waits, because the port cannot be a host and carry the console and
 8. **GPU.** See the [GPU plan](gpu-plan.md).
 
 Starting without Linux comes last. It needs a small first stage in `boot_a` that loads the rest from UFS.
+
+## Recovery
+
+Tried on 2026-12-30, to see if macOS's window server draws without a GPU. **It does not.** Recovery's system boots on the
+Astro and in QEMU, starts its services, `recoveryosd` and the window server. The window server aborts about 33 seconds after
+each start, launchd starts it again, and no picture reaches the display driver.
+
+**The cause is not proven.** Malum's installer turns the window server off for this macOS version, as it crash-loops until the
+Metal plug-in is installed, so the missing GPU is the likely one. A second copy, started by hand while launchd's was there,
+stopped with `Assertion failed: (_g_server != nil), function CAWSManager, file CAWSBackend.mm`. That can also come from the
+first one holding the name `com.apple.CARenderServer`. If it still aborts with a GPU, look at the sandbox: on macOS 11 Malum
+found that it kept the window server from that name (`docs/archive/NOTES.md` there, Cold57 and Cold58).
+
+What the boot needed: the volume for the hardware's settings (`boot/make_isc.py`), `root-matching` and `boot-uuid` in the
+device tree, and `fips_mode=0x40`. It waits about a minute for two volumes that are not there. launchd writes a lot to the
+console, which slows down everything on one core.
+
+**A shell while it runs:** a job started from the single-user shell before `exit` can call the computer over the network with
+bash's `/dev/tcp` and run what it gets. No crash report was found, and `sample` may not look at the window server.
 
 ## Lessons about the hardware
 
