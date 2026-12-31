@@ -22,6 +22,7 @@ boards, which pair A76 and A55 cores as the Astro does. Those ports are our temp
 | [docs/gpu-plan.md](docs/gpu-plan.md) | Graphics: what can be reused, the steps, results so far |
 | [docs/storage-plan.md](docs/storage-plan.md) | The own storage: how writing is kept to macOS's partitions, what is tested, the steps on the board |
 | [docs/boot-plan.md](docs/boot-plan.md) | Choosing between Debian and macOS at power-on: the ways and a recommendation |
+| [docs/boot-menu-guide.md](docs/boot-menu-guide.md) | The boot menu on the Astro: using, changing, flashing and repairing it |
 | [docs/hardware.md](docs/hardware.md) | Addresses, memory map and firmware behaviour, with sources |
 | [boot/](boot/README.md) | The loader, the EL2 stub, and the script that makes the boot image |
 | [bootmenu/](bootmenu/README.md) | A menu for Debian, macOS and a rescue shell, for `boot_a` |
