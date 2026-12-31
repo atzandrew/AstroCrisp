@@ -25,12 +25,23 @@ static std::string means(const uint8_t *r) {
     if (u >= 4 && u < 0x39) return s + (r[0] & 2 ? shifted : plain)[u - 4];
     return s + (r[0] & 2 ? "Shift+" : "") + "#" + std::to_string(u);
 }
+static uint16_t g_media;
+static Keys::New g_new;
+static bool look(Keys &k, uint64_t down, uint8_t *r) { g_new = k.look(down, r, g_media); return g_new.report; }
+static void media(const char *held, char key, uint16_t what) {
+    Keys k; uint8_t r[8]; uint64_t down = 0;
+    for (; *held; held++) look(k, down |= bit(*held), r);
+    CHECK(!g_media); CHECK(!look(k, down | bit(key), r) && g_new.media && g_media == what && !r[2]);
+    CHECK(!look(k, down | bit(key), r) && !g_new.media && g_media == what); /* held */
+    look(k, bit(key), r); CHECK(g_media == what && !r[2]); /* Fn goes up first */
+    look(k, 0, r); CHECK(g_new.media && !g_media);
+}
 static void expect(const char *held, char key, const std::string &what) {
     Keys k; uint8_t r[8]; uint64_t down = 0;
-    for (; *held; held++) k.look(down |= bit(*held), r);
-    CHECK(k.look(down | bit(key), r));
+    for (; *held; held++) look(k, down |= bit(*held), r);
+    CHECK(look(k, down | bit(key), r));
     if (means(r) != what) { printf("FAIL: key %d gave '%s', not '%s'\n", key, means(r).c_str(), what.c_str()); exit(1); }
-    k.look(0, r); for (int i = 0; i < 8; i++) CHECK(!r[i]);
+    look(k, 0, r); for (int i = 0; i < 8; i++) CHECK(!r[i]);
 }
 int main() {
     const char *from, *to;
@@ -43,17 +54,22 @@ int main() {
     expect("\2", '3', "Option+3"), expect("\2", '4', "Option+@"), expect("\3", 0x7f, "#76"), expect("", 7, "#82"), expect("", 5, "#80"), expect("\2", 7, "#75"), expect("\3", 8, "Shift+#79");
     expect("\1\2", '\t', "Command+\033"); /* the window for programs that hang */
     Keys k; uint8_t r[8];
-    /* the panel's brightness is not macOS's business */
-    k.look(bit(2), r); CHECK(!k.look(bit(2) | bit('b'), r) && !k.look(bit(2) | bit('n'), r) && !k.look(bit(2) | bit('g'), r)); k.look(0, r);
+    from = "qwetcvbn"; { const uint16_t m[] = {Keys::kPlay, Keys::kPrevious, Keys::kNext, Keys::kMute, Keys::kQuieter, Keys::kLouder, Keys::kDarker, Keys::kBrighter};
+    for (int i = 0; from[i]; i++) media("\2", from[i], m[i]); }
+    media("\2\3", 'b', Keys::kLightLess), media("\2\3", 'n', Keys::kLightMore);
+    for (int i = 0; i < 10; i++) expect("\2\3", "1234567890"[i], "#" + std::to_string(0x3a + i));
+    /* two media keys, and a letter while one is held */
+    look(k, bit(2), r), look(k, bit(2) | bit('c'), r), look(k, bit(2) | bit('c') | bit('v'), r); CHECK(g_media == (Keys::kQuieter | Keys::kLouder)); look(k, bit('v'), r); CHECK(g_media == Keys::kLouder);
+    CHECK(look(k, bit('v') | bit('a'), r) && means(r) == "a" && g_media == Keys::kLouder); look(k, 0, r); CHECK(!g_media);
     /* Fn, Alt, and Fn let go: still Option, and the plain letter */
-    k.look(bit(2), r), k.look(bit(2) | bit(1), r); CHECK(r[0] == 4); CHECK(!k.look(bit(1), r)); k.look(bit(1) | bit('o'), r); CHECK(means(r) == "Option+o"); k.look(0, r);
+    look(k, bit(2), r), look(k, bit(2) | bit(1), r); CHECK(r[0] == 4); CHECK(!look(k, bit(1), r)); look(k, bit(1) | bit('o'), r); CHECK(means(r) == "Option+o"); look(k, 0, r);
     /* a key keeps what it was when Fn goes up first */
-    k.look(bit(2), r), k.look(bit(2) | bit('k'), r); CHECK(means(r) == ";"); CHECK(!k.look(bit('k'), r)); k.look(0, r);
+    look(k, bit(2), r), look(k, bit(2) | bit('k'), r); CHECK(means(r) == ";"); CHECK(!look(k, bit('k'), r)); look(k, 0, r);
     /* the next key before the last one is up, and nothing new without a change */
-    k.look(bit('l'), r), k.look(bit('l') | bit('s'), r); CHECK(r[2] == 0x0f && r[3] == 0x16); k.look(bit('s'), r); CHECK(!r[2] && r[3] == 0x16); CHECK(!k.look(bit('s'), r)); k.look(0, r);
+    look(k, bit('l'), r), look(k, bit('l') | bit('s'), r); CHECK(r[2] == 0x0f && r[3] == 0x16); look(k, bit('s'), r); CHECK(!r[2] && r[3] == 0x16); CHECK(!look(k, bit('s'), r)); look(k, 0, r);
     /* more keys than the report has room for */
-    uint64_t all = 0; for (const char *c = "qwertyuio"; *c; c++) k.look(all |= bit(*c), r);
+    uint64_t all = 0; for (const char *c = "qwertyuio"; *c; c++) look(k, all |= bit(*c), r);
     for (int i = 2; i < 8; i++) CHECK(r[i]);
-    CHECK(k.look(0, r)); for (int i = 0; i < 8; i++) CHECK(!r[i]);
+    CHECK(look(k, 0, r)); for (int i = 0; i < 8; i++) CHECK(!r[i]);
     puts("ok: macOS gets what is printed on the keys");
 }

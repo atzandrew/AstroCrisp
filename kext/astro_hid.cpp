@@ -44,8 +44,8 @@ OSObject *vendor_id(const void *self) noexcept {
 OSObject *product_id(const void *self) noexcept {
     return kpi_OSNumber_withNumber(kind_of(self).id, 32u);
 }
-OSObject *usage_page(const void *) noexcept {
-    return kpi_OSNumber_withNumber(1u, 32u); /* Generic Desktop */
+OSObject *usage_page(const void *self) noexcept {
+    return kpi_OSNumber_withNumber(kind_of(self).page, 32u);
 }
 OSObject *usage(const void *self) noexcept {
     return kpi_OSNumber_withNumber(kind_of(self).usage, 32u);
@@ -133,9 +133,11 @@ bool Hid::publish(const HidKind &kind) noexcept {
     kpi_IORegistryEntry_setPropStr(service, "Transport", "I2C");
     kpi_IORegistryEntry_setPropU64(service, "VendorID", kind.vendor, 32u);
     kpi_IORegistryEntry_setPropU64(service, "ProductID", kind.id, 32u);
-    kpi_IORegistryEntry_setPropU64(service, "PrimaryUsagePage", 1u, 32u);
+    kpi_IORegistryEntry_setPropU64(service, "PrimaryUsagePage", kind.page, 32u);
     kpi_IORegistryEntry_setPropU64(service, "PrimaryUsage", kind.usage, 32u);
     kpi_IORegistryEntry_setPropStr(service, "HIDDefaultBehavior", "");
+    kpi_IORegistryEntry_setPropBool(service, "Built-In", true);
+    if (kind.display) kpi_IORegistryEntry_setPropStr(service, "displayUUID", kind.display);
     if (!kpi_IOService_attach(service, g_provider) || !kpi_IOHIDDevice_start(memory, g_provider)) return false;
     kpi_IOService_registerService(service, 0u);
     device_ = memory;

@@ -1,50 +1,32 @@
 // SPDX-License-Identifier: MIT
-/* The panel as macOS's display. macOS sees Malum's IOMobileFramebuffer service (build.py makes the copies), and the EL2
- * stub sends the pictures to the panel (boot/picture.h). This is what lies between: two pictures in RAM that macOS does
- * not manage, one on the panel and one to draw into, so that a GPU can draw into them, too.
+/* The pictures of macOS's desktop, on their way to the panel. macOS hands them over through its IOMobileFramebuffer service (astro_framebuffer.cpp), they are
+ * drawn into one of the panel's pictures in RAM, and the panel's driver shows that (astro_panel.cpp).
  *
  * macOS has the Astro in landscape, as the keyboard wants it: its top is the panel's right edge. */
 #include "astro_display.hpp"
-#include "astro_addresses.h" /* made by build.py */
+#include "astro_framebuffer.hpp"
+#include "astro_panel.hpp"
+#include "astro_trace.hpp"
 #include "../boot/picture.h"
 #include "half_colour.hpp"
 #include "platform_helpers.hpp"
-#include "rk3588_display.hpp"
-#include "rk3588_iomfb.hpp"
-#include "rk3588_scanout.hpp"
 
-namespace malum::rk3588_hdmi {
-void show_console() noexcept;
+namespace astro::display {
+using namespace malum;
 namespace {
 
-constexpr uint32_t kWidth = kMode.width, kHeight = kMode.height; /* as macOS sees it */
 constexpr uint32_t kPanelBytes = PANEL_LONG * PICTURE_PITCH, kTile = 16u;
 constexpr IOReturn kIOReturnTimeout = static_cast<IOReturn>(0xe00002d6u);
 constexpr uint32_t kCached = 0x2u; /* VM_WIMG_COPYBACK */
-static_assert(kPanelBytes <= PICTURE_BYTES && PICTURES == 2u && kWidth == DESKTOP_W && kHeight == DESKTOP_H);
+static_assert(kPanelBytes <= PICTURE_BYTES);
 
 IOLock *g_lock = nullptr;
 uint32_t *g_pictures = nullptr;
-uint32_t g_front = 0u; /* the last one that was shown */
 bool g_timed = false;
-
-uint32_t screen(uint64_t what) noexcept {
-    register uint64_t x0 __asm__("x0") = what;
-    __asm__ volatile("dsb sy\n\thvc %1" : "+r"(x0) : "i"(SCREEN_CALL) : "memory");
-    return static_cast<uint32_t>(x0);
-}
+uint32_t g_fail = 0u; /* astro_fail=N: every Nth picture counts as failed, to test what happens then */
 
 uint32_t *picture(uint32_t n) noexcept {
     return g_pictures + n * (PICTURE_BYTES / 4u);
-}
-
-/* The other picture is free as soon as the panel is on the last one. With the lock. */
-bool wait_for_panel() noexcept {
-    for (uint32_t ms = 0u; screen(SCREEN_ASK) & PICTURE_WAITS; ++ms) {
-        if (ms >= 500u) return false;
-        kpi_IOSleep(1u);
-    }
-    return true;
 }
 
 /* Turned by 90 degrees and fitted to the panel, each pixel of the panel from the nearest one of the desktop. In tiles, because a line of the one
@@ -70,15 +52,18 @@ void turn(uint32_t *to, const uint32_t *from, uint32_t stride, uint32_t width, u
 } // namespace
 
 /* ---- Pictures that the GPU draws ----
- * WindowServer swaps to a surface. If the Metal plug-in in it waits for swaps, it gets the surface first: it draws it into the back
- * picture (gpu/metal/present.c), and the swap ends when that is shown. If it does not, or takes too long, the CPU copies. The states
- * are Malum's (rk3588_scanout.hpp), and so is the order of things (rk3588_display.cpp). */
+ * WindowServer swaps to a surface. If the Metal plug-in in it waits for swaps, it gets the surface first and draws it into a free picture
+ * (gpu/metal/present.c). The swap ends when that has begun, so that WindowServer can go on, and the next swap waits until it is done and there is
+ * a picture for it. If the plug-in does not take the surface, or if the drawing fails, the CPU copies: keep() in astro_framebuffer.cpp holds the last surface for
+ * that. The states are Malum's (rk3588_scanout.hpp), and so is the order of things (rk3588_display.cpp). */
 namespace {
 
 constexpr uint64_t kOfferNs = 250000000u; /* for the plug-in to begin. It may have to wait for a core */
 constinit Desktop g_desktop{};
 uint32_t g_waiters = 0u, g_by_gpu = 0u, g_by_cpu = 0u;
 uint64_t g_presenter_until = 0u, g_count_from = 0u; /* the plug-in has asked for swaps lately */
+int g_plane = -1;                                   /* the picture that is being drawn, */
+panel::Swap g_offered{}, g_drawing{};               /* and the swaps that asked for the next one and for this one */
 
 uint64_t in_ticks(uint64_t ns) noexcept {
     uint64_t ticks = 0u;
@@ -87,8 +72,8 @@ uint64_t in_ticks(uint64_t ns) noexcept {
 }
 
 /* What became of the offer, for the swap that waits in offer(). With the lock */
-void reply(Offer::State state, uint64_t ticks = 0u) noexcept {
-    if (g_desktop.reply(state, ticks)) kpi_IOLockWakeup(g_lock, &g_desktop.asked, false);
+void reply(Offer::State state) noexcept {
+    if (g_desktop.reply(state)) kpi_IOLockWakeup(g_lock, &g_desktop.asked, false);
 }
 
 /* A line for each of the first times, with the lock */
@@ -102,6 +87,20 @@ void count(uint32_t &which) noexcept {
     klog("[ASTRO-DISPLAY] in %llu ms: %u pictures by the GPU, %u by the CPU\n", (now - g_count_from) / 1000u, g_by_gpu, g_by_cpu);
     g_count_from = now;
     g_by_gpu = g_by_cpu = 0u;
+}
+
+/* Waits until no picture is being drawn. False if that takes too long: then it is not shown any more. With the lock */
+bool drawn() noexcept {
+    const uint64_t deadline = kpi_mach_absolute_time() + 10u * in_ticks(kOfferNs);
+    while (g_desktop.held) {
+        if (g_desktop.taken == UINT64_MAX) return false; /* abandoned */
+        if (kpi_mach_absolute_time() >= deadline) {
+            g_desktop.abandon();
+            return false;
+        }
+        (void)kpi_IOLockSleepDeadline(g_lock, &g_desktop.held, deadline, kThreadUnint);
+    }
+    return true;
 }
 
 } // namespace
@@ -130,54 +129,65 @@ IOReturn reserve_back(uint64_t swap, BackBuffer &back) noexcept {
     platform::ScopedIoLock guard(g_lock);
     if (g_desktop.busy(swap)) return kIOReturnBusy;
     if (!g_desktop.matches(swap)) return kIOReturnAborted;
-    if (!wait_for_panel()) return kIOReturnTimeout;
+    const int plane = panel::reserve(); /* offer() has waited for it */
+    if (plane < 0) return kIOReturnTimeout;
     const uint64_t ticket = g_desktop.reserve(swap);
-    if (!ticket) return kIOReturnAborted;
-    const uint32_t plane = 1u - g_front;
-    back = {ticket, PICTURES_PA + uint64_t(plane) * PICTURE_BYTES, PICTURE_BYTES, plane, PANEL_SHORT, PANEL_LONG, PICTURE_PITCH};
+    if (!ticket) {
+        panel::cancel(plane);
+        return kIOReturnAborted;
+    }
+    trace::mark(trace::kDraw, trace::kBegin, swap);
+    g_plane = plane;
+    g_drawing = g_offered;
+    if (g_desktop.answers(ticket)) reply(Offer::State::shown); /* WindowServer goes on while the GPU draws */
+    back = {ticket, PICTURES_PA + uint64_t(plane) * PICTURE_BYTES, PICTURE_BYTES, uint32_t(plane), PANEL_SHORT, PANEL_LONG, PICTURE_PITCH};
     return kIOReturnSuccess;
 }
 
 IOReturn release_back(uint64_t ticket, bool show) noexcept {
-    platform::ScopedIoLock guard(g_lock);
-    if (!ticket || ticket != g_desktop.held) return kIOReturnBadArgument;
+    bool lost = false;
+    uint64_t turn = 0u;
     IOReturn rc = kIOReturnSuccess;
-    if (show && !g_desktop.current(ticket)) rc = kIOReturnAborted;
-    if (show && !rc) {
-        g_desktop.surface = 0u;
-        const uint32_t back = 1u - g_front;
-        (void)screen(PICTURES_PA + uint64_t(back) * PICTURE_BYTES);
-        g_front = back;
-        count(g_by_gpu);
+    {
+        platform::ScopedIoLock guard(g_lock);
+        if (!ticket || ticket != g_desktop.held) return kIOReturnBadArgument;
+        trace::mark(trace::kDraw, trace::kEnd, show);
+        if (static uint32_t n; g_fail && ++n % g_fail == 0u) show = false;
+        const bool current = g_desktop.current(ticket);
+        if (show && !current) rc = kIOReturnAborted;
+        if (show && !rc) {
+            panel::queue(g_plane, g_drawing);
+            count(g_by_gpu);
+        } else
+            panel::cancel(g_plane);
+        g_plane = -1;
+        turn = g_desktop.swap;
+        lost = !show && current && turn == g_desktop.taken; /* its swap has returned, and there is no newer one */
+        g_desktop.held = 0u;
+        kpi_IOLockWakeup(g_lock, &g_desktop.held, false);
     }
-    if (g_desktop.answers(ticket)) reply(show && !rc ? Offer::State::shown : Offer::State::declined, kpi_mach_absolute_time());
-    g_desktop.held = 0u;
+    if (lost) copy_kept(turn);
     return rc;
 }
 
 /* Called for each swap. kIOReturnUnsupported: the caller copies it, with `turn` */
-IOReturn offer(uint32_t surface, uint64_t &turn, uint64_t &ticks) noexcept {
+IOReturn offer(uint32_t surface, uint64_t &turn, const panel::Swap &swap) noexcept {
     const uint64_t patience = in_ticks(kOfferNs);
     Offer mine{};
     platform::ScopedIoLock guard(g_lock);
-    if (kpi_mach_absolute_time() >= g_presenter_until || g_desktop.held) return kIOReturnUnsupported;
+    if (kpi_mach_absolute_time() >= g_presenter_until) return kIOReturnUnsupported;
+    trace::mark(trace::kSwap, trace::kBegin, surface);
+    if (!drawn() || !panel::wait_for_room()) return kIOReturnUnsupported;
     reply(Offer::State::gone);
+    g_offered = swap;
     turn = g_desktop.begin_offer(surface, mine);
     if (g_waiters) kpi_IOLockWakeup(g_lock, &g_desktop, false);
-    const uint64_t start = kpi_mach_absolute_time();
+    const uint64_t deadline = kpi_mach_absolute_time() + patience;
     while (mine.state == Offer::State::open) {
-        const uint64_t deadline = start + (g_desktop.held ? 10u : 1u) * patience; /* once it draws it may take longer */
-        if (kpi_mach_absolute_time() >= deadline) {
-            if (g_desktop.held) {
-                g_desktop.abandon();
-                reply(Offer::State::gone);
-                return kIOReturnTimeout;
-            }
-            reply(Offer::State::declined);
-        } else
-            (void)kpi_IOLockSleepDeadline(g_lock, &g_desktop.asked, deadline, kThreadUnint);
+        if (kpi_mach_absolute_time() >= deadline) reply(Offer::State::declined);
+        else (void)kpi_IOLockSleepDeadline(g_lock, &g_desktop.asked, deadline, kThreadUnint);
     }
-    ticks = mine.ticks;
+    trace::mark(trace::kSwap, trace::kEnd, uint32_t(mine.state));
     return mine.state == Offer::State::shown ? kIOReturnSuccess : mine.state == Offer::State::declined ? kIOReturnUnsupported : kIOReturnAborted;
 }
 
@@ -188,14 +198,14 @@ uint8_t *picture_memory(uint64_t n, uint64_t &pa) noexcept {
     return reinterpret_cast<uint8_t *>(picture(uint32_t(n)));
 }
 
-IOReturn present(const Frame &frame, uint64_t &ticks) noexcept {
-    ticks = 0u;
+IOReturn present(const Frame &frame, const panel::Swap &swap) noexcept {
     if (!frame.desktop.updated) return kIOReturnSuccess;
     platform::ScopedIoLock guard(g_lock);
-    if (g_desktop.held || !wait_for_panel()) return kIOReturnBusy;
+    if (!drawn()) return kIOReturnBusy;
     if (frame.turn && frame.turn != g_desktop.swap) return kIOReturnAborted; /* there is a newer one */
-    const uint32_t back = 1u - g_front;
-    uint32_t *to = picture(back);
+    const int plane = panel::reserve();
+    if (plane < 0) return kIOReturnBusy;
+    uint32_t *to = picture(uint32_t(plane));
     const uint64_t start = now_usec();
     const auto &in = frame.desktop;
     if (in.pixels)
@@ -209,26 +219,90 @@ IOReturn present(const Frame &frame, uint64_t &ticks) noexcept {
         klog("[ASTRO-DISPLAY] the first picture took %llu us to copy\n", now_usec() - start);
     }
     reply(Offer::State::gone);
-    const uint64_t swap = g_desktop.begin_swap();
-    (void)screen(PICTURES_PA + uint64_t(back) * PICTURE_BYTES);
-    g_front = back;
-    g_desktop.end_swap(swap, 0u);
+    const uint64_t turn = g_desktop.begin_swap();
+    panel::queue(plane, swap);
+    g_desktop.end_swap(turn, 0u);
     count(g_by_cpu);
-    ticks = kpi_mach_absolute_time();
     return kIOReturnSuccess;
 }
 
-void power_picture(bool on) noexcept {
+/* ---- The pointer ----
+ * macOS gives it a layer of its own (CursorPlane in astro_framebuffer.cpp), and so does the panel's driver. It is turned like the pictures. A pointer that only
+ * moves keeps its image. */
+namespace {
+
+panel::Pointer g_pointer{};                 /* the last one */
+uint32_t g_pointer_width = 0u, g_pointer_height = 0u; /* of its image */
+
+/* The pixel of the image in line `line` and column `column` of the panel */
+uint32_t pointer_pixel(const Layer &in, uint32_t line, uint32_t column, uint32_t width, uint32_t height) noexcept {
+    const uint32_t x = uint32_t(in.from.x) + line * uint32_t(in.from.width) / height;
+    const uint32_t y = uint32_t(in.from.y) + (width - 1u - column) * uint32_t(in.from.height) / width;
+    const uint32_t *const at = in.pixels + uint64_t(y) * in.stride + x * (in.half ? 2u : 1u);
+    return in.half ? astro::half_pixel_alpha(at[0], at[1]) : at[0];
+}
+
+uint32_t *pointer_image(int n) noexcept {
+    return g_pictures + (PICTURES * PICTURE_BYTES + uint32_t(n) * POINTER_BYTES) / 4u;
+}
+
+/* True if image N is this already */
+bool same_pointer(int n, const Layer &in, uint32_t width, uint32_t height) noexcept {
+    if (n < 0 || width != g_pointer_width || height != g_pointer_height) return false;
+    const uint32_t *line = pointer_image(n);
+    for (uint32_t y = 0u; y < height; ++y, line += POINTER_SIDE)
+        for (uint32_t x = 0u; x < width; ++x)
+            if (line[x] != pointer_pixel(in, y, x, width, height)) return false;
+    return true;
+}
+
+} // namespace
+
+void present_pointer(const Layer &in, const Rect &to, uint32_t space_width, uint32_t space_height, const panel::Swap &swap) noexcept {
     platform::ScopedIoLock guard(g_lock);
-    (void)screen(on ? SCREEN_WAKE : SCREEN_SLEEP);
+    panel::Pointer next{};
+    if (in.pixels && space_width && space_height && to.width > 0 && to.height > 0) {
+        /* On the panel: macOS's x goes down, and its y to the left. The numbers are a program's, and may be any: 64 bits hold them */
+        const auto on_long = [&](int64_t v) noexcept { return v * int64_t(PANEL_LONG) / int64_t(space_width); };
+        const auto on_short = [&](int64_t v) noexcept { return v * int64_t(PANEL_SHORT) / int64_t(space_height); };
+        const int64_t height = on_long(to.width), width = on_short(to.height), top = on_long(to.x), left = int64_t(PANEL_SHORT) - on_short(to.y) - width;
+        const int64_t above = top < 0 ? -top : 0, before = left < 0 ? -left : 0;
+        const int64_t below = top + height > int64_t(PANEL_LONG) ? top + height - int64_t(PANEL_LONG) : 0, after = left + width > int64_t(PANEL_SHORT) ? left + width - int64_t(PANEL_SHORT) : 0;
+        if (width <= 0 || height <= 0 || width > int64_t(POINTER_SIDE) || height > int64_t(POINTER_SIDE)) {
+            static bool logged;
+            if (!logged) klog("[ASTRO-DISPLAY] a pointer of %d x %d does not fit its layer\n", int32_t(height), int32_t(width));
+            logged = true;
+        } else if (above + below < height && before + after < width) {
+            next.image = g_pointer.image;
+            if (!same_pointer(next.image, in, uint32_t(width), uint32_t(height))) {
+                next.image = panel::pointer_room();
+                uint32_t *const image = pointer_image(next.image);
+                for (uint32_t y = 0u; y < uint32_t(height); ++y)
+                    for (uint32_t x = 0u; x < uint32_t(width); ++x)
+                        image[y * POINTER_SIDE + x] = pointer_pixel(in, y, x, uint32_t(width), uint32_t(height));
+                cpu_cache_clean(image, uint32_t(height) * POINTER_SIDE * 4u);
+                if (!g_pointer_width) klog("[ASTRO-DISPLAY] the pointer has a layer: %d x %d at %d %d\n", int32_t(height), int32_t(width), int32_t(top), int32_t(left));
+                g_pointer_width = uint32_t(width);
+                g_pointer_height = uint32_t(height);
+            }
+            next.skip = (uint32_t(above) * POINTER_SIDE + uint32_t(before)) * 4u;
+            next.x = uint32_t(left + before);
+            next.y = uint32_t(top + above);
+            next.width = uint32_t(width - before - after);
+            next.height = uint32_t(height - above - below);
+        }
+    }
+    if (next.image >= 0) g_pointer = next;
+    panel::pointer(next, swap);
 }
 
 void show_console() noexcept {
     platform::ScopedIoLock guard(g_lock);
-    (void)screen(SCREEN_CONSOLE);
+    if (g_desktop.held) g_desktop.abandon(); /* a picture that is being drawn must not cover the text */
+    panel::give_back();
 }
 
-} // namespace malum::rk3588_hdmi
+} // namespace astro::display
 
 namespace astro {
 using namespace malum;
@@ -238,17 +312,17 @@ bool start_display() noexcept {
         klog("[ASTRO-DISPLAY] no display: %s\n", why);
         return false;
     };
-    namespace display = malum::rk3588_hdmi;
-    if (display::screen(SCREEN_ASK) & PICTURE_NONE) return off("the EL2 stub has no panel");
-    constexpr uint32_t kBytes = PICTURES * PICTURE_BYTES;
+    constexpr uint32_t kBytes = PICTURES_ALL;
     display::g_pictures =
         reinterpret_cast<uint32_t *>(kpi_io_map(PICTURES_PA, kBytes, display::kCached, kVmProtReadWrite, 0u));
     if (!display::g_pictures) return off("cannot map the pictures");
     if (const uint32_t attribute = memory_attribute(display::g_pictures); attribute != 0xffu)
         klog("[ASTRO-DISPLAY] the pictures are not cached: %x\n", attribute);
     cpu_cache_clean_inv(display::g_pictures, kBytes);
+    (void)kpi_PE_parse_boot_argn("astro_fail", &display::g_fail, sizeof(display::g_fail));
     display::g_lock = kpi_IOLockAlloc();
     if (!display::g_lock) return off("no lock");
+    if (!panel::start()) return off("the panel does not start");
     if (!display::register_iomfb(kpi_IOService_getResourceService())) return off("cannot register it");
     klog("[ASTRO-DISPLAY] the panel is a display of %u x %u\n", display::kWidth, display::kHeight);
     return true;

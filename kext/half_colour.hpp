@@ -33,6 +33,11 @@ constexpr uint32_t half_pixel(uint32_t rg, uint32_t ba) noexcept {
     return 0xff000000u | half_8(rg & 0xffffu) << 16 | half_8(rg >> 16) << 8 | half_8(ba & 0xffffu);
 }
 
+/* The same with its alpha */
+constexpr uint32_t half_pixel_alpha(uint32_t rg, uint32_t ba) noexcept {
+    return (half_pixel(rg, ba) & 0xffffffu) | half_8(ba >> 16) << 24;
+}
+
 static_assert(half_8(0u) == 0u && half_8(0x3c00u) == 255u && half_8(0x3bffu) == 255u && half_8(0x4500u) == 255u && half_8(0xbc00u) == 0u);
 static_assert(half_8(0x3800u) == 128u && half_8(0x3400u) == 64u && half_8(0x1c04u) == 1u); /* 0.5, 0.25, 1/255 */
 static_assert(half_pixel(0x38003c00u, 0x3c000000u) == 0xffff8000u);

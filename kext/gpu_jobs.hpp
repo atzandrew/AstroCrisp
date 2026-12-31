@@ -4,7 +4,13 @@
  * in here either (gpu_test.cpp). Os brings two locks, the clock and the waiting.
  *
  * The lock for jobs is held while one runs. The one for the spaces is only held for the registers, and may be taken after
- * the first: memory can be taken from a program while another one's job runs. */
+ * the first: memory can be taken from a program while another one's job runs. Os also has grow(), for the tiler's memory.
+ * It is called with the lock for jobs held and takes the one for the programs' memory (vm_lock()). So nobody may ask for the lock for jobs
+ * with that one held. Only run() and leave() take the lock for jobs, and Malum's close_vm() calls leave() before it locks. What is called
+ * with vm_lock() held, forget_pages() and changed(), takes the one for the spaces only.
+ *
+ * rest() takes the GPU's power away until the next job. From then on no register may be read, and no space is in use, so forget_pages() and changed()
+ * find nothing to do. Os has power(), and listen() for its interrupts: after listen(false) no handler runs any more. */
 #pragma once
 #include "gpu_hw.hpp"
 
@@ -23,6 +29,7 @@ template <class Region, class Os> class Jobs {
     Space spaces_[kSpaces]{};
     uint64_t turn_{};
     bool started_{}, broken_{};
+    bool on_{true}; /* it has power. Changes with both locks held */
 
     static void pause(unsigned us) noexcept { Os::delay(us); }
     auto registers() noexcept { return malum::g610::AddressSpaces(r_, info_, &pause); }
@@ -40,6 +47,17 @@ template <class Region, class Os> class Jobs {
         broken_ = !good;
         ++restarts;
         return good;
+    }
+
+    /* Both locks held. False: it has no power, and nothing may touch it */
+    bool wake() noexcept {
+        if (on_) return true;
+        if (!os_.power(true)) return false;
+        on_ = true;
+        ++wakes;
+        broken_ = gpu::start(r_, info_, &pause) != Result::Ok;
+        os_.listen(true);
+        return true;
     }
 
     /* Both locks held. 0: the GPU does not take it */
@@ -60,8 +78,24 @@ template <class Region, class Os> class Jobs {
         return n;
     }
 
+    /* The job on slot n has stopped at a page that is not there. If that belongs to the tiler's memory, the job gets it and goes on. Lock
+     * for jobs held, on the thread that waits for the job. */
+    More more(uintptr_t owner, uint32_t n, uint32_t space) noexcept {
+        malum::g610::Fault fault{};
+        if (r_.rd32(0x1000) & 0x10001u << n || r_.rd32(0x20) & malum::g610::faults || r_.rd32(0x2000) & 0x10000u << space) return More::No;
+        if (!registers().fault(space, fault) || (fault.status & 0xf8u) != 0xc0u) return More::No;
+        const More got = os_.grow(owner, fault.va);
+        if (got == More::No) return got;
+        os_.lock_spaces();
+        r_.wr32(0x2004, 1u << space); /* first: once it goes on, it may miss the next one */
+        const bool good = look_again(r_, space, &pause);
+        os_.unlock_spaces();
+        grown += got == More::New;
+        return good ? got : More::No;
+    }
+
   public:
-    uint32_t restarts{};
+    uint32_t restarts{}, grown{}, wakes{}, rests{};
     struct {
         uint32_t job, status, address_space;
         uint64_t head, tail, va;
@@ -78,7 +112,7 @@ template <class Region, class Os> class Jobs {
         os_.lock_jobs();
         os_.lock_spaces();
         uint32_t space = 0u;
-        if (!broken_ || restart()) {
+        if (wake() && (!broken_ || restart())) {
             space = enter(owner, root);
             /* A GPU that no longer answers here gets one more chance */
             if (!space && restart()) space = enter(owner, root);
@@ -86,13 +120,22 @@ template <class Region, class Os> class Jobs {
         os_.unlock_spaces();
         auto result = Result::Busy;
         if (space && begin(r_, n, space, head)) {
-            result = Result::TimedOut;
-            os_.until(limit_us, [&] {
-                const auto now = look(r_, n, space);
-                if (now == Result::Busy) return false;
-                result = now;
-                return true;
-            });
+            auto got = More::No;
+            const uint64_t from = os_.now();
+            uint64_t waited = 0u, used = 0u; /* the time for new memory is not the job's. Everything else counts towards one limit */
+            do {
+                result = Result::TimedOut;
+                os_.until(uint32_t(limit_us - used), [&] {
+                    const auto now = look(r_, n, space);
+                    const uint64_t begin = os_.now();
+                    got = now == Result::Failed ? more(owner, n, space) : More::No;
+                    if (now == Result::Busy || got == More::There) return false;
+                    if (got == More::New) waited += os_.now() - begin;
+                    else result = now;
+                    return true;
+                });
+                used = os_.now() - from - waited;
+            } while (got == More::New && used < limit_us);
             r_.wr32(0x1004, 0x10001u << n);
         }
         if (space && result != Result::Ok) {
@@ -136,10 +179,35 @@ template <class Region, class Os> class Jobs {
         if (!n) return true;
         os_.lock_jobs();
         os_.lock_spaces();
-        const bool good = restart();
+        const bool good = !on_ || restart(); /* without power it reaches nothing */
         os_.unlock_spaces();
         os_.unlock_jobs();
         return good;
+    }
+
+    /* Takes its power away, if may() still says so once no job can come in between. True if it is off now */
+    template <class May> bool rest(May may) noexcept {
+        os_.lock_jobs();
+        os_.lock_spaces();
+        if (on_ && !broken_ && may()) {
+            malum::g610::mask_all(r_);
+            os_.listen(false);
+            const bool stopped = stop(r_, &pause);
+            for (auto &s : spaces_) /* also if not: no job runs before a restart(), and parts of it may be off already */
+                s = {};
+            if (stopped) {
+                on_ = false;
+                ++rests;
+                (void)os_.power(false); /* if that fails, power(true) will, too */
+            } else {
+                broken_ = true; /* the next job starts it again */
+                os_.listen(true);
+            }
+        }
+        const bool off = !on_;
+        os_.unlock_spaces();
+        os_.unlock_jobs();
+        return off;
     }
 };
 

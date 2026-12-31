@@ -2,5 +2,5 @@
 #pragma once
 
 namespace astro {
-bool start_touch() noexcept; /* the touchscreen as a mouse */
+bool start_touch() noexcept; /* the touchscreen, and the keyboard */
 } // namespace astro

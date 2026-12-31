@@ -13,6 +13,9 @@ using malum::g610::Features;
 
 enum class Result { Ok, WrongGpu, NoReset, NoCache, NoTiler, NoShaders, Busy, Failed, TimedOut };
 
+/* A page of the tiler's memory that a job waits for: no such thing, there since, or new */
+enum class More { No, There, New };
+
 inline constexpr uint32_t kProduct = 0x9093u, kCores = 0x50005u; /* four cores; Linux has the same mask */
 inline constexpr uint32_t kResetDone = 1u << 8;
 inline constexpr uint32_t kComputeSlot = 1u, kStart = 1u, kHardStop = 3u;
@@ -52,6 +55,20 @@ template <class Region, class Delay> Result start(Region &r, Features &f, Delay 
     return Result::Ok;
 }
 
+/* The other way, before its power goes: shaders, tiler, L2, each with its own wait, as in Linux. No interrupt on, and nothing running. The caches are
+ * empty: every job ends with that. */
+template <class Region, class Delay> bool stop(Region &r, Delay delay_us) noexcept {
+    constexpr struct { uint32_t reg, parts; } kOrder[] = {{0x140, kCores}, {0x150, 1u}, {0x160, 1u}}; /* ready; off is 0x80 behind it, and in between 0xc0 */
+    for (const auto &o : kOrder) {
+        r.wr32(o.reg + 0x80, o.parts);
+        for (unsigned i = 0u; r.rd32(o.reg) & o.parts || r.rd32(o.reg + 0xc0) & o.parts; ++i) {
+            if (i == 2000u) return false;
+            delay_us(1);
+        }
+    }
+    return true;
+}
+
 /* A job that writes 64 bits to an address. The words are those of a "Write Value Job". */
 inline void write_value_job(volatile uint32_t *job, uint64_t to, uint64_t value) noexcept {
     for (unsigned i = 0u; i < 32u; ++i)
@@ -84,6 +101,26 @@ template <class Region> Result look(Region &r, uint32_t n, uint32_t space) noexc
     if (raw & 1u << n) return Result::Ok;
     if (r.rd32(0x2000) & 0x10001u << space || r.rd32(0x20) & malum::g610::faults) return Result::Failed;
     return Result::Busy;
+}
+
+/* There are new pages: the GPU forgets what it knows of the tables, and an access that has waited is made again. Its caches stay as they
+ * are, because a job is running. */
+template <class Region, class Delay> bool look_again(Region &r, uint32_t space, Delay delay_us) noexcept {
+    const uint32_t as = 0x2400u + space * 64u;
+    const auto idle = [&] {
+        for (unsigned i = 0u; i < 1000u; ++i) {
+            if (!(r.rd32(as + 0x28) & 1u)) return true;
+            delay_us(1);
+        }
+        return false;
+    };
+    if (!idle()) return false;
+    r.wr32(as + 0x10, 63u); /* all addresses */
+    r.wr32(as + 0x14, 0u);
+    r.wr32(as + 0x18, 2u); /* lock */
+    if (!idle()) return false;
+    r.wr32(as + 0x18, 4u); /* flush the tables, and unlock */
+    return idle();
 }
 
 /* One job, and waits for its end by looking. After Failed and TimedOut, the GPU needs start() again. */
