@@ -47,19 +47,19 @@ bool wait_for_panel() noexcept {
     return true;
 }
 
-/* Turned by 90 degrees and enlarged, each pixel of the panel from the nearest one of the desktop. In tiles, because a line of the one
+/* Turned by 90 degrees and fitted to the panel, each pixel of the panel from the nearest one of the desktop. In tiles, because a line of the one
  * is a column of the other. The stride is in words, and HALF has two for each pixel (half_colour.hpp). */
 template <bool HALF>
-void turn(uint32_t *to, const uint32_t *from, uint32_t stride) noexcept {
+void turn(uint32_t *to, const uint32_t *from, uint32_t stride, uint32_t width, uint32_t height) noexcept {
     for (uint32_t top = 0u; top < PANEL_SHORT; top += kTile) {
         const uint32_t bottom = top + kTile < PANEL_SHORT ? top + kTile : PANEL_SHORT;
         for (uint32_t left = 0u; left < PANEL_LONG; left += kTile) {
             const uint32_t right = left + kTile < PANEL_LONG ? left + kTile : PANEL_LONG;
             for (uint32_t x = left; x < right; ++x) {
                 uint32_t *out = to + x * (PICTURE_PITCH / 4u) + PANEL_SHORT - bottom;
-                const uint32_t *const column = from + x * kWidth / PANEL_LONG * (HALF ? 2u : 1u);
+                const uint32_t *const column = from + x * width / PANEL_LONG * (HALF ? 2u : 1u);
                 for (uint32_t y = bottom; y-- > top;) {
-                    const uint32_t *const in = column + y * kHeight / PANEL_SHORT * stride;
+                    const uint32_t *const in = column + y * height / PANEL_SHORT * stride;
                     *out++ = HALF ? astro::half_pixel(in[0], in[1]) : in[0];
                 }
             }
@@ -199,7 +199,7 @@ IOReturn present(const Frame &frame, uint64_t &ticks) noexcept {
     const uint64_t start = now_usec();
     const auto &in = frame.desktop;
     if (in.pixels)
-        (in.half ? turn<true> : turn<false>)(to, in.pixels + uint64_t(in.from.y) * in.stride + in.from.x * (in.half ? 2 : 1), in.stride);
+        (in.half ? turn<true> : turn<false>)(to, in.pixels + uint64_t(in.from.y) * in.stride + in.from.x * (in.half ? 2 : 1), in.stride, uint32_t(in.from.width), uint32_t(in.from.height));
     else
         for (uint32_t i = 0u; i < kPanelBytes / 4u; ++i)
             to[i] = frame.background;

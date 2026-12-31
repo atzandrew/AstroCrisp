@@ -3,7 +3,7 @@
  * a thread of it waits for swaps and shows them (mali_swap_wait, mali_swap_show). The interface is that of pull request 107, for its
  * late_completion.inc. This is another implementation, for Malum's merged kernel calls and for a panel that stands on its side.
  *
- * A picture is drawn into the panel's memory with a shader that turns it by 90 degrees and enlarges it. The draw is queued behind everything that
+ * A picture is drawn into the panel's memory with a shader that turns it by 90 degrees and fits it to the panel. The draw is queued behind everything that
  * WindowServer has committed. If anything here fails, the kernel copies the picture with the CPU (kext/astro_display.cpp). */
 #include <stdlib.h>
 #include <string.h>
@@ -212,7 +212,7 @@ static int encode(void *arg) {
 static bool draw(uint32_t conn, const struct mali_picture *p, unsigned plane) {
     static struct showing s; /* large, and there is one thread */
     struct mali_ctx *const ctx = mali_ctx_get();
-    if (plane >= PICTURES || p->width != DESKTOP_W || p->height != DESKTOP_H || !p->handle || !mali_ctx_init(conn)) return false;
+    if (plane >= PICTURES || !p->width || !p->height || !p->handle || !mali_ctx_init(conn)) return false;
     memset(&s, 0, sizeof(s));
     s.plane = plane;
     s.from = (struct mfcs_texture){.handle = p->handle, .offset = p->offset, .width = p->width, .height = p->height, .pitch = p->pitch, .pixel_format = p->pixel_format,

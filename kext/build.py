@@ -23,7 +23,12 @@ SOURCES = ("astro_entry.cpp", "astro_net.cpp", "astro_display.cpp", "astro_gpu.c
 # What macOS sees of the display is Malum's service for the RK3588's HDMI output, and of the GPU the one for the Mali-G610.
 # These copies are for the Astro's panel and its Mali-G57.
 NOTE_SUBMIT = """void note_submit(MfbUcState &st, const IOExternalMethodArguments &args, IOReturn rc) noexcept {
-    static uint32_t good, bad;
+    static uint32_t good, bad, width;
+    if (!rc && args.structureInput && args.structureInputSize == 0x6e0) { // the first of each new size, too
+        uint32_t of[0xc0 / 4];
+        mem_copy(of, args.structureInput, sizeof(of));
+        if (of[0x9c / 4] && __atomic_exchange_n(&width, of[0xb4 / 4], __ATOMIC_RELAXED) != of[0xb4 / 4]) __atomic_store_n(&good, 1u, __ATOMIC_RELAXED);
+    }
     if (__atomic_fetch_add(rc == kIOReturnSuccess ? &good : &bad, 1u, __ATOMIC_RELAXED) >= (rc == kIOReturnSuccess ? 2u : 8u)) return;
     klog("[ASTRO-DISPLAY] picture: result %x, %u bytes\\n", uint32_t(rc), uint32_t(args.structureInputSize));
     if (!args.structureInput || args.structureInputSize != 0x6e0) return;
@@ -73,15 +78,40 @@ SERVICE = {
         ("constexpr unsigned cursor_layer = 1;\n", "", 1),
         ('dict_set_u32(layers, "MaxNumLayers", 2u);', 'dict_set_u32(layers, "MaxNumLayers", 1u);', 1),
         # The size in centimetres, which macOS only reads of an external display. Without it Control Center looks for modes in steps of nothing
-        # until the memory is full. These are a usual monitor's for so many pixels: with the panel's own it would be a Retina display
-        ("    // IOAV element IDs at 0x10/0x18", """    if (OSObject *about = kpi_OSDictionary_withCapacity(5u)) {
-        dict_set_u32(about, "MaxHorizontalImageSize", 36u);
-        dict_set_u32(about, "MaxVerticalImageSize", 17u);
+        # until the memory is full. They are the panel's own, so macOS takes it for a Retina display and draws two pixels for one. With the
+        # limits, which are those of Malum's display on the Pi, it offers other sizes, too, and leaves it to us to fit them to the panel
+        ("    // IOAV element IDs at 0x10/0x18", """    if (OSObject *about = kpi_OSDictionary_withCapacity(6u)) {
+        dict_set_u32(about, "MaxHorizontalImageSize", 28u);
+        dict_set_u32(about, "MaxVerticalImageSize", 13u);
         dict_set_u32(about, "NativeFormatHorizontalPixels", g_width);
         dict_set_u32(about, "NativeFormatVerticalPixels", g_height);
         dict_set_u32(about, "PreciseAspectRatio", (g_width << 16) / g_height);
+        if (OSObject *product = kpi_OSDictionary_withCapacity(4u)) { // made up. macOS finds the file with more sizes by the two numbers: image/
+            dict_set_u32(product, "LegacyManufacturerID", 0x4153u);
+            dict_set_u32(product, "ProductID", 0x5347u);
+            dict_set_str(product, "ProductName", "Astro Slide");
+            kpi_OSDictionary_setObject(about, "ProductAttributes", product);
+            kpi_OSObject_release(product);
+        }
         kpi_IORegistryEntry_setPropObj(mfb, "DisplayAttributes", about);
         kpi_OSObject_release(about);
+    }
+    if (OSObject *most = kpi_OSDictionary_withCapacity(5u)) {
+        dict_set_u32(most, "MaxSrcBufferWidth", 4096u);
+        dict_set_u32(most, "MaxSrcBufferHeight", 2560u);
+        dict_set_u32(most, "MaxSrcRectWidth", 4096u);
+        dict_set_u32(most, "MaxSrcRectTotal", 4096u * 2560u);
+        dict_set_u32(most, "IOMFBMaxCompressedSizeInBytes", 0u);
+        kpi_IORegistryEntry_setPropObj(mfb, "IOMFBMaxSrcPixels", most);
+        kpi_OSObject_release(most);
+    }
+    if (OSObject *scale = kpi_OSDictionary_withCapacity(4u)) {
+        dict_set_u32(scale, "RGBLayer_MinScaleFraction", 2u);
+        dict_set_u32(scale, "RGBLayer_MaxScale", 4u);
+        dict_set_u32(scale, "YUVLayer_MinScaleFraction", 2u);
+        dict_set_u32(scale, "YUVLayer_MaxScale", 4u);
+        kpi_IORegistryEntry_setPropObj(mfb, "IOMFBScalingLimits", scale);
+        kpi_OSObject_release(scale);
     }
 
     // IOAV element IDs at 0x10/0x18""", 1),
@@ -97,6 +127,20 @@ SERVICE = {
         layer.half = kpi_IOSurface_getPixelFormat(surface) == 0x52476841; // RGhA
         if (layer.half ? pointer : kpi_IOSurface_getPixelFormat(surface) != 0x42475241) return false;
 """, 1),
+        # Pictures of another size than the panel's are fitted to it, wherever macOS wants them
+        ("uint64_t(l.from.height) == kpi_IOSurface_getHeight(surface) && !l.to.x && !l.to.y &&\n               l.to.width == int(kMode.width) && l.to.height == int(kMode.height);",
+         "uint64_t(l.from.height) == kpi_IOSurface_getHeight(surface);", 1),
+        ("    case 52u: /* SwapCancel */", """    case 53u: /* SetCanvasSize: the plug-in looks at the properties */
+        if (!args->scalarInput || args->scalarInputCount < 2u || args->scalarInput[0] - 1u >= 4096u || args->scalarInput[1] - 1u >= 2560u) {
+            ret = kIOReturnBadArgument;
+            break;
+        }
+        klog("[ASTRO-DISPLAY] macOS wants a canvas of %u x %u\\n", uint32_t(args->scalarInput[0]), uint32_t(args->scalarInput[1]));
+        kpi_IORegistryEntry_setPropU64(static_cast<IOService *>(g_mfb_instance), "canvas-width", args->scalarInput[0], 32u);
+        kpi_IORegistryEntry_setPropU64(static_cast<IOService *>(g_mfb_instance), "canvas-height", args->scalarInput[1], 32u);
+        ret = kIOReturnSuccess;
+        break;
+    case 52u: /* SwapCancel */""", 1),
         # Malum's code refuses most pictures without a word. Say why, a few times
         ("        ret = submit(self, *st, *args);\n", "        ret = submit(self, *st, *args);\n        note_submit(*st, *args, ret);\n", 1),
         ("void mfb_uc_dtor_d1(void *self) noexcept {", NOTE_SUBMIT + "void mfb_uc_dtor_d1(void *self) noexcept {", 1))),
@@ -112,7 +156,7 @@ SERVICE = {
                                                    45,
                                                    4,
                                                    5,
-                                                   148500000,""", "1560, 720, 60000, 60, 20, 10, 20, 8, 2, 71928000,", 1),
+                                                   148500000,""", "2340, 1080, 60000, 60, 20, 10, 20, 8, 2, 158400000,", 1),
         ("kBankBytes = 8u << 20", "kBankBytes = 16u << 20", 1))),
     "../mali-g610/g610_service.cpp": ("astro_service.cpp", (('"Arm Mali-G610"', '"Arm Mali-G57"', 1),)),
     # The GPU draws into the panel's two pictures. They become buffers like any other, for WindowServer only, and stay mapped
@@ -132,7 +176,8 @@ SERVICE = {
     "rk3588_iomfb.hpp": ("rk3588_iomfb.hpp", ()),
     "rk3588_pointer.hpp": ("rk3588_pointer.hpp", (
         ("    uint32_t stride = 0;\n    Rect from{}, to{};\n", "    uint32_t stride = 0; // in words\n    bool half = false; // two words a pixel, half_colour.hpp\n    Rect from{}, to{};\n", 1),
-        ("stride < width ||", "stride < width * (half ? 2u : 1u) ||", 1))),
+        ("stride < width ||", "stride < width * (half ? 2u : 1u) ||", 1),
+        ("return !to.x && !to.y && to.width == int(kMode.width) && to.height == int(kMode.height) &&\n               from.width == to.width && from.height == to.height;", "return true;", 1))),
     "rk3588_scanout.hpp": ("rk3588_scanout.hpp", ()),
 }
 

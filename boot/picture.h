@@ -18,10 +18,11 @@
 /* PICTURES_PA has room for this many. Nobody else uses that memory. */
 #define PICTURES 2u
 #define PICTURE_BYTES 0xA00000u
-/* The desktop that macOS draws. Showing it on the panel turns it and makes it 1.5 times as large, or everything would be tiny. */
+/* The panel, and the same as macOS sees it. macOS draws pictures of other sizes, too, if somebody picks one in System Settings: showing
+ * a picture turns it and fits it to the panel. */
 #define PANEL_SHORT 1080u
 #define PANEL_LONG 2340u
-#define DESKTOP_W 1560u
-#define DESKTOP_H 720u
+#define DESKTOP_W PANEL_LONG
+#define DESKTOP_H PANEL_SHORT
 #define PICTURE_PITCH 4352u /* the GPU only draws into lines that start at a multiple of 64 */
 #endif

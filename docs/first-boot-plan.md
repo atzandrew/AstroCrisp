@@ -236,7 +236,12 @@ USB host mode waits, because the port cannot be a host and carry the console and
    `IOMobileFramebufferGetMainDisplay` finds it: that needs a `display-subsystem` node in the device tree. The display is an
    external one for macOS, with a size in centimetres (`DisplayAttributes`): macOS never reads the size of a built-in one, takes it
    for 0 mm, and Control Center then counts display modes in an endless loop and fills the memory.
-   The desktop has 1560 x 720 pixels, and the GPU enlarges it by 1.5 (`boot/picture.h`). Still open: the pointer
+   **It is a Retina display:** macOS draws 2340 x 1080 pixels and everything is as large as on a screen of 1170 x 540. System Settings
+   offers other sizes, also 1560 x 720 drawn with 3120 x 1440 pixels, and the GPU fits those to the panel. What macOS needs for it, all
+   seen on the Astro: a believable size in centimetres (with the panel's own 15 x 7 it assumes 72 dots an inch and no Retina; 28 x 13 works),
+   `IOMFBMaxSrcPixels` and `IOMFBScalingLimits`, and for sizes with more pixels than the panel a file in `/Library/Displays`
+   (`image/DisplayProductID-5347`). An entry there has 12 bytes. One of 16 bytes is skipped if its last number is above 7, as in the usual
+   recipes for Intel Macs. Still open: the pointer
    has no layer of its own, and there is no signal from the panel for the right moment.
 5. **Keyboard and touch.** **The keyboard types into the console (2026-12-30):** the EL2 stub reads the AW9523 on i2c8
    (`boot/keyboard.h`). **It types on the desktop, too:** while the desktop is on the panel, the kext asks the stub for the keys that
@@ -261,6 +266,9 @@ Nothing is written to the Astro's own storage.
    192.168.77.1, which the computer's end of the cable needs as a second address.
 3. `boot/pack.py --machine astro --cores 0,4,5,6,7 --installed IMAGE --program build/metal/MalumMaliMetal` makes the kernel's image, and
    `boot/stage2.sh` starts it, without a RAM disk.
+
+Once, for the size of 1560 x 720: copy `image/DisplayProductID-5347` to
+`/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-4153/` on the installed macOS, and restart it.
 
 The disk is Malum's network disk driver as it is, on our own Ethernet rings (`kext/astro_net.cpp`).
 

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>DisplayProductID</key>
+	<integer>21319</integer>
+	<key>DisplayProductName</key>
+	<string>Astro Slide</string>
+	<key>DisplayVendorID</key>
+	<integer>16723</integer>
+	<key>scale-resolutions</key>
+	<array>
+		<data>
+		AAAMMAAABaAAAAAB
+		</data>
+		<data>
+		AAAGGAAAAtAAAAAB
+		</data>
+	</array>
+</dict>
+</plist>
