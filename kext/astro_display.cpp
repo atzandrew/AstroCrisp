@@ -73,7 +73,7 @@ void turn(uint32_t *to, const uint32_t *from, uint32_t stride) noexcept {
  * are Malum's (rk3588_scanout.hpp), and so is the order of things (rk3588_display.cpp). */
 namespace {
 
-constexpr uint64_t kOfferNs = 250000000u; /* for the plug-in to begin. It may have to wait for this one core */
+constexpr uint64_t kOfferNs = 250000000u; /* for the plug-in to begin. It may have to wait for a core */
 constinit Desktop g_desktop{};
 uint32_t g_waiters = 0u, g_by_gpu = 0u, g_by_cpu = 0u;
 uint64_t g_presenter_until = 0u, g_count_from = 0u; /* the plug-in has asked for swaps lately */
@@ -82,6 +82,11 @@ uint64_t in_ticks(uint64_t ns) noexcept {
     uint64_t ticks = 0u;
     kpi_nanoseconds_to_absolutetime(ns, &ticks);
     return ticks;
+}
+
+/* What became of the offer, for the swap that waits in offer(). With the lock */
+void reply(Offer::State state, uint64_t ticks = 0u) noexcept {
+    if (g_desktop.reply(state, ticks)) kpi_IOLockWakeup(g_lock, &g_desktop.asked, false);
 }
 
 /* A line for each of the first times, with the lock */
@@ -104,7 +109,7 @@ IOReturn wait_swap(uint64_t previous, uint32_t timeout_us, uint64_t *out) noexce
     const uint64_t deadline = kpi_mach_absolute_time() + in_ticks(uint64_t(timeout_us) * 1000u), until = deadline + in_ticks(kOfferNs);
     platform::ScopedIoLock guard(g_lock);
     if (until > g_presenter_until) g_presenter_until = until;
-    if (g_desktop.unclaimed(previous)) (void)g_desktop.reply(Offer::State::declined); /* it asks for the next one without having drawn this one */
+    if (g_desktop.unclaimed(previous)) reply(Offer::State::declined); /* it asks for the next one without having drawn this one */
     for (;;) {
         if (g_desktop.newer(previous)) {
             out[0] = g_desktop.swap;
@@ -143,7 +148,7 @@ IOReturn release_back(uint64_t ticket, bool show) noexcept {
         g_front = back;
         count(g_by_gpu);
     }
-    if (g_desktop.answers(ticket)) (void)g_desktop.reply(show && !rc ? Offer::State::shown : Offer::State::declined, kpi_mach_absolute_time());
+    if (g_desktop.answers(ticket)) reply(show && !rc ? Offer::State::shown : Offer::State::declined, kpi_mach_absolute_time());
     g_desktop.held = 0u;
     return rc;
 }
@@ -154,7 +159,7 @@ IOReturn offer(uint32_t surface, uint64_t &turn, uint64_t &ticks) noexcept {
     Offer mine{};
     platform::ScopedIoLock guard(g_lock);
     if (kpi_mach_absolute_time() >= g_presenter_until || g_desktop.held) return kIOReturnUnsupported;
-    (void)g_desktop.reply(Offer::State::gone);
+    reply(Offer::State::gone);
     turn = g_desktop.begin_offer(surface, mine);
     if (g_waiters) kpi_IOLockWakeup(g_lock, &g_desktop, false);
     const uint64_t start = kpi_mach_absolute_time();
@@ -163,10 +168,10 @@ IOReturn offer(uint32_t surface, uint64_t &turn, uint64_t &ticks) noexcept {
         if (kpi_mach_absolute_time() >= deadline) {
             if (g_desktop.held) {
                 g_desktop.abandon();
-                (void)g_desktop.reply(Offer::State::gone);
+                reply(Offer::State::gone);
                 return kIOReturnTimeout;
             }
-            (void)g_desktop.reply(Offer::State::declined);
+            reply(Offer::State::declined);
         } else
             (void)kpi_IOLockSleepDeadline(g_lock, &g_desktop.asked, deadline, kThreadUnint);
     }
@@ -201,7 +206,7 @@ IOReturn present(const Frame &frame, uint64_t &ticks) noexcept {
         g_timed = true;
         klog("[ASTRO-DISPLAY] the first picture took %llu us to copy\n", now_usec() - start);
     }
-    (void)g_desktop.reply(Offer::State::gone);
+    reply(Offer::State::gone);
     const uint64_t swap = g_desktop.begin_swap();
     (void)screen(PICTURES_PA + uint64_t(back) * PICTURE_BYTES);
     g_front = back;

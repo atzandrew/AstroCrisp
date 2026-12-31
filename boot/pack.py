@@ -60,6 +60,7 @@ BOOT_ARGS = "debug=0x14e serial=3 -v -noprogressonce keepsyms=1 -vm_compressor_w
 SCRIPT = ("uname -a", "sysctl hw.memsize hw.ncpu", "ls /")
 FEED_SECONDS, PROBE_SECONDS = 180, 10
 PROBE_BYTES = 16 << 20
+CORES_MAX = 8
 
 PLAN, COPY, MOST_COPIES, PLAN_MAGIC = struct.Struct("<IIQQQQ"), struct.Struct("<QQQ"), 8, 0x31525453
 LINE, BEHIND = 64, 0x1_0000
@@ -76,11 +77,13 @@ class Machine:
     quiet: bool = False
     display: bool = False   # the panel and the keyboard; else the picture is only in memory
     gpu: tuple[int, int, int, int] | None = None  # registers, interrupts
+    core_shift: int = 0  # where a core's number is in MPIDR
+    cores: tuple[int, ...] = (0,)  # those that macOS gets; the first one is the one that boots
 
 
 MACHINES = {
     "astro": Machine((0x0C00_0000, 0x1400_0000), (0x0C00_0000, 0x1_0000), (0x0C04_0000, 0x10_0000), 0x1000_7000, 0x1120_0000, display=True,
-                     gpu=(0x1300_0000, 32 + 365, 32 + 364, 32 + 363)),
+                     gpu=(0x1300_0000, 32 + 365, 32 + 364, 32 + 363), core_shift=8),
     # The watchdog is a page of RAM, which run_qemu.py reads.
     "qemu": Machine((0x0800_0000, 0x3800_0000), (0x0800_0000, 0x1_0000), (0x080A_0000, 0x10_0000), 0x7840_0000),
 }
@@ -150,6 +153,15 @@ def patch_private_interrupts(kernel: bytes) -> bytes:
     return bytes(out)
 
 
+def patch_core_number(kernel: bytes) -> bytes:
+    """Where a core starts, the kernel looks for its data by the lowest byte of MPIDR. The Astro's cores have their numbers in the next
+    byte. Everywhere else the kernel uses both bytes, also for the GIC, so this does it, too."""
+    at, old, new = 0xFFFF_FE00_09ED_0414 - rk3588_console.IMAGE_VA_BASE, 0x92401DE0, 0x92403DE0  # and x0, x15, #0xff -> #0xffff
+    if struct.unpack_from("<I", kernel, at)[0] != old:
+        raise PackError("the code where a core starts is not that of 26B131")
+    return kernel[:at] + struct.pack("<I", new) + kernel[at + 4:]
+
+
 def remove(dt: DeviceTree, path: str) -> None:
     parent = path.rsplit("/", 1)[0]
     if path in dt.children.get(parent, []):
@@ -169,10 +181,10 @@ def description() -> bytes:
 
 
 def device_tree(stock: bytes, machine: Machine, trust_bytes: int, ramdisk_bytes: int, system_root: bool) -> bytes:
-    """Apple's tree of its virtual machine, changed to one core of the Astro. After Malum's rk3588_boot_data.py."""
+    """Apple's tree of its virtual machine, changed to the Astro. After Malum's rk3588_boot_data.py."""
     dt = DeviceTree(stock)
     dt.resolve_placeholders()
-    chosen, product, cpu, io = ("/device-tree/" + n for n in ("chosen", "product", "cpus/cpu0", "arm-io"))
+    chosen, product, io = ("/device-tree/" + n for n in ("chosen", "product", "arm-io"))
     dt.set_u32("/device-tree", "clock-frequency", TIMER_HZ)
     dt.set("/device-tree", "platform-name", b"vma2macos\0")
     dt.put_u64(chosen, "dram-base", PHYS_BASE)
@@ -201,13 +213,15 @@ def device_tree(stock: bytes, machine: Machine, trust_bytes: int, ramdisk_bytes:
     dt.set(product, "product-description", b"Astro Slide 5G running AstroCrisp\0")
     dt.put(product, "product-soc-name", b"MediaTek MT6873\0")
     for path in list(dt.children["/device-tree/cpus"]):
-        if path != cpu:
+        n = int(path.removeprefix("/device-tree/cpus/cpu"))
+        if n >= len(machine.cores):
             remove(dt, path)
-    dt.set(cpu, "reg", struct.pack("<I", 0))
-    dt.set(cpu, "cpu-id", struct.pack("<I", 0))
-    dt.set(cpu, "state", b"running\0")
-    for name, hz in (("timebase-frequency", TIMER_HZ), ("fixed-frequency", TIMER_HZ), ("clock-frequency", CPU_HZ)):
-        dt.set(cpu, name, struct.pack("<Q", hz))
+            continue
+        dt.set(path, "reg", struct.pack("<I", machine.cores[n] << machine.core_shift))
+        dt.set(path, "cpu-id", struct.pack("<I", n))
+        dt.set(path, "state", b"waiting\0" if n else b"running\0")
+        for name, hz in (("timebase-frequency", TIMER_HZ), ("fixed-frequency", TIMER_HZ), ("clock-frequency", CPU_HZ)):
+            dt.set(path, name, struct.pack("<Q", hz))
     base = machine.arm_io[0]
     ram = machine.arm_io[1]  # where the pages of RAM are, as arm-io counts: behind the real devices
     dt.set(io, "ranges", struct.pack("<6Q", 0, *machine.arm_io, ram, *RAM_DEVICES))
@@ -269,8 +283,9 @@ def build_el2(machine: Machine, entry: int, script: tuple[str, ...], feed_second
     if any(not (" " <= c <= "~" or c == "\r") for c in text):
         raise PackError("the script has characters that are not plain ASCII")
     quoted = '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("?", "\\?") + '"'
-    el2, symbols = build("el2", [CHIP / "rk3588_el2.S", HERE / "el2.c"], work, machine, "-static", "-Wl,-T", str(CHIP / "rk3588_el2.ld"),
+    el2, symbols = build("el2", [CHIP / "rk3588_el2.S", HERE / "cores.S", HERE / "el2.c"], work, machine, "-static", "-Wl,-T", str(CHIP / "rk3588_el2.ld"),
                          f"-Wl,--defsym=el2_pa={EL2_PA:#x}", f"-DKERNEL_ENTRY_PA={entry:#x}", f"-DBOOT_ARGS_PA={BA_PA:#x}", f"-DCLOCK_PA={CLOCK_PA:#x}ULL",
+                         f"-DKC_PA={KC_PA:#x}ULL", f"-DMEM_END={MEM_END:#x}ULL", f"-DCORE_SHIFT={machine.core_shift}", f"-DCORES_MAX={CORES_MAX}",
                          f"-DFEED_SECONDS={feed_seconds}", f"-DSCRIPT={quoted}", *([f"-DUSB_PA={machine.usb:#x}ULL"] if machine.usb else []), *([f"-DUSB_CYCLES={machine.usb_cycles}u", "-DUSB_TRACE"] if machine.usb_cycles else []), *(["-DDISPLAY", "-DKEYBOARD"] if machine.display else []), *(["-DQUIET"] if machine.quiet else []))
     if symbols["__bss_end"] > EL2_PA + EL2_BYTES:
         raise PackError("the EL2 stub is too large")
@@ -344,7 +359,7 @@ def make_image(machine: Machine, kernel: bytes, stock_tree: bytes, disk_bytes: i
     el2, _ = build_el2(machine, ENTRY_PA, script, feed_seconds, work)
     args = boot_args(len(tree), disk_bytes, extra, shell)
     pieces = (("EL2 stub", EL2_PA, EL2_PA + EL2_BYTES, el2), ("description", CONFIG_PA, CONFIG_PA + CONFIG_BYTES, description()), ("trust cache", TC_PA, KC_PA, trust),
-              ("kernel", KC_PA, DT_PA, patch_private_interrupts(patch_hypervisor_pages(patch_console(rk3588_timer_irq.patch_image(kernel))))), ("device tree", DT_PA, BA_PA, tree),
+              ("kernel", KC_PA, DT_PA, patch_core_number(patch_private_interrupts(patch_hypervisor_pages(patch_console(rk3588_timer_irq.patch_image(kernel)))))), ("device tree", DT_PA, BA_PA, tree),
               ("boot_args", BA_PA, RD_PA, args))
     return assemble(machine, pieces, work)
 
@@ -386,10 +401,13 @@ def main() -> int:
     ap.add_argument("--feed-seconds", type=int,
                     help=f"how long the watchdog is fed; the board resets up to 31 s later (default: {FEED_SECONDS}, --probe {PROBE_SECONDS})")
     ap.add_argument("--usb-cycles", type=int, default=0, help="a test: leave the USB cable and come back this many times")
+    ap.add_argument("--cores", type=lambda s: tuple(int(n) for n in s.split(",")), default=(0,), help="those for macOS, 0 first; the Astro's 4 to 7 are the fast ones (default: 0)")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--disk", type=Path, help="where the RAM disk goes (default: build/boot/restore.disk or recovery.disk)")
     args = ap.parse_args()
-    machine = replace(MACHINES[args.machine], usb_cycles=args.usb_cycles, quiet=args.quiet)
+    machine = replace(MACHINES[args.machine], usb_cycles=args.usb_cycles, quiet=args.quiet, cores=args.cores)
+    if args.cores[0] != 0 or len(set(args.cores)) != len(args.cores) or not all(0 <= n < CORES_MAX for n in args.cores):
+        ap.error(f"--cores: 0 first, then others below {CORES_MAX}, each once")
     out = args.out or HERE.parent / f"build/boot/{'probe' if args.probe else 'astrocrisp'}-{args.machine}.img"
     head = subprocess.run(["git", "-C", MALUM, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     if head != MALUM_COMMIT:

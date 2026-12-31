@@ -98,5 +98,6 @@ Interrupts, from Linux's device tree: SPI 365 (job), 364 (MMU), 363 (GPU), all l
 
 ## Later
 
-- The pictures for the panel: the GPU should turn them and convert their colours, instead of the CPU. Written (`gpu/metal/present.c`, `kext/astro_display.cpp`),
-  but not yet tried on the Astro. The CPU's copy is meant to take over when it fails.
+- The pictures for the panel: the GPU should turn them and convert their colours, instead of the CPU. **Done** (`gpu/metal/present.c`,
+  `kext/astro_display.cpp`): about 37 pictures a second on the Astro, before it was one or two. The CPU still copies a picture when the plug-in
+  does not take it in time, which was seen on one core.

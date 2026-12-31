@@ -1,4 +1,4 @@
-/* What stays at EL2 under macOS on one core of the Astro. After Malum's rk3588_el2.c (MIT, LICENSE.malum), whose
+/* What stays at EL2 under macOS on the Astro. After Malum's rk3588_el2.c (MIT, LICENSE.malum), whose
  * rk3588_el2.S has the way in and the vectors.
  *
  * As there: the timer, the interrupt controller and the counters belong to EL1, PSCI goes to the firmware, and the calls
@@ -11,7 +11,8 @@
  * - The console is on the panel, too (screen.h), and the Astro's own keyboard types into it (keyboard.h).
  * - The console is a serial port on the USB cable, too, and macOS's en0 is an Ethernet adapter there (usb.h, net.h).
  *
- * The MMU is off here, so all memory is Device memory: no unaligned access and no atomics. */
+ * The MMU is off here, so all memory is Device memory: no unaligned access and no atomics. The cores take turns with a lock that
+ * needs neither (take()). The first core starts the others when macOS asks for them (cpu_on()). */
 static void also(char c);
 #define LOG_COPY(c) also(c)
 #include "log.h"
@@ -36,6 +37,8 @@ static void also(char c);
 #define PSCI_SYSTEM_OFF 0x84000008u
 #define PSCI_SYSTEM_RESET 0x84000009u
 #define PSCI_FEATURES 0x8400000au
+#define PSCI_CPU_ON 0xc4000003u
+#define INVALID_PARAMETERS (~1ULL)
 #define WHICH_HYPERVISOR 0x8300ff01u
 #define NOT_SUPPORTED (~0ULL)
 #define SHIM_UNHANDLED 0x77770001u
@@ -50,7 +53,12 @@ enum { CONSOLE_SEND = 0xA1, CONSOLE_HAS_INPUT = 0xA2, CONSOLE_RECEIVE = 0xA3 };
 struct regs {
     uint64_t x[31];
 };
+struct start {
+    uint64_t entry, x0; /* of the kernel */
+};
 void el2_main(void);
+struct start el2_core_main(uint64_t n);
+void core_start(void); /* cores.S */
 void el2_from_el1(struct regs *r);
 void el2_not_expected(const struct regs *r) __attribute__((noreturn));
 
@@ -63,6 +71,37 @@ static uint32_t g_hungry;
 static uint64_t ticks(void) {
     __asm__ volatile("isb");
     return READ(cntpct_el0);
+}
+
+/* Lamport's bakery: each core draws a number, and the lowest goes first. Only plain loads and stores, which are uncached here. */
+static volatile uint32_t g_drawing[CORES_MAX], g_number[CORES_MAX];
+#define BARRIER() __asm__ volatile("dmb sy" : : : "memory")
+static uint32_t core(void) { return (uint32_t)(READ(mpidr_el1) >> CORE_SHIFT) & 0xffu; }
+static void take(void) {
+    const uint32_t me = core();
+    uint32_t last = 0;
+    g_drawing[me] = 1;
+    BARRIER();
+    for (uint32_t i = 0; i < CORES_MAX; ++i) {
+        const uint32_t number = g_number[i];
+        if (number > last) last = number;
+    }
+    const uint32_t mine = last + 1u;
+    g_number[me] = mine;
+    BARRIER();
+    g_drawing[me] = 0;
+    BARRIER();
+    for (uint32_t i = 0; i < CORES_MAX; ++i) {
+        if (i == me) continue;
+        while (g_drawing[i]) __asm__ volatile("yield");
+        BARRIER();
+        for (uint32_t other; (other = g_number[i]) && (other < mine || (other == mine && i < me));) __asm__ volatile("yield");
+    }
+    BARRIER();
+}
+static void give(void) {
+    BARRIER();
+    g_number[core()] = 0;
 }
 
 #include "net.h"
@@ -297,6 +336,49 @@ static uint64_t firmware(uint64_t function) {
     return x0;
 }
 
+uint64_t g_vectors; /* for cores.S */
+static struct start g_start[CORES_MAX];
+
+/* A core starts with its caches off, so what it reads until it switches them on has to be in RAM and not only in macOS's caches.
+ * After el2_flush_xnu_smp_handoff() in Malum's malum_el2.c. The places are those of 26B131: ResetHandlerData, the boot arguments,
+ * the first page tables, and where the kernel's tables are. */
+static void clean(uint64_t at, uint64_t bytes) {
+    for (uint64_t p = at & ~63ull; p < at + bytes; p += 64u) __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
+    __asm__ volatile("dsb sy" : : : "memory");
+}
+static uint64_t read_ram(uint64_t at) {
+    return *(volatile uint64_t *)(uintptr_t)at;
+}
+static void clean_for_start(void) {
+    const uint64_t reset_data = KC_PA + 0x88c000u;
+    clean(reset_data, 0x100u);
+    clean(KC_PA + 0x8a0c40u, 0x1000u);
+    clean(KC_PA + 0x8a4000u, 0x20000u);
+    clean(KC_PA + 0x92c000u, 0x100u);
+    const uint64_t entries = read_ram(reset_data + 8u);
+    if (entries < KC_PA || entries >= MEM_END) return;
+    clean(entries, 0x200u);
+    for (uint32_t i = 0; i < 32u; ++i) {
+        const uint64_t data = read_ram(entries + i * 16u);
+        if (data >= KC_PA && data < MEM_END) clean(data, 0x1000u);
+    }
+}
+
+static uint64_t cpu_on(uint64_t target, uint64_t entry, uint64_t x0_there) {
+    const uint64_t n = target >> CORE_SHIFT & 0xffu;
+    if (!n || n >= CORES_MAX || target != n << CORE_SHIFT) return INVALID_PARAMETERS;
+    g_start[n] = (struct start){entry, x0_there};
+    clean_for_start();
+    register uint64_t x0 __asm__("x0") = PSCI_CPU_ON;
+    register uint64_t x1 __asm__("x1") = target;
+    register uint64_t x2 __asm__("x2") = (uint64_t)(uintptr_t)core_start;
+    register uint64_t x3 __asm__("x3") = n;
+    __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+                     "x14", "x15", "x16", "x17", "memory");
+    line("macOS starts a core;", "n", n, "entry", entry, "result", x0);
+    return x0;
+}
+
 static uint64_t answer(const uint64_t *x, uint64_t pc) {
     const uint64_t function = x[0];
     switch (function) {
@@ -325,7 +407,9 @@ static uint64_t answer(const uint64_t *x, uint64_t pc) {
     case PSCI_VERSION:
         return 0x00010001u;
     case PSCI_FEATURES:
-        return x[1] == PSCI_SYSTEM_OFF || x[1] == PSCI_SYSTEM_RESET ? 0ULL : NOT_SUPPORTED;
+        return x[1] == PSCI_CPU_ON || x[1] == PSCI_SYSTEM_OFF || x[1] == PSCI_SYSTEM_RESET ? 0ULL : NOT_SUPPORTED;
+    case PSCI_CPU_ON:
+        return cpu_on(x[1], x[2], x[3]);
     case PSCI_SYSTEM_OFF: /* the Astro's firmware does not switch off properly */
     case PSCI_SYSTEM_RESET:
         log_since_start(function == PSCI_SYSTEM_OFF ? "off: a reset instead;" : "restart;");
@@ -342,7 +426,7 @@ static uint64_t answer(const uint64_t *x, uint64_t pc) {
     }
 }
 
-void el2_from_el1(struct regs *r) {
+static void from_el1(struct regs *r) {
     const uint64_t esr = READ(esr_el2), pc = READ(elr_el2);
     const uint32_t why = (uint32_t)(esr >> 26) & 0x3fu, iss = (uint32_t)esr & 0x1ffffffu;
     switch (why) {
@@ -379,6 +463,12 @@ void el2_from_el1(struct regs *r) {
     WRITE(elr_el2, pc + 4u);
 }
 
+void el2_from_el1(struct regs *r) {
+    take();
+    from_el1(r);
+    give();
+}
+
 void el2_not_expected(const struct regs *r) {
     line("stopped by an exception", "esr", READ(esr_el2), "elr", READ(elr_el2), "far", READ(far_el2));
     line("registers", "spsr", READ(spsr_el2), "x0", r->x[0], "x30", r->x[30]);
@@ -386,29 +476,54 @@ void el2_not_expected(const struct regs *r) {
     for (;;) __asm__ volatile("wfe");
 }
 
-/* The GIC as after a reset, not as Linux leaves it. Linux at EL2 sets EOImode: the end of an interrupt then does not
- * deactivate it. Apple's kernel does not change that bit, so it would get each interrupt once: one tick of its timer, and
- * it stops at the first thing that has to wait. What belongs to the Secure side ignores these writes. */
+/* The GIC as after a reset, not as Linux leaves it. What belongs to the Secure side ignores these writes. */
+static void reset_bank(uint64_t at) {
+    *(volatile uint32_t *)(uintptr_t)(at + 0x180u) = ~0u; /* disabled */
+    *(volatile uint32_t *)(uintptr_t)(at + 0x380u) = ~0u; /* not active */
+}
 static void reset_gic(void) {
+    const uint32_t banks = (*(volatile uint32_t *)(uintptr_t)(GICD_PA + 4u) & 31u) + 1u;
+    for (uint32_t i = 1; i < banks; i++) reset_bank(GICD_PA + 4u * i);
+}
+
+/* What EL1 may do, and what it finds. For each core on itself. */
+static void core_setup(uint64_t n) {
+    WRITE(hcr_el2, HCR_RW | HCR_TIDCP | HCR_TSC);
+    WRITE(vttbr_el2, 0);
+    WRITE(cnthctl_el2, 3); /* EL1 may use the physical counter and timer */
+    WRITE(cntvoff_el2, 0);
+    WRITE(cptr_el2, 0x33ff);                       /* no trap for FP and SIMD: the bits that have to be 1 */
+    WRITE(mdcr_el2, (READ(pmcr_el0) >> 11) & 31u); /* every counter belongs to EL1; no debug traps */
+    WRITE(vpidr_el2, READ(midr_el1));
+    WRITE(vmpidr_el2, 0x80000000u | n << CORE_SHIFT); /* as "reg" in the device tree, and as the GIC knows it */
+    WRITE(ICC_SRE_EL2, 0xf);                          /* EL1 has the GIC's CPU interface as registers */
+    __asm__ volatile("isb");
+    /* Linux at EL2 sets EOImode: the end of an interrupt then does not deactivate it. Apple's kernel does not change that bit, so it
+     * would get each interrupt once: one tick of its timer, and it stops at the first thing that has to wait. */
     WRITE(ICC_IGRPEN1_EL1, 0); /* no interrupt before the kernel's driver is there */
     WRITE(ICC_CTLR_EL1, 0);
     WRITE(ICC_AP1R0_EL1, 0);
-    __asm__ volatile("isb");
-    const uint64_t sgi = GICR_PA + 0x10000u;
-    const uint32_t banks = (*(volatile uint32_t *)(uintptr_t)(GICD_PA + 4u) & 31u) + 1u;
-    for (uint32_t i = 0; i < banks; i++) {
-        const uint64_t at = (i ? GICD_PA : sgi) + 4u * i;
-        *(volatile uint32_t *)(uintptr_t)(at + 0x180u) = ~0u; /* disabled */
-        *(volatile uint32_t *)(uintptr_t)(at + 0x380u) = ~0u; /* not active */
-    }
+    reset_bank(GICR_PA + n * 0x20000u + 0x10000u); /* its own interrupts */
     __asm__ volatile("dsb sy\n\tisb");
+    WRITE(ICH_HCR_EL2, ICH_HCR_TALL0);
+    WRITE(sctlr_el1, 0x30d00800); /* MMU and caches off: the bits that have to be 1 */
+    WRITE(cpacr_el1, 3u << 20);   /* FP and SIMD on */
+    __asm__ volatile("isb");
+}
+
+struct start el2_core_main(uint64_t n) {
+    core_setup(n);
+    take();
+    line("another core;", "n", n, "midr", READ(midr_el1), "cntfrq", READ(cntfrq_el0));
+    give();
+    return g_start[n];
 }
 
 void el2_main(void) {
     g_started = g_fed_at = ticks();
     g_feed_until = g_started + READ(cntfrq_el0) * FEED_SECONDS;
     watchdog_feed();
-    line("one core;", "midr", READ(midr_el1), "mpidr", READ(mpidr_el1), "cntfrq", READ(cntfrq_el0));
+    line("the first core;", "midr", READ(midr_el1), "mpidr", READ(mpidr_el1), "cntfrq", READ(cntfrq_el0));
     line("features;", "mmfr0", READ(id_aa64mmfr0_el1), "mmfr1", READ(id_aa64mmfr1_el1), "isar0", READ(id_aa64isar0_el1));
 
     NET_AREA->magic = NET_MAGIC; /* the rest is zeros from the image */
@@ -433,21 +548,9 @@ void el2_main(void) {
     line("its pins;", "mode", KB_REG32(0x100053f0u), "in", KB_REG32(0x10005200u), "debug", KB_I2C(0xe4));
 #endif
 
-    WRITE(hcr_el2, HCR_RW | HCR_TIDCP | HCR_TSC);
-    WRITE(vttbr_el2, 0);
-    WRITE(cnthctl_el2, 3); /* EL1 may use the physical counter and timer */
-    WRITE(cntvoff_el2, 0);
-    WRITE(cptr_el2, 0x33ff);                       /* no trap for FP and SIMD: the bits that have to be 1 */
-    WRITE(mdcr_el2, (READ(pmcr_el0) >> 11) & 31u); /* every counter belongs to EL1; no debug traps */
-    WRITE(vpidr_el2, READ(midr_el1));
-    WRITE(vmpidr_el2, 0x80000000u); /* cpu0 of the device tree; it is core 0 of the GIC, too */
-    WRITE(ICC_SRE_EL2, 0xf);        /* EL1 has the GIC's CPU interface as registers */
-    __asm__ volatile("isb");
+    g_vectors = READ(vbar_el2);
     line("Linux left;", "icc_ctlr", READ(ICC_CTLR_EL1), 0, 0, 0, 0);
     reset_gic();
-    WRITE(ICH_HCR_EL2, ICH_HCR_TALL0);
-    WRITE(sctlr_el1, 0x30d00800); /* MMU and caches off: the bits that have to be 1 */
-    WRITE(cpacr_el1, 3u << 20);   /* FP and SIMD on */
-    __asm__ volatile("isb");
+    core_setup(0);
     line("to the kernel;", "entry", KERNEL_ENTRY_PA, "boot_args", BOOT_ARGS_PA, 0, 0);
 }

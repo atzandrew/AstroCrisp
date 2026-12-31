@@ -255,7 +255,8 @@ What stood in the way, after the plug-in was built:
 
 Still open:
 
-- **It is slow.** The first picture took 0.55 s to convert and copy, on the one core. The GPU should do that.
+- **Heat.** macOS does not know the Astro's temperatures and never slows the cores down. So `stage2.sh` gives the fast ones 1.55 GHz and not 2.0.
+- **`mobileactivationd` crashes** again and again, and `ReportCrash` uses a core for each time.
 - **An endless loop, seen in one boot.** A program ran one instruction again and again, because Malum's code could not read its page (access flag
   clear, `insn=0xdead000b`). The likely reason is an old entry in the TLB, and the EL2 stub now removes it. It did not come back, so
   that code has never run and **is not proven**.
@@ -266,6 +267,23 @@ console, which slows down everything on one core.
 
 **A shell while it runs:** a job started from the single-user shell before `exit` can call the computer over the network with
 bash's `/dev/tcp` and run what it gets. `sample` works on the window server there, but needs a minute or more.
+
+## More cores, and their speed
+
+macOS gets core 0 and the four fast ones, 4 to 7 (`pack.py --cores 0,4,5,6,7`; the default is still one core). All eight work in QEMU; on the Astro
+only these five have run.
+
+| Recovery on the Astro | desktop session starts in | pictures in 10 s |
+|---|---|---|
+| one core at the speed that Linux happened to use, 0.5 to 2.0 GHz | 92 s | up to 18 |
+| one core at 2.0 GHz (`stage2.sh`) | 23 s | 38 |
+| five cores | 10 s | 38 |
+| five cores, with a wake-up that was missing in our display driver | 7 s | 363 to 393 |
+
+- **Numbers:** the Astro's cores have theirs in the second byte of MPIDR. Apple's kernel copes with that, also for interrupts between cores,
+  but for one instruction where a core starts (`patch_core_number`).
+- **Start:** a core starts with its caches off. What it reads first has to be cleaned from the first core's caches (`clean_for_start`, after Malum).
+- **The EL2 stub** has a stack for each core, and a lock that needs no atomics, because its memory is uncached.
 
 ## Lessons about the hardware
 

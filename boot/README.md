@@ -16,6 +16,7 @@ translated kernel and its device tree. The RAM disk with Apple's system is a sec
 | `picture.h` | How macOS's display driver (`../kext`) hands its pictures to `screen.h` |
 | `console.py`, `70-astrocrisp.rules` | For the computer at the other end of the cable: a terminal for the shell, or `--reset`; and its udev rule |
 | `log.h` | The log in pstore's console zone, and the watchdog registers |
+| `cores.S` | The way in for every core but the first |
 | `pack.py` | Apple's device tree and boot arguments for the Astro, the kernel patches, the image |
 | `run_qemu.py`, `fake_kexec.S` | Runs the QEMU image on a machine like the Astro, entered as from kexec |
 | `probe_start.S`, `probe.c` | Stage 2: a test program in macOS's place, without Apple files (`pack.py --probe`) |

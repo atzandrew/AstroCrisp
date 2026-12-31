@@ -21,6 +21,16 @@ if [ -e "$here/keep_display.ko" ]; then
 fi
 # The GPU stays awake, with its power and clock on, for macOS's driver (kext/astro_gpu.cpp)
 echo on > /sys/bus/platform/devices/13000000.gpu/power/control || echo "no GPU"
+# macOS keeps the speeds that the cores have now, with the voltages that Linux sets for them. Nothing there slows them down when they
+# get hot, so the four fast ones do not get their highest.
+speed() { # policy, kHz
+    p=/sys/devices/system/cpu/cpufreq/$1
+    echo "$2" > "$p/scaling_max_freq" && echo performance > "$p/scaling_governor" || echo "$1 is left as it is"
+    sleep 0.2
+    echo "$1: $(cat "$p/scaling_cur_freq") kHz"
+}
+speed policy0 2000000
+speed policy4 1548000
 sync
 echo "kexec now"
 systemctl kexec
