@@ -66,7 +66,7 @@ static const char g_script[] = SCRIPT; /* lines end in \r, as from a keyboard */
 static const char g_prompt[] = "# ";
 static uint32_t g_at, g_matched, g_line_open, g_done;
 static uint64_t g_feed_until, g_started, g_fed_at, g_longest;
-static uint32_t g_hungry;
+static uint32_t g_hungry, g_macos_feeds; /* the second: watchdog.h */
 
 static uint64_t ticks(void) {
     __asm__ volatile("isb");
@@ -105,12 +105,15 @@ static void give(void) {
 }
 
 #include "net.h"
+#include "watchdog.h"
+#include "panic.h"
 #define NET_AREA ((struct net_area *)(uintptr_t)NET_PA)
 #ifdef USB_PA
 #define USB_NOW() ticks()
 #define USB_NET NET_AREA
 #define USB_NET_AT NET_PA
 #include "usb.h"
+#include "usb_owner.h"
 #else
 #include "net_test.h"
 #endif
@@ -132,11 +135,14 @@ static void poll_keyboard(void) {
 #endif
 }
 
+_Static_assert(USB_CALL != NET_POLL && USB_CALL != SCREEN_CALL && USB_CALL != KEYS_CALL && USB_CALL != WATCHDOG_CALL && PANIC_CALL != USB_CALL, "each call has its own number");
+
 static void also(char c) {
     screen_putc((uint8_t)c, ticks());
 #ifdef USB_PA
-    if (c == '\n') usb_putc('\r');
-    usb_putc(c);
+    uint32_t tell = 0;
+    if (c == '\n') tell = usb_putc('\r');
+    if (tell | usb_putc(c)) tell_usb_driver();
 #endif
 }
 
@@ -160,7 +166,10 @@ static uint64_t typed_char(void) {
     if (kb_has_input()) return (uint8_t)kb_getc();
 #endif
 #ifdef USB_PA
-    return usb_getc();
+    uint32_t tell;
+    const uint8_t c = usb_getc(&tell);
+    if (tell) tell_usb_driver();
+    return c;
 #else
     return 0;
 #endif
@@ -221,7 +230,7 @@ static void tick(void) {
 
 static void feed(void) {
     tick();
-    if (g_hungry) return;
+    if (g_hungry || g_macos_feeds) return;
     const uint64_t t = ticks();
     if (t - g_fed_at > g_longest) g_longest = t - g_fed_at;
     g_fed_at = t;
@@ -230,6 +239,9 @@ static void feed(void) {
         return;
     }
     g_hungry = 1;
+#ifdef USB_PA
+    usb_back("the time is up");
+#endif
     log_since_start("\n" TAG "time is up, the watchdog gets no more food;");
 }
 
@@ -270,7 +282,7 @@ static uint64_t console(uint32_t function, uint64_t value) {
     screen_poll(ticks(), READ(cntfrq_el0));
     poll_keyboard();
 #ifdef USB_PA
-    usb_poll(ticks(), READ(cntfrq_el0));
+    poll_usb();
     if (usb.broken) {
         log_since_start("\n" TAG "a break on USB: reset;");
         g_hungry = 1;
@@ -282,15 +294,11 @@ static uint64_t console(uint32_t function, uint64_t value) {
     switch (function) {
     case CONSOLE_SEND: {
         const char c = (char)value;
-        static const char panic[] = "panic(cpu";
-        static uint32_t panicked;
 #ifdef QUIET
         if (!g_script[g_at]) quiet_putc(c);
         else
 #endif
             log_putc(c);
-        panicked = c == panic[panicked] ? panicked + 1u : c == panic[0];
-        if (!panic[panicked]) panicked = 0, screen_text_again(ticks());
         g_matched = c == g_prompt[g_matched] ? g_matched + 1u : c == g_prompt[0];
         if (g_prompt[g_matched]) return value;
         g_matched = 0;
@@ -428,6 +436,19 @@ static uint64_t answer(const uint64_t *x, uint64_t pc) {
     }
 }
 
+/* panic.h */
+static void macos_panics(void) {
+    screen_text_again(ticks());
+    if (g_macos_feeds) g_macos_feeds = 0, g_fed_at = ticks(), g_feed_until = g_fed_at + READ(cntfrq_el0) * PANIC_SECONDS;
+#ifdef USB_PA
+    usb_back("a panic");
+#endif
+#ifdef KEYBOARD
+    kb_take_back(READ(cntfrq_el0));
+#endif
+    line("macOS panics", "pc", READ(elr_el2), 0, 0, 0, 0);
+}
+
 static void from_el1(struct regs *r) {
     const uint64_t esr = READ(esr_el2), pc = READ(elr_el2);
     const uint32_t why = (uint32_t)(esr >> 26) & 0x3fu, iss = (uint32_t)esr & 0x1ffffffu;
@@ -435,7 +456,7 @@ static void from_el1(struct regs *r) {
     case 0x16: /* HVC: ELR is after it already */
         if ((iss & 0xffffu) == NET_POLL) {
 #ifdef USB_PA
-            usb_poll(ticks(), READ(cntfrq_el0));
+            poll_usb();
 #else
             far_poll(ticks(), READ(cntfrq_el0));
 #endif
@@ -443,14 +464,35 @@ static void from_el1(struct regs *r) {
             screen_poll(ticks(), READ(cntfrq_el0));
             return;
         }
+        if ((iss & 0xffffu) == USB_CALL) {
+#ifdef USB_PA
+            r->x[0] = usb_call(r->x[0]);
+#else
+            r->x[0] = 0;
+#endif
+            return;
+        }
         if ((iss & 0xffffu) == SCREEN_CALL) {
             r->x[0] = screen_call(r->x[0], ticks(), READ(cntfrq_el0));
             return;
         }
+        if ((iss & 0xffffu) == WATCHDOG_CALL) {
+            if (!g_hungry && r->x[0] == 1u) g_macos_feeds = 1, watchdog_feed();
+            r->x[0] = g_macos_feeds ? WDT_SECONDS : 0;
+            r->x[1] = WDT_BASE;
+            return;
+        }
+        if ((iss & 0xffffu) == PANIC_CALL) {
+            macos_panics();
+            return;
+        }
         if ((iss & 0xffffu) == KEYS_CALL) {
 #ifdef KEYBOARD
-            poll_keyboard();
-            r->x[0] = kb_state(screen.picture != 0);
+            if (r->x[0] == KEYS_TAKE) r->x[0] = kb_give();
+            else {
+                poll_keyboard();
+                r->x[0] = kb_state(screen.picture != 0);
+            }
 #else
             r->x[0] = 0;
 #endif

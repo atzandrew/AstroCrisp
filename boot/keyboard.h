@@ -27,6 +27,7 @@ static struct {
     int32_t brighter; /* presses of Fn+N, less those of Fn+B, that screen.h has not seen */
     uint32_t tones; /* presses of Fn+G, the same way */
     uint32_t macos; /* its desktop has the keyboard, not the console */
+    uint32_t given; /* macOS's own driver has it (kb_give()) */
     uint64_t next, repeat_at;
 } kb;
 
@@ -252,6 +253,22 @@ static uint64_t kb_state(uint32_t desktop) {
     kb.macos = desktop;
     for (uint32_t c = 0; desktop && c < KB_COLUMNS; c++) all |= (uint64_t)kb.down[c] << 8u * c;
     return all;
+}
+
+/* macOS's driver takes the chip and its bus over. No transfer is under way here: each one is waited for. 0: there is no keyboard to give */
+static uint32_t kb_give(void) {
+    if (kb.id != 0x23u) return 0;
+    kb.on = 0, kb.given = 1, kb.repeating = 0, kb.get = kb.put;
+    for (uint32_t c = 0; c < KB_COLUMNS; c++) kb.down[c] = 0;
+    return 1;
+}
+
+/* After a panic, whatever state it is in: the bus, the controller and the chip start again */
+static void kb_take_back(uint64_t hz) {
+    if (!kb.given) return;
+    kb.given = kb.id = kb.macos = kb.active = kb.failed = 0;
+    kb.next = 0;
+    kb_start(hz);
 }
 
 static uint32_t kb_has_input(void) { return kb.put != kb.get; }

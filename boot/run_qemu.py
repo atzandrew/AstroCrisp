@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pack
 
-IMAGE_AT, RAM_AT, RAM_BYTES = 0xC000_0000, 0x4000_0000, 8 << 30
+IMAGE_AT, RAM_AT, RAM_BYTES = 0x6040_0000, 0x4000_0000, 8 << 30
 
 
 class Monitor:
@@ -110,6 +110,25 @@ def explain(monitor: Monitor, log: bytes) -> None:
     print("x0-x28, fp, lr, sp, pc, far, cpsr+esr:\n" + ask(f"x /40gx {state:#x}"))
 
 
+def start_storage(path: Path) -> None:
+    """What Linux has done to the storage's controller before kexec: it is on, and the link is up. With QEMU's test socket"""
+    link = socket.socket(socket.AF_UNIX)
+    for _ in range(100):
+        try:
+            link.connect(str(path))
+            break
+        except OSError:
+            time.sleep(0.05)
+    file = link.makefile("rw")
+    config, registers = 0x40_1000_0000 + (5 << 15), pack.MACHINES["qemu"].ufs[0]  # PCI device 5 of QEMU's virt machine
+    for at, value in ((config + 0x10, registers), (config + 4, 6), (registers + 0x34, 1), (registers + 0x90, 0x16)):
+        file.write(f"writel {at:#x} {value:#x}\n")
+        file.flush()
+        while not (reply := file.readline()).startswith("OK"):
+            if not reply:
+                raise SystemExit("QEMU does not start its storage")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--image", type=Path, default=pack.HERE.parent / "build/boot/astrocrisp-qemu.img")
@@ -121,6 +140,7 @@ def main() -> int:
     ap.add_argument("--quiet", type=int, default=12, help="stop after this many seconds without output")
     ap.add_argument("--stay", type=int, default=0, help="seconds to go on after the script")
     ap.add_argument("--log", type=Path, default=pack.HERE.parent / "build/boot/qemu.log")
+    ap.add_argument("--storage", type=Path, help="a file as unit 2 of QEMU's UFS storage, for kext/astro_ufs.cpp (astro_ufs=1)")
     args = ap.parse_args()
     args.log.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
@@ -133,11 +153,15 @@ def main() -> int:
             ["qemu-system-aarch64", "-M", f"virt,virtualization=on,secure={args.secure},gic-version=3,its=off,memory-backend=ram", "-cpu", f"cortex-a55,cntfrq={pack.TIMER_HZ}",
              "-smp", str(args.smp), "-m", "8G", "-object", f"memory-backend-file,id=ram,size=8G,mem-path={ram_with(args.disk)},share=off", "-display", "none", "-serial", f"file:{serial}", "-no-reboot",
              "-d", "guest_errors,unimp", "-D", str(args.log.with_suffix(".errors")),
+             *(("-device", "ufs,serial=1,addr=5", "-drive", f"if=none,id=unit2,format=raw,file={args.storage}", "-device", "ufs-lu,drive=unit2,lun=2",
+                "-qtest", f"unix:{work}/qtest,server=on,wait=off", "-qtest-log", "/dev/null") if args.storage else ()),
              *(word for event in args.trace for word in ("-trace", event)),
              "-qmp", f"unix:{work}/qmp,server=on,wait=off", "-kernel", str(work / "kexec.bin"),
              "-device", f"loader,file={args.image},addr={IMAGE_AT:#x},force-raw=on"])
         log, start, done, fed, last = b"", time.monotonic(), None, 0, (0, time.monotonic())
         try:
+            if args.storage:
+                start_storage(work / "qtest")
             monitor = Monitor(work / "qmp")
             while time.monotonic() - start < args.timeout:
                 time.sleep(0.5)

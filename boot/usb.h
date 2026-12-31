@@ -1,5 +1,7 @@
 /* A USB serial port (CDC ACM) for the console and a USB Ethernet adapter (CDC ECM) for macOS's en0, on MediaTek's MTU3
- * controller in device mode. By polling, without interrupts; the controller itself moves the Ethernet frames (DMA). Linux has set up the PHY, the clocks and the device role, and kexec leaves them on.
+ * controller in device mode. The EL2 stub polls it, without
+ * interrupts. macOS's driver (kext/astro_usb.hpp) uses this file as well: it takes the port over as it is, in the middle of everything, and
+ * the stub takes it back when macOS panics. So all that has to be remembered is in struct usb_state, which both can see. The controller itself moves the Ethernet frames (DMA). Linux has set up the PHY, the clocks and the device role, and kexec leaves them on.
  *
  * What the registers do is from Linux's drivers/usb/mtu3 and MediaTek's older mu3d driver; the code is new.
  *
@@ -9,6 +11,9 @@
 #include <stdint.h>
 #include "net.h"
 
+#ifndef USB_BARRIER
+#define USB_BARRIER() __asm__ volatile("dsb sy" ::: "memory")
+#endif
 #ifndef USB_READ
 #define USB_DMA(at) ((uint32_t)(uintptr_t)(at)) /* the rings are below 4 GiB */
 #define USB_READ(at) (*(volatile uint32_t *)(uintptr_t)(USB_PA + (at)))
@@ -20,13 +25,13 @@
 #define DEV 0x1000u
 #define IPPC 0x3E00u
 enum {
-    EPISR = DEV + 0x080, EPIECR = DEV + 0x08C, LV1IECR = DEV + 0x00C, EP0CSR = DEV + 0x100, RXCOUNT0 = DEV + 0x108,
+    EPISR = DEV + 0x080, EPIECR = DEV + 0x08C, EPIESR = DEV + 0x088, LV1IESR = DEV + 0x008, LV1IECR = DEV + 0x00C, EP0CSR = DEV + 0x100, RXCOUNT0 = DEV + 0x108,
     TXCSR0 = DEV + 0x110, RXCSR0 = DEV + 0x210, FIFO0 = DEV + 0x300, /* + 0x10 for each endpoint */
     /* The queues for DMA, "QMU"; TXQ and RXQ: + 0x10 for each endpoint after the first */
     QCR1 = DEV + 0x404, QCR3 = DEV + 0x40C, QFCR = DEV + 0x428, TXQHI = DEV + 0x484, RXQHI = DEV + 0x4C4, TXQCSR = DEV + 0x510,
-    RXQCSR = DEV + 0x610, RQERR0 = DEV + 0x7C0, RQERR1 = DEV + 0x7D0,
+    RXQCSR = DEV + 0x610, QISR0 = DEV + 0x700, QIESR0 = DEV + 0x708, QIECR0 = DEV + 0x70C, RQERR0 = DEV + 0x7C0, RQERR1 = DEV + 0x7D0,
     DEVICE_CONF = DEV + 0x800, EP_RST = DEV + 0x804, LINK_INTR = DEV + 0x854,
-    USB3_CONFIG = DEV + 0x141C, POWER = DEV + 0x2404, DEVICE_CONTROL = DEV + 0x240C, COMMON_INTR = DEV + 0x241C,
+    USB3_CONFIG = DEV + 0x141C, POWER = DEV + 0x2404, DEVICE_CONTROL = DEV + 0x240C, COMMON_INTR_ENABLE = DEV + 0x2418, COMMON_INTR = DEV + 0x241C,
     LINK_RESET_INFO = DEV + 0x2424, LPM_PARAMETER = DEV + 0x2444, OPSTATE = DEV + 0x2460,
     PW_CTRL2 = IPPC + 0x08, PW_STS1 = IPPC + 0x10, U2_CTRL = IPPC + 0x50, DEV_RST = IPPC + 0x98, TRUNK_VERS = IPPC + 0xA4,
 };
@@ -53,8 +58,10 @@ enum {
 #define Q_RESUME (1u << 1)
 #define Q_START (1u << 0)
 #define GPD_OWNED (1u << 0) /* by the controller, which clears it when it is done */
+#define GPD_TELL (1u << 7)  /* an interrupt when it is done, if macOS has switched that on */
 #define GPD_ZLP (1u << 6)   /* an empty packet after the data; bit 29 of the last word before version 0x1003 */
 #define SETUPEND (1u << 16)
+#define LV1_USED (1u << 4 | 1u << 1 | 1u << 0) /* the bus, the queues, the endpoints */
 #define SOFT_CONN (1u << 6)
 #define HS_ENABLE (1u << 5)
 #define SUSPENDM (1u << 0)
@@ -65,25 +72,39 @@ enum {
 #define NOTICE_EP 2u     /* in; ACM wants one, and nothing is ever sent on it */
 #define NET_EP 3u        /* Ethernet, in and out */
 #define NET_NOTICE_EP 4u /* in: that the cable is there */
-#define OUT_ROOM 0x4000u
+#define OUT_ROOM 0x4000u /* powers of 2, as the rings are counted without end */
+#define IN_ROOM 0x400u
 
-static struct {
+enum { USB_STUB, USB_DRIVER };
+
+struct usb_state {
+    uint32_t owner, passes; /* passes: the driver counts, so that the stub sees whether it is alive */
     uint32_t state;        /* the control transfer: 0 waits for a SETUP, 1 sends, 2 receives, 3 has sent the last packet */
-    const uint8_t *send;
     uint32_t left, zero;   /* zero: an empty packet has to follow */
     uint32_t configured, open, broken, stalled; /* stalled: a bit for each endpoint, in ones from 16 on */
     uint64_t open_since, connect_at, connected;
     uint32_t setups, resets, ends, ends_in_transfer, overtaken;
-    uint8_t reply[2], line_coding[8];
-    uint8_t in[512];
-    uint32_t in_at, in_size;
-    uint8_t out[OUT_ROOM]; /* what the console has printed: a ring */
-    uint32_t out_from, out_to;
+    uint8_t line_coding[8];
+    /* What somebody types, and what the console has printed. Only one side writes each number: the stub in_from and out_to, the owner of the
+     * port in_to and out_from. If the owner does not keep up, it leaves out the oldest */
+    uint32_t in_from, in_to, out_from, out_to;
+    uint8_t in[IN_ROOM], out[OUT_ROOM];
     uint32_t net_on, notices;            /* the computer has switched the network on; notices still to send */
     uint32_t given_out, given_in;        /* the slots of net.h that the controller has got, counted like `put` and `get` */
     uint32_t receive_too_long, new_gpd;  /* new_gpd: how the controller wants its descriptors */
     uint32_t frames_out, frames_in;
-} usb;
+    uint32_t inside[2]; /* macOS's driver is at the controller or at this state: with the lock of astro_net.cpp, and without */
+};
+#ifdef __cplusplus
+#define USB_ASSERT static_assert
+#else
+#define USB_ASSERT _Static_assert
+#endif
+USB_ASSERT(sizeof(struct usb_state) <= NET_BYTES - NET_USB_AT, "the state fits behind the rings");
+#define usb (*(volatile struct usb_state *)(USB_NET_AT + NET_USB_AT))
+/* Of the answer that is on its way: the port does not change hands then */
+static const uint8_t *usb_send;
+static uint8_t usb_reply[8];
 
 static const uint8_t usb_device[18] = {18, 1, 0x00, 0x02, 0xEF, 2, 1, 64, 0x09, 0x12, 0x01, 0x00, /* pid.codes' number for tests */
                                        0x01, 0x01, 1, 2, 3, 1};
@@ -182,9 +203,9 @@ static void usb_endpoint(uint32_t endpoint, uint32_t on, uint32_t type, uint32_t
 struct gpd {
     volatile uint32_t flags, next, buffer, length;
 };
-_Static_assert(NET_GPD_AT + 2u * NET_SLOTS * sizeof(struct gpd) <= 0x1000u, "the descriptors are before the slots");
+USB_ASSERT(NET_GPD_AT + 2u * NET_SLOTS * sizeof(struct gpd) <= 0x1000u, "the descriptors are before the slots");
 #define NET_BUFFER 1536u /* a multiple of a packet, and more than a frame */
-_Static_assert(NET_BUFFER > NET_FRAME_MAX && NET_BUFFER + 8u <= NET_SLOT_BYTES, "a buffer fits into a slot");
+USB_ASSERT(NET_BUFFER > NET_FRAME_MAX && NET_BUFFER + 8u <= NET_SLOT_BYTES, "a buffer fits into a slot");
 
 static struct gpd *usb_gpd(uint32_t to_host, uint32_t n) {
     return (struct gpd *)(USB_NET_AT + NET_GPD_AT) + (to_host ? 0 : NET_SLOTS) + n % NET_SLOTS;
@@ -192,11 +213,11 @@ static struct gpd *usb_gpd(uint32_t to_host, uint32_t n) {
 
 static void usb_gpd_give(uint32_t to_host, uint32_t n, uint32_t bytes, uint32_t empty_packet) {
     struct gpd *const g = usb_gpd(to_host, n);
-    uint32_t flags = 0, length = 0;
+    uint32_t flags = GPD_TELL, length = 0;
     if (to_host) {
         length = bytes;
         if (empty_packet) *(usb.new_gpd ? &flags : &length) |= usb.new_gpd ? GPD_ZLP : 1u << 29;
-    } else flags = bytes << (usb.new_gpd ? 12 : 16);
+    } else flags |= bytes << (usb.new_gpd ? 12 : 16);
     g->flags = flags;
     g->next = USB_DMA(usb_gpd(to_host, n + 1u));
     g->buffer = USB_DMA(NET_SLOT(USB_NET_AT, to_host, n) + 8u);
@@ -259,7 +280,6 @@ static void usb_endpoints(uint32_t on) {
     usb_endpoint(0x80u | NET_NOTICE_EP, on, 1, 16, 0x600u, 1);
     usb_net_switch(0);
     usb.configured = on;
-    usb.in_at = usb.in_size = 0;
 }
 
 static void usb_forget(void) { /* after a reset of the bus */
@@ -284,8 +304,8 @@ static void usb_fifo_read(uint32_t fifo, uint8_t *to, uint32_t bytes, uint32_t r
 
 static void usb_send_control(void) {
     const uint32_t bytes = usb.left < 64u ? usb.left : 64u;
-    usb_fifo_write(FIFO0, usb.send, bytes);
-    usb.send += bytes;
+    usb_fifo_write(FIFO0, usb_send, bytes);
+    usb_send += bytes;
     usb.left -= bytes;
     uint32_t csr = (USB_READ(EP0CSR) & EP0_KEEP) | EP0_TXPKTRDY;
     if (!usb.left && !(bytes == 64u && usb.zero)) usb.state = 3;
@@ -357,16 +377,16 @@ static void usb_setup(uint64_t now) {
     usb.setups++;
     switch (request) {
     case 0x8000: case 0x8100: /* status */
-        usb.reply[0] = request == 0x8000; /* own power */
-        usb.reply[1] = 0;
-        data = usb.reply;
+        usb_reply[0] = request == 0x8000; /* own power */
+        usb_reply[1] = 0;
+        data = usb_reply;
         bytes = 2;
         break;
     case 0x8200:
         good = !(index & 15u) || usb_is_endpoint(index);
-        usb.reply[0] = (index & 15u) && good && (usb.stalled & usb_bit(index));
-        usb.reply[1] = 0;
-        data = usb.reply;
+        usb_reply[0] = (index & 15u) && good && (usb.stalled & usb_bit(index));
+        usb_reply[1] = 0;
+        data = usb_reply;
         bytes = 2;
         break;
     case 0x0201: case 0x0203: /* an endpoint's halt: off, on */
@@ -381,8 +401,8 @@ static void usb_setup(uint64_t now) {
         good = data != 0;
         break;
     case 0x8008:
-        usb.reply[0] = (uint8_t)usb.configured;
-        data = usb.reply;
+        usb_reply[0] = (uint8_t)usb.configured;
+        data = usb_reply;
         bytes = 1;
         break;
     case 0x0009:
@@ -391,8 +411,8 @@ static void usb_setup(uint64_t now) {
         break;
     case 0x810A:
         good = usb.configured && index < 4u;
-        usb.reply[0] = index == 3u && usb.net_on;
-        data = usb.reply;
+        usb_reply[0] = index == 3u && usb.net_on;
+        data = usb_reply;
         bytes = 1;
         break;
     case 0x010B:
@@ -406,7 +426,8 @@ static void usb_setup(uint64_t now) {
         good = length == 7u;
         break;
     case 0xA121:
-        data = usb.line_coding;
+        for (uint32_t i = 0; i < 7u; i++) usb_reply[i] = usb.line_coding[i];
+        data = usb_reply;
         bytes = 7;
         break;
     case 0x2123: /* a break; 0 is its end */
@@ -426,7 +447,7 @@ static void usb_setup(uint64_t now) {
     } else if (!length) {
         usb_hand_over(EP0CSR, csr | EP0_SETUPPKTRDY | EP0_DATAEND);
     } else if (s[0] >> 7) {
-        usb.send = data;
+        usb_send = data;
         usb.zero = bytes < length;
         usb.left = bytes < length ? bytes : length;
         usb_hand_over(EP0CSR, csr | EP0_SETUPPKTRDY | EP0_DPHTX);
@@ -463,7 +484,9 @@ static void usb_control(uint64_t now) {
         usb.state = 0;
     } else if (usb.state == 2) {
         if (!(csr & EP0_RXPKTRDY)) return;
-        usb_fifo_read(FIFO0, usb.line_coding, USB_READ(RXCOUNT0) & 0x3FFu, 7);
+        uint8_t coding[8] = {0};
+        usb_fifo_read(FIFO0, coding, USB_READ(RXCOUNT0) & 0x3FFu, 7);
+        for (uint32_t i = 0; i < 7u; i++) usb.line_coding[i] = coding[i];
         usb_hand_over(EP0CSR, (csr & EP0_KEEP) | EP0_RXPKTRDY | EP0_DATAEND);
         usb.state = 0;
     }
@@ -477,29 +500,36 @@ static uint32_t usb_ready(uint64_t now, uint64_t hz) {
 
 static void usb_data(uint64_t now, uint64_t hz) {
     const uint32_t size = usb_high_speed() ? 512u : 64u, ready = usb_ready(now, hz);
+    static uint8_t packet[512];
     if (!usb.configured) return;
-    if (usb.in_at == usb.in_size) {
+    const uint32_t in = usb.in_to;
+    if (IN_ROOM - (in - usb.in_from) >= sizeof(packet)) {
         const uint32_t csr = USB_READ(RXCSR0);
         if (csr & RX_RXPKTRDY) {
-            const uint32_t bytes = USB_READ(RXCSR0 + 0xCu) >> 16;
-            usb_fifo_read(FIFO0 + 0x10u * DATA_EP, usb.in, bytes, sizeof(usb.in));
+            uint32_t bytes = USB_READ(RXCSR0 + 0xCu) >> 16;
+            usb_fifo_read(FIFO0 + 0x10u * DATA_EP, packet, bytes, sizeof(packet));
             usb_hand_over(RXCSR0, (csr & ~RX_SENTSTALL) | RX_RXPKTRDY);
-            usb.in_at = 0;
-            usb.in_size = !ready ? 0 : bytes < sizeof(usb.in) ? bytes : sizeof(usb.in);
+            if (!ready) bytes = 0;
+            if (bytes > sizeof(packet)) bytes = sizeof(packet);
+            for (uint32_t i = 0; i < bytes; i++) usb.in[(in + i) % IN_ROOM] = packet[i];
+            USB_BARRIER();
+            usb.in_to = in + bytes;
         }
     }
-    if (!ready || (usb.stalled & usb_bit(0x80u | DATA_EP)) || usb.out_from == usb.out_to) return;
+    if (!ready || (usb.stalled & usb_bit(0x80u | DATA_EP))) return;
+    const uint32_t to = usb.out_to;
+    uint32_t from = usb.out_from;
+    if (from == to) return;
     const uint32_t csr = USB_READ(TXCSR0);
     if (csr & (TX_FIFOFULL | TX_TXPKTRDY)) return;
+    if (to - from >= OUT_ROOM) from = to - (OUT_ROOM - 1u);
     /* One byte less than a full packet, so that no empty one has to follow */
     uint32_t bytes = 0;
-    static uint8_t packet[512];
-    while (bytes < size - 1u && usb.out_from != usb.out_to) {
-        packet[bytes++] = usb.out[usb.out_from];
-        usb.out_from = (usb.out_from + 1u) % OUT_ROOM;
-    }
+    while (bytes < size - 1u && from != to) packet[bytes++] = usb.out[from++ % OUT_ROOM];
     usb_fifo_write(FIFO0 + 0x10u * DATA_EP, packet, bytes);
     usb_hand_over(TXCSR0, (csr & ~TX_SENTSTALL) | TX_TXPKTRDY);
+    usb.out_from = from;
+    USB_BARRIER(); /* before out_to is read again, so that either this side sees a new byte or usb_putc() that this one is asleep */
 }
 
 static void usb_notice(void) {
@@ -617,21 +647,73 @@ static void usb_poll(uint64_t now, uint64_t hz) {
     const uint32_t setups = usb.setups;
     usb_control(now);
     for (uint64_t end = now + hz / 500u; (usb.state || usb.setups != setups) && USB_NOW() < end;) usb_control(now);
+    if (usb.owner == USB_DRIVER) USB_WRITE(QISR0, USB_READ(QISR0)); /* else macOS waits for this one, and clears it */
     usb_data(now, hz);
     usb_net();
 }
 
-static void usb_putc(char c) {
-    usb.out[usb.out_to] = (uint8_t)c;
-    usb.out_to = (usb.out_to + 1u) % OUT_ROOM;
-    if (usb.out_to == usb.out_from) usb.out_from = (usb.out_from + 1u) % OUT_ROOM; /* the oldest goes */
+/* ---- Changing hands ---- */
+
+/* For the one that wants the port: 1 if it has it now. Not while a control transfer is under way, as half of that is not in the state. What the
+ * queues and the console are doing goes on. Nothing on the bus shows that something has changed */
+static uint32_t usb_take(uint32_t who) {
+    if (usb.owner == who) return 1;
+    if (!usb.connected || usb.state || (USB_READ(EP0CSR) & (EP0_SETUPPKTRDY | EP0_SENTSTALL))) return 0;
+    USB_WRITE(LV1IECR, ~0u);
+    USB_BARRIER();
+    usb.owner = who;
+    USB_BARRIER();
+    return 1;
+}
+
+/* Around all that macOS's driver does with the port. 0: the port is not its own any more, so it may not go in */
+__attribute__((unused)) static uint32_t usb_enter(uint32_t which) { /* unused in the stub */
+    usb.inside[which] = 1;
+    USB_BARRIER();
+    if (usb.owner == USB_DRIVER) return 1;
+    usb.inside[which] = 0;
+    return 0;
+}
+__attribute__((unused)) static void usb_leave(uint32_t which) {
+    USB_BARRIER();
+    usb.inside[which] = 0;
+}
+
+/* Without asking, because the owner is dead or macOS panics. In a panic the other cores may still run, and one may be inside. It sees the new
+ * owner before it goes in again. The wait has an end, as the one inside may be the core that waits here, or never come out. The computer
+ * repeats a control transfer that has got no end */
+static void usb_seize(uint32_t who, uint64_t hz) {
+    usb.owner = who;
+    USB_BARRIER();
+    for (uint64_t end = USB_NOW() + hz / 200u; (usb.inside[0] | usb.inside[1]) && USB_NOW() < end;) {}
+    USB_WRITE(LV1IECR, ~0u);
+    USB_WRITE(EPIECR, ~0u);
+    usb.state = 0;
+    USB_BARRIER();
+}
+
+/* The console's side, always the stub's. 1: the owner of the port has to be told, as it may be asleep */
+static uint32_t usb_putc(char c) {
+    const uint32_t to = usb.out_to;
+    usb.out[to % OUT_ROOM] = (uint8_t)c;
+    USB_BARRIER();
+    usb.out_to = to + 1u;
+    USB_BARRIER();
+    return usb.out_from == to;
 }
 
 static uint32_t usb_has_input(void) {
-    return usb.in_at != usb.in_size;
+    return usb.in_from != usb.in_to;
 }
 
-static uint8_t usb_getc(void) {
-    return usb_has_input() ? usb.in[usb.in_at++] : 0;
+static uint8_t usb_getc(uint32_t *tell) {
+    const uint32_t from = usb.in_from;
+    *tell = 0;
+    if (from == usb.in_to) return 0;
+    const uint8_t c = usb.in[from % IN_ROOM];
+    *tell = IN_ROOM - (usb.in_to - from) < 512u;
+    USB_BARRIER();
+    usb.in_from = from + 1u;
+    return c;
 }
 #endif

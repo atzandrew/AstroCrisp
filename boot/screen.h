@@ -12,6 +12,7 @@
 #define ASTRO_SCREEN_H
 #include "font.h"
 #include "picture.h"
+#include "tones.h"
 
 #define PANEL_W 1080u
 #define PANEL_H 2340u
@@ -33,6 +34,9 @@ static struct {
     uint64_t changed, drawn, sent;
     uint64_t picture; /* from macOS, or 0 for the text */
     uint32_t waits, asleep;
+    uint32_t owned; /* macOS's driver has the panel and everything on the way to it (kext/astro_panel.cpp). Only the text in memory is ours */
+    uint32_t off;   /* after that: 4 the panel may be off, 3 it starts from nothing, 2 it only has to be switched on, 1 it is on its way */
+    uint32_t step, at, pause; /* of that start */
     uint32_t level, dim; /* the place in levels[], and whether the panel still has to hear of it */
     uint32_t tone, retone; /* none, or a row of tones[] and one, and whether GAMMA0 still has to get it */
 } screen;
@@ -41,41 +45,13 @@ static struct {
 static const uint16_t levels[] = {40, 80, 114, 180, 256, 360, 512, 720, 1023};
 #define FIRST_LEVEL 6u
 
-/* The panel shows medium greys darker than macOS means them: its exponent is about 2.8, not 2.2, by eye on
- * 2026-12-30: stripes of black and white looked like a grey of 200, and with the last of these curves like one of 188, as they should.
- * 1023 * (4 * k / 511) ** (2.2 / exponent), for k from 0 to 128. The last one is on from the start.
- * Fn+G goes on to none, and then through them all */
-#define TONES 3u
-static const uint16_t tones[TONES][129] = {
-    {0, 12, 23, 33, 43, 52, 62, 71, 81, 90, 99, 108, 117, 126, 135, 144, 152, 161, 170, 178,
-     187, 195, 204, 212, 221, 229, 238, 246, 254, 263, 271, 279, 288, 296, 304, 312, 320, 329, 337, 345,
-     353, 361, 369, 377, 385, 393, 401, 409, 417, 425, 433, 441, 449, 457, 465, 472, 480, 488, 496, 504,
-     512, 520, 527, 535, 543, 551, 558, 566, 574, 582, 589, 597, 605, 612, 620, 628, 636, 643, 651, 658,
-     666, 674, 681, 689, 697, 704, 712, 719, 727, 734, 742, 750, 757, 765, 772, 780, 787, 795, 802, 810,
-     817, 825, 832, 840, 847, 855, 862, 870, 877, 884, 892, 899, 907, 914, 922, 929, 936, 944, 951, 959,
-     966, 973, 981, 988, 995, 1003, 1010, 1017, 1023,}, /* 2.4 */
-    {0, 17, 30, 43, 55, 66, 77, 88, 98, 108, 119, 128, 138, 148, 158, 167, 176, 186, 195, 204,
-     213, 222, 231, 240, 249, 257, 266, 275, 283, 292, 300, 309, 317, 325, 334, 342, 350, 359, 367, 375,
-     383, 391, 399, 407, 415, 423, 431, 439, 447, 455, 463, 470, 478, 486, 494, 501, 509, 517, 524, 532,
-     540, 547, 555, 562, 570, 578, 585, 593, 600, 607, 615, 622, 630, 637, 645, 652, 659, 667, 674, 681,
-     688, 696, 703, 710, 717, 725, 732, 739, 746, 753, 761, 768, 775, 782, 789, 796, 803, 810, 817, 824,
-     832, 839, 846, 853, 860, 867, 874, 881, 887, 894, 901, 908, 915, 922, 929, 936, 943, 950, 957, 963,
-     970, 977, 984, 991, 998, 1004, 1011, 1018, 1023,}, /* 2.6 */
-    {0, 23, 39, 54, 67, 80, 93, 104, 116, 127, 138, 149, 160, 170, 180, 190, 200, 210, 219, 229,
-     238, 248, 257, 266, 275, 284, 293, 302, 310, 319, 328, 336, 345, 353, 362, 370, 378, 386, 395, 403,
-     411, 419, 427, 435, 443, 451, 458, 466, 474, 482, 490, 497, 505, 512, 520, 528, 535, 543, 550, 558,
-     565, 572, 580, 587, 594, 602, 609, 616, 623, 631, 638, 645, 652, 659, 666, 673, 680, 687, 694, 701,
-     708, 715, 722, 729, 736, 743, 750, 756, 763, 770, 777, 784, 790, 797, 804, 811, 817, 824, 831, 837,
-     844, 851, 857, 864, 870, 877, 883, 890, 897, 903, 910, 916, 923, 929, 935, 942, 948, 955, 961, 968,
-     974, 980, 987, 993, 999, 1006, 1012, 1018, 1023,}, /* 2.8 */
-};
-
 #ifdef DISPLAY
 #define DISP(at) (*(volatile uint32_t *)(uintptr_t)(at))
 enum { SPM_STATUS = 0x1000616C, SPM_STATUS_2 = 0x10006170, SPM_DISPLAY = 1 << 20, MUTEX_EN = 0x14001020, LARB0_MMU = 0x14003380,
        LARB1_MMU = 0x14004380, OVL0 = 0x14005000, OVL0_2L = 0x14006000, GAMMA0 = 0x1400C000, DSI_START = 0x14010000, DSI_STATUS = 0x1401000C,
        DSI_MODE = 0x14010014, DSI_CMDQ_SIZE = 0x14010060, DSI_CMDQ = 0x14010200 };
 #define DSI_BUSY (1u << 31)
+#define PINS 0x10005000u
 #define DSI_CMD_DONE 2u
 
 static uint32_t display_start(void) {
@@ -115,13 +91,7 @@ static uint32_t display_start(void) {
 static uint32_t display_tone(uint32_t tone) {
     if (DISP(DSI_STATUS) & DSI_BUSY) return 0;
     if (tone) {
-        const uint16_t *const curve = tones[tone - 1u];
-        uint32_t before = 0;
-        for (uint32_t i = 0; i < 512u; i++) {
-            const uint32_t k = i >> 2, v = (curve[k] * (4u - (i & 3u)) + curve[k + 1u] * (i & 3u) + 2u) / 4u;
-            DISP(GAMMA0 + 0x700u + 4u * i) = (i & 1u ? v - before : v) * 0x100401u;
-            before = v;
-        }
+        for (uint32_t i = 0; i < 512u; i++) DISP(GAMMA0 + 0x700u + 4u * i) = tone_entry(tone, i);
         DISP(GAMMA0 + 0x20u) = (DISP(GAMMA0 + 0x20u) & ~5u) | 2u; /* the curve, which rises */
     } else DISP(GAMMA0 + 0x20u) = (DISP(GAMMA0 + 0x20u) & ~2u) | 1u; /* pixels as they are */
     return 1;
@@ -137,6 +107,41 @@ static uint32_t display_brightness(uint32_t level) {
     DISP(DSI_START) = 0;
     DISP(DSI_START) = 1;
     return 1;
+}
+
+static uint32_t display_command(uint32_t dcs) {
+    if (DISP(DSI_STATUS) & DSI_BUSY) return 0;
+    DISP(DSI_CMDQ) = dcs << 16 | 0x0500u;
+    DISP(DSI_CMDQ_SIZE) = (DISP(DSI_CMDQ_SIZE) & ~0xFFu) | 1u;
+    DISP(DSI_STATUS) = ~DSI_CMD_DONE;
+    DISP(DSI_START) = 0;
+    DISP(DSI_START) = 1;
+    return 1;
+}
+
+static uint32_t panel_get(uint32_t at) { return DISP(0x14010000u + at); }
+static void panel_put(uint32_t at, uint32_t value) { DISP(0x14010000u + at) = value; }
+static void panel_pin(uint32_t pin, uint32_t high) { DISP(PINS + 0x100u + pin / 32u * 16u + (high ? 4u : 8u)) = 1u << pin % 32u; }
+#include "panel.h"
+
+/* macOS may have taken the panel's power. A little at a time; `off` is 0 when it is lit again */
+static void display_wake(uint64_t now, uint64_t hz) {
+    if (DISP(DSI_STATUS) & DSI_BUSY || now - screen.sent < hz / 1000000u * screen.pause) return;
+    screen.pause = 0;
+    screen.sent = now;
+    if (screen.off == 4u) {
+        const uint32_t powered = DISP(PINS + 0x100u + PANEL_SUPPLY_2 / 32u * 16u) >> PANEL_SUPPLY_2 % 32u & 1u;
+        screen.step = screen.at = 0;
+        screen.off = powered ? 2u : 3u;
+    }
+    if (screen.off == 3u) {
+        struct panel_steps steps = {screen.step, screen.at};
+        const uint32_t us = panel_on(&steps);
+        screen.step = steps.step, screen.at = steps.at;
+        if (us == PANEL_READY) screen.off = 1, log_puts("[EL2] the panel had no power and has started again\n");
+        else screen.pause = us;
+    } else if (screen.off == 2u && display_command(0x11u)) screen.off = 1, screen.pause = 200000u;
+    else if (screen.off == 1u && display_command(0x29u)) screen.off = 0;
 }
 
 /* One picture. It takes about 16 ms and nobody waits for it. */
@@ -162,6 +167,7 @@ static uint32_t display_send(uint64_t now, uint64_t hz) {
 static uint32_t display_start(void) { return 1; }
 static uint32_t display_brightness(uint32_t level) { (void)level; return 1; }
 static uint32_t display_tone(uint32_t tone) { (void)tone, (void)tones; return 1; }
+static void display_wake(uint64_t now, uint64_t hz) { (void)now, (void)hz, screen.off = 0; }
 static uint32_t display_send(uint64_t now, uint64_t hz) { (void)now, (void)hz; return 1; }
 #endif
 
@@ -233,11 +239,12 @@ static void screen_brighter(int32_t steps) {
 /* To be called often. Draws what is new, for a millisecond in five at most, and sends 20 pictures per second at most */
 static void screen_poll(uint64_t now, uint64_t hz) {
     if (!screen.on) return;
-    if (screen.dim && display_brightness(levels[screen.level])) {
+    if (!screen.owned && screen.off) return display_wake(now, hz);
+    if (!screen.owned && screen.dim && display_brightness(levels[screen.level])) {
         screen.dim = 0;
         return; /* the link is busy with it */
     }
-    if (screen.retone && display_tone(screen.tone)) screen.retone = 0, screen.send = 1;
+    if (!screen.owned && screen.retone && display_tone(screen.tone)) screen.retone = 0, screen.send = 1;
     if (now - screen.drawn >= hz / 200u) {
         for (uint32_t row = 0; row < ROWS; row++) {
             if (!screen.dirty[row]) continue;
@@ -255,6 +262,7 @@ static void screen_poll(uint64_t now, uint64_t hz) {
     enough:
         screen.drawn = ticks();
     }
+    if (screen.owned) return;
     const uint32_t dark = screen.asleep || (now - screen.changed > hz * DARK_SECONDS && now > screen.changed);
     if (dark != screen.dark) screen.dark = dark, screen.send = 1;
     if (!screen.send || (!screen.picture && now - screen.sent < hz / 20u)) return;
@@ -268,8 +276,9 @@ static void screen_poll(uint64_t now, uint64_t hz) {
 static void screen_text_again(uint64_t now) {
     if (!screen.picture) return;
     screen.picture = 0;
-    screen.waits = screen.asleep = 0;
-    screen.send = 1;
+    if (screen.owned) screen.off = 4, screen.pause = 0;
+    screen.waits = screen.asleep = screen.owned = 0;
+    screen.send = screen.dim = screen.retone = 1;
     screen.changed = now;
 }
 
@@ -277,7 +286,18 @@ static void screen_text_again(uint64_t now) {
 static uint64_t screen_call(uint64_t what, uint64_t now, uint64_t hz) {
     if (!screen.on) return PICTURE_NONE;
     if (what == SCREEN_CONSOLE) screen_text_again(now);
-    else if (what == SCREEN_SLEEP) screen.asleep = 1;
+    else if (what == SCREEN_SETTINGS) return levels[screen.level] | (uint64_t)screen.tone << 16;
+    else if (what == SCREEN_TAKE) {
+#ifdef DISPLAY
+        if (DISP(DSI_STATUS) & DSI_BUSY || screen.off || screen.dim || screen.retone) return screen_poll(now, hz), PICTURE_WAITS;
+        screen.owned = 1;
+        screen.picture = PICTURES_PA;
+        return PICTURE_HARDWARE;
+#else
+        screen.picture = PICTURES_PA;
+        return 0;
+#endif
+    } else if (what == SCREEN_SLEEP) screen.asleep = 1;
     else if (what == SCREEN_WAKE) screen.asleep = 0, screen.changed = now;
     else if (what >= PICTURES_PA && what <= PICTURES_PA + (PICTURES - 1u) * PICTURE_BYTES && !(what & 0xFFFu)) {
         screen.picture = what;
@@ -293,6 +313,11 @@ static void screen_finish(uint32_t seconds) {
     const uint64_t hz = READ(cntfrq_el0), end = ticks() + hz * seconds;
     if (!screen.on) return;
     screen_text_again(ticks());
-    while (ticks() < end) screen_poll(ticks(), hz);
+    while (ticks() < end) {
+        screen_poll(ticks(), hz);
+#ifdef USB_PA
+        usb_poll(ticks(), hz); /* the last lines for the computer on the cable */
+#endif
+    }
 }
 #endif

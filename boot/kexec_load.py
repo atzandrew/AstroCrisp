@@ -3,15 +3,17 @@
 `systemctl kexec` does.
 
 The kernel's own system call, as Debian there has no kexec-tools. Both files go straight to their places. Refuses an image
-that would be in the way of something.   Usage: kexec_load.py IMAGE [DISK] | kexec_load.py --unload"""
+that would be in the way of something, or whose memory for macOS is not free on this start of Linux.   Usage: kexec_load.py IMAGE [DISK] | kexec_load.py --unload"""
 import ctypes
 import mmap
 import os
+import re
 import struct
+import subprocess
 import sys
 
 KEXEC_LOAD, ARM64 = 104, 183 << 16
-IMAGE_AT, DISK_AT, PAGE = 0xC0000000, 0x146400000, mmap.PAGESIZE  # DISK_AT: RD_PA of pack.py
+IMAGE_AT, DISK_AT, PAGE = 0x60400000, 0x146400000, mmap.PAGESIZE  # DISK_AT: RD_PA of pack.py
 libc = ctypes.CDLL(None, use_errno=True)
 libc.mmap.restype = ctypes.c_void_p
 libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
@@ -39,29 +41,100 @@ def segment(path: str, to: int) -> Segment:
     return Segment(at, size, to, -(-size // PAGE) * PAGE)
 
 
-if len(sys.argv) not in (2, 3):
-    raise SystemExit(__doc__)
-if sys.argv[1] == "--unload":
-    load(0, [])
-    print("kexec_loaded:", loaded())
-    raise SystemExit
-with open(sys.argv[1], "rb") as image:
-    head = image.read(0x20000)
-size = struct.unpack_from("<Q", head, 0x10)[0]
-if head[0x38:0x3C] != b"ARM\x64" or size != os.path.getsize(sys.argv[1]):
-    raise SystemExit("not a whole boot image")
-at = head.index(struct.pack("<I", 0x31525453))  # struct plan of loader.c
-_, count, _, _, macos_from, macos_to = struct.unpack_from("<IIQQQQ", head, at)
-segments = [segment(sys.argv[1], IMAGE_AT)] + [segment(path, DISK_AT) for path in sys.argv[2:]]
-places = [struct.unpack_from("<QQQ", head, at + 40 + 24 * i)[1:] for i in range(count)]
-for there in segments[1:]:
-    if there.to < macos_from or there.to + there.bytes > macos_to:
-        raise SystemExit("the RAM disk does not fit into macOS's memory")
-    if any(to < there.to + there.bytes and there.to < to + n for to, n in places):
-        raise SystemExit("the RAM disk would be over a part of the image")
-taken = places + [(macos_from, macos_to - macos_from), (0x4D010000, 0xE0000), (0x78200000, 0x100000)]
-for to, n in taken:
-    if to < IMAGE_AT + segments[0].bytes and IMAGE_AT < to + n:
-        raise SystemExit(f"the image at {IMAGE_AT:#x} would be where {to:#x} is needed")
-load(IMAGE_AT, segments)
-print("loaded: " + ", ".join(f"{s.bytes >> 20} MiB at {s.to:#x}" for s in segments) + "\nkexec_loaded:", loaded())
+def pieces_of(head: bytes) -> list:
+    """What the image gives to macOS (`pieces` in loader.c), as (from, to). Empty for an image from before they were in it."""
+    at = head.find(b"MACPIECE")
+    if at < 0:
+        return []
+    count = struct.unpack_from("<Q", head, at + 8)[0]
+    if not 0 < count <= 16:
+        raise SystemExit("the image's list of memory pieces is damaged")
+    return [struct.unpack_from("<QQ", head, at + 16 + 16 * i) for i in range(count)]
+
+
+def without(area: tuple, others: list) -> list:
+    """What is left of the area (from, to) without the others."""
+    left = [area]
+    for a, b in others:
+        left = [(x, y) for f, t in left for x, y in ((f, min(t, a)), (max(f, b), t)) if x < y]
+    return left
+
+
+def check_pieces(pieces: list, iomem: str, memblock: str, log: str) -> None:
+    """Refuses unless all of the pieces is Linux's ordinary memory, with nothing in it that is kept for the firmware or another
+    processor. Linux chooses some of those places anew at each start, so they can move into a piece.
+
+    iomem: /proc/iomem. Areas without a mapping are no System RAM there. Those with one are "reserved" inside of it, but so is
+    what Linux took for itself, which ends with Linux. memblock tells them apart: RSV_KERN is what Linux allocated.
+    That is also on mapped areas that Linux places for the device tree, and only the kernel's log has those by name."""
+    ram, reserved = [], []
+    for a, b, name in re.findall(r"^ *([0-9a-f]+)-([0-9a-f]+) : (.*)$", iomem, re.M):
+        if name in ("System RAM", "reserved"):
+            (ram if name == "System RAM" else reserved).append((int(a, 16), int(b, 16) + 1))
+    if not any(b > 1 for _, b in ram):
+        raise SystemExit("/proc/iomem shows no addresses: this has to run as root")
+    own = [(int(a, 16) & -PAGE, (int(b, 16) + PAGE) & -PAGE)
+           for a, b in re.findall(r"^ *\d+: 0x([0-9a-f]+)\.\.0x([0-9a-f]+) .*\bRSV_KERN\b", memblock, re.M)]
+    if not own:
+        raise SystemExit("no list of Linux's own memory in /sys/kernel/debug/memblock/reserved: is debugfs mounted?")
+    named = [(int(a, 16), int(b, 16) + 1, name) for a, b, name in
+             re.findall(r"OF: reserved mem: 0x([0-9a-f]+)\.\.0x([0-9a-f]+) \(.*\) (?:no)?map \S+ (\S+)", log)]
+    wrong = []
+    for piece in pieces:
+        bad = [(a, b, "is not System RAM") for a, b in without(piece, ram)]
+        for a, b in reserved:
+            a, b = max(a, piece[0]), min(b, piece[1])
+            if a < b:
+                bad += [(x, y, "is reserved, and not by Linux for itself") for x, y in without((a, b), own)]
+        bad += [(max(a, piece[0]), min(b, piece[1]), f"belongs to {name}") for a, b, name in named if a < piece[1] and piece[0] < b]
+        wrong += [f"  {a:#x}-{b - 1:#x} {why}" for a, b, why in sorted(bad)]
+    if wrong:
+        raise SystemExit("not started: in the memory that the image gives to macOS\n" + "\n".join(wrong))
+    print(f"macOS's {len(pieces)} pieces of memory are free; {len(named)} areas known by name")
+
+
+def read(path: str) -> str:
+    try:
+        with open(path) as file:
+            return file.read()
+    except OSError as error:
+        raise SystemExit(f"cannot check macOS's memory: {error}")
+
+
+def main() -> None:
+    if len(sys.argv) not in (2, 3):
+        raise SystemExit(__doc__)
+    if sys.argv[1] == "--unload":
+        load(0, [])
+        print("kexec_loaded:", loaded())
+        return
+    with open(sys.argv[1], "rb") as image:
+        head = image.read(0x20000)
+    size = struct.unpack_from("<Q", head, 0x10)[0]
+    if head[0x38:0x3C] != b"ARM\x64" or size != os.path.getsize(sys.argv[1]):
+        raise SystemExit("not a whole boot image")
+    at = head.index(struct.pack("<I", 0x31525453))  # struct plan of loader.c
+    _, count, _, _, macos_from, macos_to = struct.unpack_from("<IIQQQQ", head, at)
+    segments = [segment(sys.argv[1], IMAGE_AT)] + [segment(path, DISK_AT) for path in sys.argv[2:]]
+    places = [struct.unpack_from("<QQQ", head, at + 40 + 24 * i)[1:] for i in range(count)]
+    for there in segments[1:]:
+        if there.to < macos_from or there.to + there.bytes > macos_to:
+            raise SystemExit("the RAM disk does not fit into macOS's memory")
+        if any(to < there.to + there.bytes and there.to < to + n for to, n in places):
+            raise SystemExit("the RAM disk would be over a part of the image")
+    taken = places + [(macos_from, macos_to - macos_from), (0x4D010000, 0xE0000), (0x78200000, 0x100000)]
+    for to, n in taken:
+        if to < IMAGE_AT + segments[0].bytes and IMAGE_AT < to + n:
+            raise SystemExit(f"the image at {IMAGE_AT:#x} would be where {to:#x} is needed")
+    pieces = pieces_of(head)
+    if pieces:
+        log = subprocess.run(["journalctl", "-k", "-b", "-o", "cat", "--no-pager"], capture_output=True, text=True, errors="replace").stdout
+        check_pieces(pieces, read("/proc/iomem"), read("/sys/kernel/debug/memblock/reserved"), log)
+    else:
+        print("an older image without a list of its memory: not compared with Linux's map")
+    load(IMAGE_AT, segments)
+    print("loaded: " + ", ".join(f"{s.bytes >> 20} MiB at {s.to:#x}" for s in segments) + "\nkexec_loaded:", loaded())
+
+
+if __name__ == "__main__":
+    main()

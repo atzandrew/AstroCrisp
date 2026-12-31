@@ -17,6 +17,7 @@ static uint8_t rings[NET_BYTES] __attribute__((aligned(16)));
 #define USB_NET ((struct net_area *)rings)
 #define USB_NET_AT ((uintptr_t)rings)
 #define USB_DMA(at) ((uint32_t)((uintptr_t)(at) - (uintptr_t)rings + 0x10000u))
+#define USB_BARRIER() ((void)0)
 #include "usb.h"
 
 #define HZ 1000000u
@@ -75,7 +76,7 @@ static void model_write(uint32_t at, uint32_t v, uint32_t bytes) {
             return;
         }
     if (at == NET_RX) { *r = ((*r & RX_RXPKTRDY) & ~v) | (v & ~RX_RXPKTRDY); return; }
-    if (at == EPISR || at == COMMON_INTR || at == LINK_INTR) { *r &= ~v; return; }
+    if (at == EPISR || at == QISR0 || at == COMMON_INTR || at == LINK_INTR) { *r &= ~v; return; }
     if (at == EP0CSR) {
         const uint32_t clear = EP0_RXPKTRDY | EP0_SETUPPKTRDY | EP0_SENTSTALL;
         if (v & EP0_DATAEND) ended++;
@@ -90,6 +91,7 @@ static void model_write(uint32_t at, uint32_t v, uint32_t bytes) {
     *r = v;
 }
 
+static uint8_t typed_now(void) { uint32_t tell; return usb_getc(&tell); }
 static uint8_t answer[4096];
 static uint32_t answer_size;
 /* A whole control transfer as the computer does it: 1 if it went well, 0 for a stall */
@@ -253,6 +255,86 @@ static void ethernet(uint32_t size) {
     notice_size = 0, plain[NOTICE_TX / 4] &= ~TX_TXPKTRDY, pump(), notice_size = 0, plain[NOTICE_TX / 4] &= ~TX_TXPKTRDY;
 }
 
+/* The port changes hands. What is not part of the state is spoiled each time */
+static void change(uint32_t who) {
+    usb_send = 0, memset(usb_reply, 0xEE, sizeof(usb_reply));
+    CHECK(usb_take(who) && usb.owner == who && plain[LV1IECR / 4] == ~0u);
+}
+static void hands(uint32_t size) {
+    struct net_area *const net = USB_NET;
+    char text[600];
+    /* Nothing under way */
+    change(USB_DRIVER);
+    net_send(300, size), net_type(300, size), net_take(300), pump();
+    change(USB_STUB);
+    /* Frames to the computer: one gone and not taken back, one with the controller, one that only waits in the ring */
+    net_put(100), net_put(200), pump(), net_arrives(100, size), net_put(300);
+    change(USB_DRIVER);
+    pump(), net_arrives(200, size), net_arrives(300, size), pump();
+    CHECK(net->to_host.put == net->to_host.get);
+    /* And from it: one handed on but not taken, one arrived but not handed on */
+    net_type(400, size);
+    CHECK(net_type_now(500, size));
+    change(USB_STUB);
+    pump(), net_take(400), net_take(500), pump();
+    for (uint32_t i = 0; i < 3 * NET_SLOTS; i++) {
+        if (!(i % 7)) change(i & 1 ? USB_DRIVER : USB_STUB);
+        net_send(14 + i, size), net_type(14 + i, size), net_take(14 + i);
+    }
+    change(USB_STUB);
+    /* The console: a packet that the computer has not fetched, and more behind it */
+    for (uint32_t i = 0; i < 700; i++) usb_putc((char)(i % 251));
+    pump();
+    change(USB_DRIVER);
+    uint32_t got = 0, n;
+    while ((n = receive(text))) for (uint32_t i = 0; i < n; i++, got++) CHECK((uint8_t)text[i] == got % 251);
+    CHECK(got == 700);
+    CHECK(usb_putc('a') && !usb_putc('b') && receive(text) == 2 && usb_putc('c') && receive(text) == 1); /* only the first one wakes */
+    type("ls");
+    change(USB_STUB);
+    CHECK(typed_now() == 'l' && typed_now() == 's' && !usb_has_input());
+    /* Nobody reads what is typed: it waits in the controller, nothing is lost, and who makes room says so */
+    memset(text, 'q', 64), text[64] = 0;
+    uint32_t packets = 0, tell, told = 0, bytes = 0;
+    for (; packets < 64 && !(plain[RXCSR0 / 4] & RX_RXPKTRDY); packets++) type(text);
+    CHECK(packets > 1 && packets < 64);
+    for (; usb_has_input(); bytes++) { CHECK(usb_getc(&tell) == 'q'); told += tell; }
+    CHECK(told);
+    for (pump(); usb_has_input(); bytes++) CHECK(typed_now() == 'q');
+    CHECK(bytes == packets * 64);
+    /* A control transfer under way, or one that nobody has seen yet: the port stays where it is */
+    const uint8_t s[8] = {0x80, 6, 0, 2, 0, 0, 154, 0}, c[8] = {0x21, 0x20, 0, 0, 0, 0, 7, 0};
+    memcpy(ep0_out, s, 8), ep0_out_at = 0, ep0_out_size = 8;
+    plain[EP0CSR / 4] |= EP0_SETUPPKTRDY;
+    CHECK(!usb_take(USB_DRIVER) && usb.owner == USB_STUB);
+    pump();
+    CHECK(usb.state == 1 && !usb_take(USB_DRIVER));
+    /* The owner dies there: the other one takes it, and the computer asks again */
+    usb.owner = USB_DRIVER, usb_seize(USB_STUB, HZ), usb_send = 0;
+    plain[EP0CSR / 4] &= ~(EP0_TXPKTRDY | EP0_FIFOFULL), ep0_in_size = 0, plain[EPISR / 4] = SETUPEND;
+    CHECK(control(0x80, 6, 0x200, 0, 255, 0) && answer_size == 154);
+    /* The same while it waits for data from the computer */
+    memcpy(ep0_out, c, 8), ep0_out_at = 0, ep0_out_size = 8;
+    plain[EP0CSR / 4] |= EP0_SETUPPKTRDY;
+    pump();
+    CHECK(usb.state == 2 && !usb_take(USB_DRIVER));
+    usb.owner = USB_DRIVER, usb_seize(USB_STUB, HZ);
+    CHECK(control(0x80, 6, 0x100, 0, 18, 0) && answer_size == 18);
+    /* The driver is inside and does not come out: the stub waits, but not for ever. After that the driver does not get in */
+    usb.owner = USB_DRIVER;
+    CHECK(usb_enter(0));
+    uint64_t before = model_now;
+    usb_seize(USB_STUB, HZ);
+    CHECK(usb.owner == USB_STUB && model_now - before >= HZ / 200 && model_now - before < HZ / 100);
+    usb_leave(0);
+    CHECK(!usb_enter(0) && !usb_enter(1) && !usb.inside[0] && !usb.inside[1]);
+    /* Nobody inside: at once */
+    usb.owner = USB_DRIVER, before = model_now, usb_seize(USB_STUB, HZ);
+    CHECK(model_now - before < 10);
+    net_send(400, size), net_type(400, size), net_take(400), pump();
+    CHECK(usb.configured && usb.net_on && usb.open);
+}
+
 static void bus_reset(uint32_t speed) {
     plain[COMMON_INTR / 4] = BUS_RESET;
     usb_poll(model_now += 1000, HZ);
@@ -307,7 +389,7 @@ int main(int argc, char **argv) { /* with an argument: the descriptors from befo
         model_now += HZ;
         CHECK(receive(text) == 5 && !memcmp(text, "hello", 5) && !receive(text));
         type("ls\r");
-        CHECK(usb_getc() == 'l' && usb_getc() == 's' && usb_getc() == '\r' && !usb_has_input());
+        CHECK(typed_now() == 'l' && typed_now() == 's' && typed_now() == '\r' && !usb_has_input());
         /* A lot of output, more than the ring holds: the newest bytes arrive, in order, and never a full packet */
         for (uint32_t i = 0; i < 3 * OUT_ROOM; i++) usb_putc((char)(i % 251));
         uint32_t got = 0, n;
@@ -319,6 +401,7 @@ int main(int argc, char **argv) { /* with an argument: the descriptors from befo
         CHECK(control(2, 3, 0, 0x81, 0, 0) && control(0x82, 0, 0, 0x81, 2, 0) && answer[0] == 1);
         CHECK(control(2, 1, 0, 0x81, 0, 0) && control(0x82, 0, 0, 0x81, 2, 0) && answer[0] == 0);
         ethernet(size);
+        hands(size);
         late = 1;
         CHECK(control(0x80, 6, 0x200, 0, 255, 0) && answer_size == 154);
         late = 1;

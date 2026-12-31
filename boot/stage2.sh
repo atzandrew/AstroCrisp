@@ -5,6 +5,7 @@ set -eu
 here=$(dirname "$(readlink -f "$0")")
 
 python3 "$here/kexec_load.py" "$@"
+echo "what the modules said at the last start: $(find /var/lib/systemd/pstore -name 'pmsg-ramoops-0' -exec tail -c 300 {} + 2>/dev/null | tr -d '\0')"
 echo "cores off and on again, while systemd's 30 s watchdog still runs:"
 sync
 for n in 7 6 5 4 3 2 1; do echo 0 > /sys/devices/system/cpu/cpu$n/online; done
@@ -12,6 +13,8 @@ echo "  online: $(cat /sys/devices/system/cpu/online)"
 [ "$(cat /sys/devices/system/cpu/online)" = 0 ] || { echo "not all cores went off: stopping here"; python3 "$here/kexec_load.py" --unload; exit 1; }
 for n in 1 2 3 4 5 6 7; do echo 1 > /sys/devices/system/cpu/cpu$n/online; done
 echo "  online: $(cat /sys/devices/system/cpu/online)"
+# Nothing may go on writing to memory that is macOS's soon (linux/stop_dma.c)
+insmod "$here/stop_dma.ko" || { echo "without it Linux's devices could write to macOS's memory: stopping here"; python3 "$here/kexec_load.py" --unload; exit 1; }
 # Only until the reset: keep the watchdog on for as long as systemd shuts things down.
 busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager KExecWatchdogUSec t 30000000
 # The panel stays on for the EL2 stub's console (linux/keep_display.c)
@@ -38,6 +41,11 @@ speed() { # policy, kHz
 }
 speed policy0 2000000
 speed policy4 1548000
+# The storage stays on for macOS's driver, only for this one start and only if somebody asked for it with the file KEEP_UFS (linux/keep_ufs.c)
+if [ -e "$here/KEEP_UFS" ]; then
+    rm "$here/KEEP_UFS"
+    insmod "$here/keep_ufs.ko" && echo "the storage stays on, if all is written" || echo "the storage will be off"
+fi
 sync
 echo "kexec now"
 systemctl kexec

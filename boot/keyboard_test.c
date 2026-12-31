@@ -77,6 +77,9 @@ int main(void) {
     /* macOS's desktop has the keyboard: it is told the keys, and the console gets none, and no repeats of one that was down before */
     CHECK(!kb_state(1)); press('q', 1), run(700); CHECK(kb_state(1) == 2ull << 40 && !strcmp(got(), ""));
     CHECK(!kb_state(0)); press('q', 0), run(40); CHECK(!strcmp(got(), "") && !kb_state(1) && !kb_state(0)); expect(0, 'q', "q");
+    /* macOS's driver takes it, and a panic gives it back */
+    CHECK(kb_give()); press('w', 1), run(100); CHECK(!strcmp(got(), "") && !kb.active && !kb_state(1)); press('w', 0), run(40);
+    kb_take_back(HZ); CHECK(kb.on && !kb.given); run(50); CHECK(!strcmp(got(), "")); expect(0, 'w', "w"); kb_take_back(HZ); expect(0, 'q', "q");
     /* nobody reads: the ring fills up and does not run over */
     for (int i = 0; i < 100; i++) press('a', 1), run(30), press('a', 0), run(30);
     CHECK(strlen(got()) == 64);

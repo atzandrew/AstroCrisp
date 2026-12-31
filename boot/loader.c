@@ -20,10 +20,16 @@ struct copy {
 struct plan {
     uint32_t magic, count;
     uint64_t image_bytes, entry;
-    uint64_t clean_from, clean_to; /* what macOS gets */
+    uint64_t clean_from, clean_to; /* what macOS gets, with holes that nobody touches */
     struct copy copies[MAX_COPIES];
 };
 struct plan loader_plan __attribute__((section(".data"), used));
+
+/* The same without the holes, by pack.py. kexec_load.py finds it by its first bytes and compares it with Linux's map. */
+static struct {
+    uint64_t magic, count;
+    struct { uint64_t from, to; } at[sizeof((uint64_t[][2]){PIECES}) / 16];
+} pieces __attribute__((section(".data"), used)) = {0x454345495043414Dull /* "MACPIECE" */, sizeof((uint64_t[][2]){PIECES}) / 16, {PIECES}};
 
 void loader_main(uint64_t image, uint64_t sctlr, uint64_t fdt, uint64_t hcr) __attribute__((noreturn));
 
@@ -112,7 +118,7 @@ void loader_main(uint64_t image, uint64_t sctlr, uint64_t fdt, uint64_t hcr) {
     }
     if (overlap(image, p->image_bytes, p->clean_from, p->clean_to - p->clean_from)) fail("the image is in macOS's memory");
     const uint64_t before = milliseconds();
-    clean(p->clean_from, p->clean_to);
+    for (uint32_t i = 0; i < pieces.count; i++) clean(pieces.at[i].from, pieces.at[i].to);
     log_puts(TAG "cleaned the caches");
     log_value("ms", milliseconds() - before);
     log_puts("\n");
