@@ -31,7 +31,10 @@ STOP = 'insmod "$here/stop_dma.ko" ||'
 CASES = {
     "nothing": (None, (), ("Debian starts in", "chosen: debian", "booting Debian", "running in system mode"), ("chosen: macos",), "2G"),
     "rescue": (None, (("Debian starts in", "4"),), ("chosen: rescue", "staying in the rescue initramfs"), ("booting Debian",), "2G"),
-    "keys": (None, (("Debian starts in", "down"), ("Debian starts in", "down"), ("Debian starts in", "down"), ("Debian starts in", "down"), ("Debian starts in", "ret")), ("chosen: debian",), ("chosen: macos",), "2G"),
+    "poweroff": (None, (("Debian starts in", "p"),), ("chosen: poweroff", "reboot: Power down"), ("booting Debian",), "2G"),
+    "restart": (None, (("Debian starts in", "ctrl-alt-backspace"),), ("chosen: restart", "reboot: Restarting system"), ("booting Debian",), "2G"),
+    "backspace": (None, (("Debian starts in", "backspace"), ("Debian starts in", "ctrl-backspace"), ("Debian starts in", "ret")), ("chosen: debian",), ("chosen: restart",), "2G"),
+    "keys": (None, (("Debian starts in", "down"), ("Debian starts in", "down"), ("Debian starts in", "down"), ("Debian starts in", "down"), ("Debian starts in", "down"), ("Debian starts in", "ret")), ("chosen: debian",), ("chosen: macos",), "2G"),
     "damaged": ("damaged", (("Debian starts in", "m"),), ("chosen: macos", "a file is damaged: macos.img: FAILED", "SCREEN", "Debian starts in", "chosen: debian", "booting Debian", "running in system mode"), ("files are good",), "2G"),
     "missing": ("missing", (("Debian starts in", "m"),), ("chosen: macos", "it is not installed", "SCREEN", "Debian starts in", "chosen: debian"), ("files are good",), "2G"),
     "test": ("only test", (("Debian starts in", "t"),), ("chosen: test", "files are good", "hardware is set up", "starting macOS"), ("cannot start",), "8G"),
@@ -121,6 +124,7 @@ def try_case(name: str, rootfs: Path) -> tuple[str, bool, str]:
                 good = True
                 break
         text = serial.read_text(errors="replace")
+        good = in_order(text, wanted) is None  # QEMU ends when the board switches off or restarts
         if not good:
             notes.append(f"missing: {in_order(text, wanted)!r}")
         if name == "macos" and good:

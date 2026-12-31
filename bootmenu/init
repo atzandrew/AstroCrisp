@@ -25,6 +25,15 @@ debian() {
 	exec /init.debian
 }
 
+# No file system is mounted here. Should the board stay on, the watchdog restarts it, as nobody feeds it any more
+leave() { # leave poweroff|reboot
+	kill "$(cat /tmp/astro-console.pid 2>/dev/null)" 2>/dev/null
+	timeout 5 /bin/astro-disp blank > /dev/null 2>&1 # the OLED panel black, then off
+	dmesg -n 7
+	$1 -f
+	while true; do sleep 60; done
+}
+
 # Black first, as the boot loader leaves its last picture on the OLED panel; then the console, which goes dark after a minute without a key
 /bin/astro-disp black > /tmp/menu-panel.txt 2>&1 && { /bin/astro-console 60 & }
 dmesg -n 1 # the kernel's messages would run through the menu
@@ -51,6 +60,8 @@ while true; do
 			while true; do sleep 60; done # and no food for the watchdog
 		fi
 		seconds=30 ;;
+	poweroff) leave poweroff ;;
+	restart) leave reboot ;;
 	rescue) touch /rescue; debian rescue ;;
 	*) debian "$choice" ;;
 	esac

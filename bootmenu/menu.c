@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 /* menu SECONDS [NOTE]: shows the boot menu on the console and writes the choice to /tmp/choice. Without a key, Debian after SECONDS.
+ * Ctrl+Alt+Backspace writes "restart".
  *
  * Keys come from the event devices, so the volume and power keys work with the slider closed, too. Descriptor 3 is the watchdog: only a menu
  * whose loop still runs feeds it. Built with the kernel's nolibc, without a C library. */
@@ -13,10 +14,15 @@ static const struct { const char *name, *title, *about; int letter; } entries[] 
     {"macos", "macOS", "AstroCrisp", KEY_M},
     {"test", "macOS test", "another kernel, its disk over USB from the computer", KEY_T},
     {"rescue", "Rescue shell", "a small Linux; shell over USB: telnet 10.15.21.1", KEY_R},
+    {"poweroff", "Power off", "unplug the cable first: with it, the Astro starts again", KEY_P},
 };
 #define COUNT ((int)(sizeof(entries) / sizeof(entries[0])))
 
-static int devices[DEVICES], screen;
+#define RESTART COUNT /* a choice that is not in the list */
+#define CTRL 3
+#define ALT 12
+
+static int devices[DEVICES], screen, held; /* held: the Ctrl and Alt keys that are down */
 
 static long now(void) {
     struct timespec t;
@@ -39,14 +45,25 @@ static void draw(int at, long left, const char *note) {
     int n = snprintf(text, sizeof(text), "\033[?25l\033[H\033[J\n\n    \033[1mAstro Slide\033[0m\n\n");
     for (int i = 0; i < COUNT; i++)
         n += snprintf(text + n, sizeof(text) - n, "    %s %d  %s \033[0m  %s\n\n", i == at ? "\033[7m" : "", i + 1, entries[i].title, entries[i].about);
-    n += snprintf(text + n, sizeof(text) - n, "\n    Up/down or the volume keys, then Enter or the power key.\n");
+    n += snprintf(text + n, sizeof(text) - n, "\n    Up/down or the volume keys, then Enter or the power key. Ctrl+Alt+Backspace restarts.\n");
     if (left >= 0) n += snprintf(text + n, sizeof(text) - n, "    Debian starts in %ld s.\n", left);
     if (note && *note) n += snprintf(text + n, sizeof(text) - n, "\n    %s\n", note);
     write(screen, text, n);
 }
 
+static int modifier(int key) {
+    switch (key) {
+    case KEY_LEFTCTRL: return 1;
+    case KEY_RIGHTCTRL: return 2;
+    case KEY_LEFTALT: return 4;
+    case KEY_RIGHTALT: return 8;
+    }
+    return 0;
+}
+
 /* -1: nothing to do with the menu, -2: up, -3: down, -4: take it, else the entry */
 static int meaning(int key) {
+    if (key == KEY_BACKSPACE && held & CTRL && held & ALT) return RESTART;
     switch (key) {
     case KEY_UP: case KEY_VOLUMEUP: return -2;
     case KEY_DOWN: case KEY_VOLUMEDOWN: return -3;
@@ -88,7 +105,10 @@ int main(int argc, char **argv) {
             struct input_event e;
             ssize_t got;
             while (devices[i] >= 0 && chosen < 0 && (got = read(devices[i], &e, sizeof(e))) == sizeof(e)) {
-                if (e.type != EV_KEY || e.value != 1) continue;
+                if (e.type != EV_KEY) continue;
+                if (e.value) held |= modifier(e.code);
+                else held &= ~modifier(e.code);
+                if (e.value != 1) continue;
                 const int dark = t - last_key >= DARK, does = meaning(e.code);
                 last_key = t;
                 counting = 0;
@@ -103,12 +123,14 @@ int main(int argc, char **argv) {
             if (devices[i] >= 0 && got < 0 && errno == ENODEV) { /* a keyboard that was unplugged */
                 close(devices[i]);
                 devices[i] = -1;
+                held = 0; /* its keys do not come up any more */
             }
         }
     }
-    draw(chosen, -1, chosen == 1 || chosen == 2 ? "macOS is being prepared ..." : "");
+    const char *result = chosen == RESTART ? "restart" : entries[chosen].name;
+    draw(chosen, -1, chosen == RESTART ? "The Astro restarts ..." : chosen == 1 || chosen == 2 ? "macOS is being prepared ..." : "");
     int file = open("/tmp/choice", O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    write(file, entries[chosen].name, strlen(entries[chosen].name));
+    write(file, result, strlen(result));
     close(file);
     return 0;
 }
