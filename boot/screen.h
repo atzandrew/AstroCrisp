@@ -5,7 +5,8 @@
  * the astro-linux618 kernel at work (mtk_disp_ovl.c, mtk_dsi_ddp_trigger()).
  *
  * The text is in landscape: its top is the panel's right edge. After DARK_SECONDS without anything new the picture is
- * black, as this is an OLED. Drawing takes a millisecond at a time, as macOS stands still meanwhile.
+ * black, as this is an OLED. Drawing takes a millisecond at a time, as macOS stands still meanwhile. A picture is of one moment and
+ * is sent when all of it is drawn: text that comes faster than that jumps by some lines.
  *
  * Once macOS's display driver has a picture (picture.h), that is on the panel and the text only in memory. */
 #ifndef ASTRO_SCREEN_H
@@ -27,11 +28,13 @@
 
 static struct {
     uint8_t text[ROWS][COLUMNS], shown[ROWS][COLUMNS]; /* the screen's first line is text[top] */
-    uint8_t dirty[ROWS];
+    uint8_t next[ROWS][COLUMNS]; /* what is being drawn: the text of one moment */
+    uint32_t fresh, drawing, row, column; /* text that is not in next[] yet; next[] is not all drawn; how far that is */
     uint32_t top, x, y, escape; /* escape: 1 after ESC, 2 in a sequence that starts with ESC [ */
     uint32_t on, dark, send;
     uint32_t frames, late, done; /* pictures sent; the panel link was still busy; the one before had arrived */
     uint64_t changed, drawn, sent;
+    uint64_t spent; /* on drawing the pictures so far */
     uint64_t picture; /* from macOS, or 0 for the text */
     uint32_t waits, asleep;
     uint32_t owned; /* macOS's driver has the panel and everything on the way to it (kext/astro_panel.cpp). Only the text in memory is ours */
@@ -119,6 +122,8 @@ static uint32_t display_command(uint32_t dcs) {
     return 1;
 }
 
+static uint32_t display_busy(void) { return (DISP(DSI_STATUS) & DSI_BUSY) != 0; }
+
 static uint32_t panel_get(uint32_t at) { return DISP(0x14010000u + at); }
 static void panel_put(uint32_t at, uint32_t value) { DISP(0x14010000u + at) = value; }
 static void panel_pin(uint32_t pin, uint32_t high) { DISP(PINS + 0x100u + pin / 32u * 16u + (high ? 4u : 8u)) = 1u << pin % 32u; }
@@ -165,19 +170,25 @@ static uint32_t display_send(uint64_t now, uint64_t hz) {
 }
 #else
 static uint32_t display_start(void) { return 1; }
+static uint32_t display_busy(void) { return 0; }
 static uint32_t display_brightness(uint32_t level) { (void)level; return 1; }
 static uint32_t display_tone(uint32_t tone) { (void)tone, (void)tones; return 1; }
 static void display_wake(uint64_t now, uint64_t hz) { (void)now, (void)hz, screen.off = 0; }
 static uint32_t display_send(uint64_t now, uint64_t hz) { (void)now, (void)hz; return 1; }
 #endif
 
+/* The font lies in memory without a cache, where a read takes as long as many pixels: so each letter is read once, in eight pieces */
 static void screen_cell(uint32_t row, uint32_t column, uint8_t c) {
-    const uint16_t *const glyph = font[c - 32u];
+    const uint64_t *const glyph = (const uint64_t *)(const void *)font[c - 32u];
+    const uint64_t a = glyph[7], b = glyph[6], d = glyph[5], e = glyph[4], f = glyph[3], g = glyph[2], h = glyph[1], k = glyph[0];
     uintptr_t line = FB_PA + (uintptr_t)(LEFT + column * 16u) * PITCH + (PANEL_W - TOP - (row + 1u) * 32u) * 4u;
-    for (uint32_t bit = 0x8000u; bit; bit >>= 1, line += PITCH) {
+    for (uint32_t bit = 16; bit--; line += PITCH) {
         volatile uint64_t *to = (volatile uint64_t *)line;
-        for (uint32_t y = 32; y; y -= 2u)
-            *to++ = (glyph[y - 1u] & bit ? INK : PAPER) | (uint64_t)(glyph[y - 2u] & bit ? INK : PAPER) << 32;
+#define TWO_(rows, high) (((rows) >> ((high) * 16u + bit) & 1u ? INK : PAPER) | (uint64_t)((rows) >> ((high) * 16u - 16u + bit) & 1u ? INK : PAPER) << 32)
+#define FOUR_(rows) to[0] = TWO_(rows, 3u), to[1] = TWO_(rows, 1u), to += 2
+        FOUR_(a), FOUR_(b), FOUR_(d), FOUR_(e), FOUR_(f), FOUR_(g), FOUR_(h), FOUR_(k);
+#undef FOUR_
+#undef TWO_
     }
 }
 
@@ -213,7 +224,7 @@ static void screen_putc(uint8_t c, uint64_t now) {
         if (c < 32u || c > 126u) return;
         if (screen.x < COLUMNS) {
             screen.text[(screen.top + screen.y) % ROWS][screen.x++] = c;
-            screen.dirty[screen.y] = 1;
+            screen.fresh = 1;
             screen_new_text(now);
             return;
         }
@@ -223,7 +234,7 @@ static void screen_putc(uint8_t c, uint64_t now) {
     else {
         for (uint32_t i = 0; i < COLUMNS; i++) screen.text[screen.top][i] = ' ';
         screen.top = (screen.top + 1u) % ROWS;
-        for (uint32_t i = 0; i < ROWS; i++) screen.dirty[i] = 1;
+        screen.fresh = 1;
     }
     screen_new_text(now);
     if (c != '\n') screen_putc(c, now);
@@ -236,6 +247,29 @@ static void screen_brighter(int32_t steps) {
 }
 #endif
 
+static void screen_draw(uint64_t now, uint64_t hz) {
+    if (!screen.drawing) {
+        if (!screen.fresh || (!screen.owned && !screen.picture && (screen.send || (display_busy() && now - screen.sent < hz / 4u)))) return; /* the last one is still to be sent, or on its way */
+        for (uint32_t row = 0; row < ROWS; row++)
+            for (uint32_t i = 0; i < COLUMNS; i++) screen.next[row][i] = screen.text[(screen.top + row) % ROWS][i];
+        screen.fresh = screen.row = screen.column = 0;
+        screen.drawing = 1;
+    }
+    for (; screen.row < ROWS; screen.row++, screen.column = 0)
+        for (; screen.column < COLUMNS; screen.column++) {
+            const uint8_t c = screen.next[screen.row][screen.column];
+            if (c == screen.shown[screen.row][screen.column]) continue;
+            if (ticks() - now > hz / 1000u) goto enough;
+            screen_cell(screen.row, screen.column, c);
+            screen.shown[screen.row][screen.column] = c;
+            if (!screen.picture) screen.send = 1;
+        }
+    screen.drawing = 0;
+enough:
+    screen.drawn = ticks();
+    screen.spent += screen.drawn - now;
+}
+
 /* To be called often. Draws what is new, for a millisecond in five at most, and sends 20 pictures per second at most */
 static void screen_poll(uint64_t now, uint64_t hz) {
     if (!screen.on) return;
@@ -245,27 +279,11 @@ static void screen_poll(uint64_t now, uint64_t hz) {
         return; /* the link is busy with it */
     }
     if (!screen.owned && screen.retone && display_tone(screen.tone)) screen.retone = 0, screen.send = 1;
-    if (now - screen.drawn >= hz / 200u) {
-        for (uint32_t row = 0; row < ROWS; row++) {
-            if (!screen.dirty[row]) continue;
-            uint32_t column = 0;
-            for (; column < COLUMNS; column++) {
-                const uint8_t c = screen.text[(screen.top + row) % ROWS][column];
-                if (c == screen.shown[row][column]) continue;
-                screen_cell(row, column, c);
-                screen.shown[row][column] = c;
-                if (!screen.picture) screen.send = 1;
-                if (ticks() - now > hz / 1000u) goto enough;
-            }
-            screen.dirty[row] = 0;
-        }
-    enough:
-        screen.drawn = ticks();
-    }
+    if (now - screen.drawn >= hz / 200u) screen_draw(now, hz);
     if (screen.owned) return;
     const uint32_t dark = screen.asleep || (now - screen.changed > hz * DARK_SECONDS && now > screen.changed);
     if (dark != screen.dark) screen.dark = dark, screen.send = 1;
-    if (!screen.send || (!screen.picture && now - screen.sent < hz / 20u)) return;
+    if (!screen.send || (screen.drawing && !screen.picture) || (!screen.picture && now - screen.sent < hz / 20u)) return;
     __asm__ volatile("dsb sy");
     if (!display_send(now, hz)) return;
     screen.send = screen.waits = 0;
@@ -292,6 +310,11 @@ static uint64_t screen_call(uint64_t what, uint64_t now, uint64_t hz) {
         if (DISP(DSI_STATUS) & DSI_BUSY || screen.off || screen.dim || screen.retone) return screen_poll(now, hz), PICTURE_WAITS;
         screen.owned = 1;
         screen.picture = PICTURES_PA;
+        log_puts("[EL2] macOS takes the panel; the console so far:");
+        log_value("pictures", screen.frames);
+        log_value("drawing_us", screen.spent / (hz / 1000000u));
+        log_value("since_start_us", now / (hz / 1000000u));
+        log_puts("\n");
         return PICTURE_HARDWARE;
 #else
         screen.picture = PICTURES_PA;

@@ -35,7 +35,7 @@ from rk3588_pack import CFLAGS, trustcache  # noqa: E402
 from rk3588_boot_data import KERNEL_ENTRY_VA, NOT_THERE, PREBOOT_UUID  # noqa: E402
 
 KC_VA = 0xFFFF_FE00_0700_4000  # where the kernel collection is linked
-EL2_PA, EL2_BYTES = 0x7800_0000, 0x2_0000
+EL2_PA, EL2_BYTES = 0x7800_0000, 0x3_0000
 FDT_PA, FDT_BYTES = 0x7820_0000, 0x10_0000
 RECOVERY_UUID = b"F8F791DE-D5B6-45E2-8E34-CA058F274722\0"  # of the volume in 022-22150-178.dmg
 INSTALLED = ("141-12228-174.dmg.aea", "141-12293-176.dmg.aea", "141-12233-179.dmg")  # the system and its two cryptexes
