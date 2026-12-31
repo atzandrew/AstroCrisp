@@ -103,6 +103,13 @@ and five cores busy at macOS's speeds, the hottest sensor stayed at 56 degrees f
 bit. In macOS a window that is moved went from 19 pictures a second to about 30, at 2340 x 1080. A picture takes about 11 ms of the GPU's time
 now, and 28 before. The rest is waiting: macOS begins the next picture only when the last one is on the panel.
 
+**The rims are not explained yet, 2026-12-31.** The user sees clean text in the boot loader's logo and warning, and the harsh look from the moment Linux's
+display driver starts, so the paragraph below, which blames the panel's chip, is a guess that does not fit. The display controller's registers were read on the
+Astro in both states. What our driver changes: brightness 512 of 1023 where the boot loader sets full; the curve for the greys; CCORR and DITHER0 on where the
+boot loader bypasses them (DITHER0 is set up for 10 bits, as the panel driver does not declare 8); the timing of the DSI link; the overlay's layers. Tried: DITHER0
+as it is, for 8 bits, and bypassed, on one picture; the user saw no fix in any. Not tried: full brightness from the takeover on, and the same picture in
+the boot loader's state with our changes added one by one.
+
 **The panel's light rims, 2026-12-30.** Dark shapes on grey have a light rim above and below them, about 30 % brighter and three pixels wide in a
 photo, and hardly any at their sides. So something sharpens along the panel's rows, probably its driver chip (SH8802B, no public manual). The curve
 for the greys (`boot/screen.h`) makes it much weaker. Softening the picture in the last draw against the rest was tried and dropped: what
