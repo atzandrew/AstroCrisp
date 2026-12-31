@@ -44,7 +44,7 @@ int main() {
     expect("\1\2", '\t', "Command+\033"); /* the window for programs that hang */
     Keys k; uint8_t r[8];
     /* the panel's brightness is not macOS's business */
-    k.look(bit(2), r); CHECK(!k.look(bit(2) | bit('b'), r) && !k.look(bit(2) | bit('n'), r)); k.look(0, r);
+    k.look(bit(2), r); CHECK(!k.look(bit(2) | bit('b'), r) && !k.look(bit(2) | bit('n'), r) && !k.look(bit(2) | bit('g'), r)); k.look(0, r);
     /* Fn, Alt, and Fn let go: still Option, and the plain letter */
     k.look(bit(2), r), k.look(bit(2) | bit(1), r); CHECK(r[0] == 4); CHECK(!k.look(bit(1), r)); k.look(bit(1) | bit('o'), r); CHECK(means(r) == "Option+o"); k.look(0, r);
     /* a key keeps what it was when Fn goes up first */

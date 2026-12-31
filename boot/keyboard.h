@@ -5,7 +5,8 @@
  * low, and the rows that are low, too, have a key down there.
  *
  * What the keys give is what is printed on them (Planet's US layout). Fn+Tab is Escape, which has no key of its own.
- * Fn+B makes the panel darker and Fn+N brighter, for the console and for macOS's desktop (kext/keys.hpp leaves them out).
+ * Fn+B makes the panel darker and Fn+N brighter, for the console and for macOS's desktop, and Fn+G changes its greys
+ * (kext/keys.hpp leaves them out).
  *
  * i2c8 has several channels. The one for the processor is at base + 0x100. Its FIFO is enough here, without DMA. Its
  * clock is behind two others, and Linux switches all three off between transfers. They have to come on from the outside
@@ -24,6 +25,7 @@ static struct {
     uint32_t on, active, errors, failed, keys, ghosts, id, tries, result;
     uint32_t repeat_row, repeat_column, repeating;
     int32_t brighter; /* presses of Fn+N, less those of Fn+B, that screen.h has not seen */
+    uint32_t tones; /* presses of Fn+G, the same way */
     uint32_t macos; /* its desktop has the keyboard, not the console */
     uint64_t next, repeat_at;
 } kb;
@@ -205,8 +207,9 @@ static void kb_scan(uint64_t now, uint64_t hz) {
             const char key = kb_plain[r][c];
             if (!((state[c] & ~before[c]) >> r & 1u) || !key || kb_is_modifier(key)) continue;
             kb.keys++;
-            if ((key == 'b' || key == 'n') && kb_held(KB_FN) && !kb_held(KB_ALT)) {
-                kb.brighter += key == 'n' ? 1 : -1;
+            if ((key == 'b' || key == 'n' || key == 'g') && kb_held(KB_FN) && !kb_held(KB_ALT)) {
+                if (key == 'g') kb.tones++;
+                else kb.brighter += key == 'n' ? 1 : -1;
                 continue;
             }
             if (kb.macos) continue;

@@ -246,7 +246,8 @@ USB host mode waits, because the port cannot be a host and carry the console and
 5. **Keyboard and touch.** **The keyboard types into the console (2026-12-30):** the EL2 stub reads the AW9523 on i2c8
    (`boot/keyboard.h`). **It types on the desktop, too:** while the desktop is on the panel, the kext asks the stub for the keys that
    are down (`KEYS_CALL`) and is a HID keyboard (`kext/keys.hpp`, `kext/astro_hid.cpp`). Alt is Command and Fn+Alt is Option.
-   Fn+B and Fn+N make the panel darker and brighter. Then the GT9897 touchscreen as a pointer,
+   Fn+B and Fn+N make the panel darker and brighter, and Fn+G changes
+   the correction of its greys, which it shows too dark by itself (`boot/screen.h`). Then the GT9897 touchscreen as a pointer,
    once there is something to point at.
 6. **More cores.** The four A55s, then the A76s. The cores are numbered in Aff1, which Malum notes Apple's GIC driver does
    not expect. macOS also expects matching cores in a virtual machine, and the two types have different instruction caches.

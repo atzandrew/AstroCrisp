@@ -128,6 +128,7 @@ static void poll_keyboard(void) {
     kb_poll(ticks(), READ(cntfrq_el0));
     if (kb.keys != keys) keys = kb.keys, screen.changed = ticks();
     if (kb.brighter) screen_brighter(kb.brighter), kb.brighter = 0;
+    if (kb.tones) screen.tone = (screen.tone + kb.tones) % (TONES + 1u), kb.tones = 0, screen.retone = 1;
 #endif
 }
 

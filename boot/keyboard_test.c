@@ -65,7 +65,7 @@ int main(void) {
     expect(KB_ALT, 'f', "\033f"); expect(KB_FN, '3', "\xc2\xa3"); expect(KB_FN, '4', "\xe2\x82\xac");
     expect(KB_SHIFT, 0x7f, "\033[3~"); expect(0, KB_UP, "\033[A"); expect(0, KB_LEFT, "\033[D"); expect(KB_FN, KB_UP, "\033[5~");
     /* the panel's brightness is not typed, and Fn+Alt+B still is */
-    expect(KB_FN, 'b', ""); CHECK(kb.brighter == -1); expect(KB_FN, 'n', ""), expect(KB_FN, 'n', ""); CHECK(kb.brighter == 1);
+    expect(KB_FN, 'b', ""); CHECK(kb.brighter == -1); expect(KB_FN, 'n', ""), expect(KB_FN, 'n', ""); CHECK(kb.brighter == 1); expect(KB_FN, 'g', ""); CHECK(kb.tones == 1 && kb.brighter == 1);
     /* fast typing: the next key goes down before the last one is up */
     press('l', 1), run(20), press('s', 1), run(20), press('l', 0), run(20), press('s', 0), run(30); CHECK(!strcmp(got(), "ls"));
     /* a held key repeats after half a second, 30 times a second */
