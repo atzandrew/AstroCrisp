@@ -260,7 +260,7 @@ Still open:
   kernel's BootPolicy service waits for NVRAM. With Malum's NVRAM controller (in memory only) BootPolicy is there, but the daemon still stops, at
   another place (offset `0x5a2f4`; without BootPolicy, Malum saw `0x5a404`). BootPolicy misses the local policy that iBoot gives a Mac. Seen in
   Recovery; an installed macOS may differ.
-- **Touch:** `kext/astro_touch.cpp` makes the touchscreen a mouse (`astro_touch=1`). macOS's event driver takes it. **Not yet tried with a finger.**
+- **Touch** works as a mouse with one button (`kext/astro_touch.cpp`, `astro_touch=1`): a finger pressed Recovery's Continue. No right button and no scrolling yet.
 - **An endless loop, seen in one boot.** A program ran one instruction again and again, because Malum's code could not read its page (access flag
   clear, `insn=0xdead000b`). The likely reason is an old entry in the TLB, and the EL2 stub now removes it. It did not come back, so
   that code has never run and **is not proven**.

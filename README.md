@@ -6,7 +6,7 @@ Astro Slide 5G, which has a MediaTek Dimensity 800 (MT6873).
 **Status (2026-12-30): on the Astro, macOS 27.2.1 boots to its root shell, on five of its eight cores. Its console is on the Astro's
 screen, and the Astro's own keyboard types into it. It is on a USB cable, too. The same cable is macOS's network, `en0`. macOS programs can draw on the screen.
 Recovery's graphical screen appears, drawn by macOS's own window server with the Astro's GPU. That runs at about 37 pictures a second.
-No storage or touch yet, and no installed macOS.**
+The touchscreen works there as a mouse. No storage yet, and no installed macOS.**
 Under Debian, Apple's window server shaders draw correctly on the Astro's GPU. In macOS a test program does the same through our own kernel driver, and shows a moving picture on the panel. Metal works well enough for the window server, with [a plug-in](gpu/metal/README.md) from Project Malum and kuudori.
 
 It builds on [Project Malum](https://github.com/Cam396/ProjectMalum) (MIT), which runs macOS 27.2.1 on the
