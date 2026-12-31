@@ -22,24 +22,31 @@ MORE = {
 }
 
 
-def main() -> None:
+def system_names() -> set[str]:
+    """Every name in zig's list; lld does not read the file itself. A wrong one would show when the program starts."""
     zig = (MAC / "zig").resolve()
-    # Every name in zig's list; lld does not read the file itself. A wrong one would show when the program starts.
     names = set(re.findall(r"(?<![\w$'./-])_[A-Za-z_0-9]+(?![\w$'])", (zig / "lib/zig/libc/darwin/libSystem.tbd").read_text()))
     names |= {f"_{name}$DARWIN_EXTSN" for name in ("realpath", "syslog")}
+    return names | {"dyld_stub_binder"}
+
+
+def libraries() -> list[Path]:
+    # zig builds the C++ library and what the compiler calls when it links something, and keeps them
+    runtime = [max((MAC / "zc").rglob(name), key=lambda p: p.stat().st_mtime) for name in ("libc++.a", "libc++abi.a", "libcompiler_rt.a")]
+    return [MAC / "mesa-build" / name for name in (MAC / "mesa.libs").read_text().split()] + sorted((MAC / "llvm-build/lib").glob("libLLVM*.a")) + runtime
+
+
+def main() -> None:
     stubs = []
-    for path, symbols in {"/usr/lib/libSystem.B.dylib": " ".join(sorted(names)) + " dyld_stub_binder", **MORE}.items():
+    for path, symbols in {"/usr/lib/libSystem.B.dylib": " ".join(sorted(system_names())), **MORE}.items():
         stubs.append(OUT / (Path(path).name + ".tbd"))
         stubs[-1].write_text(f"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '{path}'\nexports:\n"
                              f"  - targets: [ arm64-macos ]\n    symbols: [ {', '.join(symbols.split())} ]\n...\n")
-    # zig builds the C++ library and what the compiler calls when it links something, and keeps them
-    runtime = [max((MAC / "zc").rglob(name), key=lambda p: p.stat().st_mtime) for name in ("libc++.a", "libc++abi.a", "libcompiler_rt.a")]
-    libraries = [MAC / "mesa-build" / name for name in (MAC / "mesa.libs").read_text().split()] + sorted((MAC / "llvm-build/lib").glob("libLLVM*.a"))
     program = build.OUT / "gpu"
     build.OUT.mkdir(parents=True, exist_ok=True)
     subprocess.run(["ld64.lld", "--error-limit=0", "-arch", "arm64", "-platform_version", "macos", "15.0", "27.0", "-fixup_chains", "-adhoc_codesign", "-dead_strip", "-S", "-x",
                     "-stack_size", "0x1000000", "-o", program, *[ROOT / "build" / Path(o).relative_to("/w") for o in (OUT / "objects").read_text().split()],
-                    *libraries, *runtime, *stubs], check=True)
+                    *libraries(), *stubs], check=True)
     build.finish(program)
 
 

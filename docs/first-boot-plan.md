@@ -243,22 +243,29 @@ Starting without Linux comes last. It needs a small first stage in `boot_a` that
 
 ## Recovery
 
-Tried on 2026-12-30, to see if macOS's window server draws without a GPU. **It does not.** Recovery's system boots on the
-Astro and in QEMU, starts its services, `recoveryosd` and the window server. The window server aborts about 33 seconds after
-each start, launchd starts it again, and no picture reaches the display driver.
+**Its screen appears on the Astro (2026-12-30)**, with the GPU driver and the Metal plug-in (`gpu/metal/pack_recovery.sh`). Without them the
+window server aborts about 33 seconds after each start, and no picture reaches the display driver.
 
-**The cause is not proven.** Malum's installer turns the window server off for this macOS version, as it crash-loops until the
-Metal plug-in is installed, so the missing GPU is the likely one. A second copy, started by hand while launchd's was there,
-stopped with `Assertion failed: (_g_server != nil), function CAWSManager, file CAWSBackend.mm`. That can also come from the
-first one holding the name `com.apple.CARenderServer`. If it still aborts with a GPU, look at the sandbox: on macOS 11 Malum
-found that it kept the window server from that name (`docs/archive/NOTES.md` there, Cold57 and Cold58).
+What stood in the way, after the plug-in was built:
+
+- **The plug-in was gone when it was needed.** Recovery's start script unmounts every RAM disk (`umount -f -v -A -t tmpfs`) and then mounts its
+  data volume. The plug-in can only be put in place after that.
+- **The panel driver refused every picture.** WindowServer's have 16-bit floating-point colours (`RGhA`, 8 bytes a pixel), and Malum's
+  framebuffer service takes only `BGRA`, without a message. The driver now converts them (`kext/half_colour.hpp`) and says why it refuses one.
+
+Still open:
+
+- **It is slow.** The first picture took 0.55 s to convert and copy, on the one core. The GPU should do that.
+- **An endless loop, seen in one boot.** A program ran one instruction again and again, because Malum's code could not read its page (access flag
+  clear, `insn=0xdead000b`). The likely reason is an old entry in the TLB, and the EL2 stub now removes it. It did not come back, so
+  that code has never run and **is not proven**.
 
 What the boot needed: the volume for the hardware's settings (`boot/make_isc.py`), `root-matching` and `boot-uuid` in the
 device tree, and `fips_mode=0x40`. It waits about a minute for two volumes that are not there. launchd writes a lot to the
 console, which slows down everything on one core.
 
 **A shell while it runs:** a job started from the single-user shell before `exit` can call the computer over the network with
-bash's `/dev/tcp` and run what it gets. No crash report was found, and `sample` may not look at the window server.
+bash's `/dev/tcp` and run what it gets. `sample` works on the window server there, but needs a minute or more.
 
 ## Lessons about the hardware
 

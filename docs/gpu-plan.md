@@ -11,7 +11,7 @@ Valhall v9. The shader cores are close relatives. The way work reaches the GPU i
 
 | Layer | In Malum | For the G57 |
 |---|---|---|
-| Metal plug-in | Yes, shared with its Raspberry Pi driver | Expected to carry over |
+| Metal plug-in | For the Pi; for the Mali in an open pull request | Works for Recovery's screen ([gpu/metal](../gpu/metal/README.md)) |
 | Apple's shader format to Mesa's NIR | `air2nir.c`, `mali_air_nir.c` | Carries over, with one line changed (tested, step 1) |
 | Shader compiler | Mesa Panfrost | Supports v9 already |
 | Building command buffers | Mesa Panfrost through Gallium | Mesa supports v9; Malum's code around it needs v9 paths |
@@ -98,4 +98,4 @@ Interrupts, from Linux's device tree: SPI 365 (job), 364 (MMU), 363 (GPU), all l
 
 ## Later
 
-- The Metal plug-in: Malum builds it on a Mac with Xcode. What it stands on now builds on Linux, so the plug-in may, too.
+- The pictures for the panel: the GPU should turn them and convert their colours, instead of the CPU.

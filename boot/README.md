@@ -56,7 +56,7 @@ python3 boot/pack.py --machine astro --recovery --multi-user --extra-args 'bs_da
 
 `fips_mode=0x40` leaves out one of the crypto library's self-tests, the hash over its own code, as Malum's translation changes
 that code. The other tests run. `bs_data_size` is the size in MB of the writable part, in RAM. [What happens
-then](../docs/first-boot-plan.md#recovery).
+then](../docs/first-boot-plan.md#recovery). For its screen it needs the GPU and the Metal plug-in: `../gpu/metal/pack_recovery.sh`.
 
 ## Network
 

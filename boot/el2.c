@@ -192,6 +192,38 @@ static void feed(void) {
     log_since_start("\n" TAG "time is up, the watchdog gets no more food;");
 }
 
+#ifdef QUIET
+/* Once the script is done: without the lines that Recovery's services print by the hundred, which kept macOS's one core busy and the
+ * console minutes behind. Everything else is printed, when its line is complete. */
+static int has(const char *text, const char *part) {
+    for (; *text; ++text) {
+        uint32_t i = 0;
+        while (part[i] && text[i] == part[i]) ++i;
+        if (!part[i]) return 1;
+    }
+    return 0;
+}
+static void quiet_putc(char c) {
+    static const char *const known[] = {"<Notice>: internal event", "<Notice>: service state", "<Notice>: launching", "<Notice>: xpcproxy", "error = 37:", "Unknown key for plist",
+                                        "Could not import service", "Did not import service", "failed lookup: name", "opendirectoryd[", "ACM: ", "ACMTRM", "pending spawn"};
+    static char text[256];
+    static uint32_t length, rest; /* rest: of a line that is longer, 1 to print it, 2 to drop it */
+    if (rest) {
+        if (rest == 1u) log_putc(c);
+        if (c == '\n') rest = 0;
+        return;
+    }
+    text[length++] = c;
+    if (c != '\n' && length < sizeof(text) - 1u) return;
+    text[length] = 0;
+    uint32_t drop = 0;
+    for (uint32_t i = 0; i < sizeof(known) / sizeof(*known); ++i) drop |= (uint32_t)has(text, known[i]);
+    if (!drop) log_puts(text);
+    if (c != '\n') rest = drop ? 2u : 1u;
+    length = 0;
+}
+#endif
+
 static uint64_t console(uint32_t function, uint64_t value) {
     feed();
     screen_poll(ticks(), READ(cntfrq_el0));
@@ -211,7 +243,11 @@ static uint64_t console(uint32_t function, uint64_t value) {
         const char c = (char)value;
         static const char panic[] = "panic(cpu";
         static uint32_t panicked;
-        log_putc(c);
+#ifdef QUIET
+        if (!g_script[g_at]) quiet_putc(c);
+        else
+#endif
+            log_putc(c);
         panicked = c == panic[panicked] ? panicked + 1u : c == panic[0];
         if (!panic[panicked]) panicked = 0, screen_text_again(ticks());
         g_matched = c == g_prompt[g_matched] ? g_matched + 1u : c == g_prompt[0];
@@ -265,6 +301,16 @@ static uint64_t answer(const uint64_t *x, uint64_t pc) {
     const uint64_t function = x[0];
     switch (function) {
     case SHIM_UNHANDLED:
+        /* 0xdead0000 | kind of fault: Malum's code could not read the instruction that trapped, and runs it again, so that the fetch
+         * faults and macOS repairs the page. But this core can still have the page in its TLB. Then the fetch works and traps here
+         * again, without end: seen with a page whose access flag macOS had cleared (0b). So the TLB has to forget the page. */
+        if ((x[2] & 0xffffffc0u) == 0xdead0000u) {
+            static uint64_t times;
+            __asm__ volatile("dsb ish\n tlbi vaae1is, %0\n dsb ish\n isb" : : "r"(x[1] >> 12 & 0xfffffffffffull));
+            if (!(times & (times + 1u))) line("a page that left while its code ran", "pc", x[1], "kind", x[2] & 0x3fu, "times", times + 1u);
+            ++times;
+            return 0;
+        }
         if (again(LINES_UNHANDLED, 24u)) line("unknown instruction", "pc", x[1], "insn", x[2], "pa", x[3]);
         return 0;
     case SHIM_REWROTE:

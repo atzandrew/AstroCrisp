@@ -73,6 +73,7 @@ class Machine:
     watchdog: int
     usb: int | None = None  # MTU3 in device mode, for the console
     usb_cycles: int = 0
+    quiet: bool = False
     display: bool = False   # the panel and the keyboard; else the picture is only in memory
     gpu: tuple[int, int, int, int] | None = None  # registers, interrupts
 
@@ -270,7 +271,7 @@ def build_el2(machine: Machine, entry: int, script: tuple[str, ...], feed_second
     quoted = '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("?", "\\?") + '"'
     el2, symbols = build("el2", [CHIP / "rk3588_el2.S", HERE / "el2.c"], work, machine, "-static", "-Wl,-T", str(CHIP / "rk3588_el2.ld"),
                          f"-Wl,--defsym=el2_pa={EL2_PA:#x}", f"-DKERNEL_ENTRY_PA={entry:#x}", f"-DBOOT_ARGS_PA={BA_PA:#x}", f"-DCLOCK_PA={CLOCK_PA:#x}ULL",
-                         f"-DFEED_SECONDS={feed_seconds}", f"-DSCRIPT={quoted}", *([f"-DUSB_PA={machine.usb:#x}ULL"] if machine.usb else []), *([f"-DUSB_CYCLES={machine.usb_cycles}u", "-DUSB_TRACE"] if machine.usb_cycles else []), *(["-DDISPLAY", "-DKEYBOARD"] if machine.display else []))
+                         f"-DFEED_SECONDS={feed_seconds}", f"-DSCRIPT={quoted}", *([f"-DUSB_PA={machine.usb:#x}ULL"] if machine.usb else []), *([f"-DUSB_CYCLES={machine.usb_cycles}u", "-DUSB_TRACE"] if machine.usb_cycles else []), *(["-DDISPLAY", "-DKEYBOARD"] if machine.display else []), *(["-DQUIET"] if machine.quiet else []))
     if symbols["__bss_end"] > EL2_PA + EL2_BYTES:
         raise PackError("the EL2 stub is too large")
     return el2 + bytes(EL2_BYTES - len(el2)), quoted
@@ -377,6 +378,7 @@ def main() -> int:
     ap.add_argument("--kernel", type=Path, default=HERE.parent / "build/kext/vma2_astro.img",
                     help="what kext/build.py made, or Malum's build/work/vma2_arm64_e.img without our drivers")
     ap.add_argument("--script", action="append", help="a line for the shell; can be given more than once (default: %s)" % "; ".join(SCRIPT))
+    ap.add_argument("--quiet", action="store_true", help="after the script, leave out the lines that Recovery's services print by the hundred")
     ap.add_argument("--recovery", action="store_true", help="Apple's Recovery system instead of the smaller one that installs macOS")
     ap.add_argument("--multi-user", action="store_true", help="boot all the way and not to the shell")
     ap.add_argument("--program", type=Path, help="one that macos/build.py has made, for the second partition of the RAM disk")
@@ -387,7 +389,7 @@ def main() -> int:
     ap.add_argument("--out", type=Path)
     ap.add_argument("--disk", type=Path, help="where the RAM disk goes (default: build/boot/restore.disk or recovery.disk)")
     args = ap.parse_args()
-    machine = replace(MACHINES[args.machine], usb_cycles=args.usb_cycles)
+    machine = replace(MACHINES[args.machine], usb_cycles=args.usb_cycles, quiet=args.quiet)
     out = args.out or HERE.parent / f"build/boot/{'probe' if args.probe else 'astrocrisp'}-{args.machine}.img"
     head = subprocess.run(["git", "-C", MALUM, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     if head != MALUM_COMMIT:

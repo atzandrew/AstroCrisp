@@ -7,6 +7,7 @@
 #include "astro_display.hpp"
 #include "astro_addresses.h" /* made by build.py */
 #include "../boot/picture.h"
+#include "half_colour.hpp"
 #include "platform_helpers.hpp"
 #include "rk3588_iomfb.hpp"
 
@@ -43,7 +44,9 @@ bool wait_for_panel() noexcept {
     return true;
 }
 
-/* Turned by 90 degrees. In tiles, because a line of the one is a column of the other. */
+/* Turned by 90 degrees. In tiles, because a line of the one is a column of the other. The stride is in words, and HALF has two for
+ * each pixel (half_colour.hpp). */
+template <bool HALF>
 void turn(uint32_t *to, const uint32_t *from, uint32_t stride) noexcept {
     for (uint32_t top = 0u; top < kHeight; top += kTile) {
         const uint32_t bottom = top + kTile < kHeight ? top + kTile : kHeight;
@@ -51,9 +54,9 @@ void turn(uint32_t *to, const uint32_t *from, uint32_t stride) noexcept {
             const uint32_t right = left + kTile < kWidth ? left + kTile : kWidth;
             for (uint32_t x = left; x < right; ++x) {
                 uint32_t *out = to + x * kHeight + kHeight - bottom;
-                const uint32_t *in = from + (bottom - 1u) * stride + x;
+                const uint32_t *in = from + (bottom - 1u) * stride + (HALF ? 2u * x : x);
                 for (uint32_t y = top; y < bottom; ++y, in -= stride)
-                    *out++ = *in;
+                    *out++ = HALF ? astro::half_pixel(in[0], in[1]) : in[0];
             }
         }
     }
@@ -69,9 +72,9 @@ IOReturn present(const Frame &frame, uint64_t &ticks) noexcept {
     const uint32_t back = 1u - g_front;
     uint32_t *to = picture(back);
     const uint64_t start = now_usec();
-    if (frame.desktop.pixels)
-        turn(to, frame.desktop.pixels + uint64_t(frame.desktop.from.y) * frame.desktop.stride + frame.desktop.from.x,
-             frame.desktop.stride);
+    const auto &in = frame.desktop;
+    if (in.pixels)
+        (in.half ? turn<true> : turn<false>)(to, in.pixels + uint64_t(in.from.y) * in.stride + in.from.x * (in.half ? 2 : 1), in.stride);
     else
         for (uint32_t i = 0u; i < kPanelBytes / 4u; ++i)
             to[i] = frame.background;

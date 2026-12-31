@@ -22,6 +22,25 @@ SOURCES = ("astro_entry.cpp", "astro_net.cpp", "astro_display.cpp", "astro_gpu.c
 
 # What macOS sees of the display is Malum's service for the RK3588's HDMI output, and of the GPU the one for the Mali-G610.
 # These copies are for the Astro's panel and its Mali-G57.
+NOTE_SUBMIT = """void note_submit(MfbUcState &st, const IOExternalMethodArguments &args, IOReturn rc) noexcept {
+    static uint32_t good, bad;
+    if (__atomic_fetch_add(rc == kIOReturnSuccess ? &good : &bad, 1u, __ATOMIC_RELAXED) >= (rc == kIOReturnSuccess ? 2u : 8u)) return;
+    klog("[ASTRO-DISPLAY] picture: result %x, %u bytes\\n", uint32_t(rc), uint32_t(args.structureInputSize));
+    if (!args.structureInput || args.structureInputSize != 0x6e0) return;
+    uint32_t in[0x158 / 4];
+    mem_copy(in, args.structureInput, sizeof(in));
+    const uint32_t *from = in + 0xac / 4, *to = in + 0x10c / 4;
+    klog("[ASTRO-DISPLAY]   layers %x off %x, surface %u, from %d %d %d %d to %d %d %d %d\\n", in[0x14c / 4], in[0x150 / 4], in[0x9c / 4],
+         from[0], from[1], from[2], from[3], to[0], to[1], to[2], to[3]);
+    Mapping m{};
+    if (!in[0x9c / 4] || !m.lookup(st, in[0x9c / 4])) return;
+    klog("[ASTRO-DISPLAY]   format %x, %u bytes a pixel, %u a row, %u x %u\\n", uint32_t(kpi_IOSurface_getPixelFormat(m.surface)),
+         uint32_t(kpi_IOSurface_getBytesPerElement(m.surface)), uint32_t(kpi_IOSurface_getBytesPerRow(m.surface)),
+         uint32_t(kpi_IOSurface_getWidth(m.surface)), uint32_t(kpi_IOSurface_getHeight(m.surface)));
+}
+
+"""
+
 SERVICE = {
     "rk3588_hdmi_iomfb.cpp": ("astro_iomfb.cpp", (
         ("MalumRk3588MobileFramebuffer", "AstroMobileFramebuffer", 3),
@@ -34,7 +53,19 @@ SERVICE = {
         ('setPropBool(mfb, "external", true)', 'setPropBool(mfb, "external", false)', 1),
         # The text comes back when the program that has shown pictures ends
         ("    notify_forget(self);\n    return kpi_IOService_terminate", "    notify_forget(self);\n    if (st->last_surface_id[0]) show_console();\n    return kpi_IOService_terminate", 1),
-        ("namespace malum::rk3588_hdmi {\nnamespace {", "namespace malum::rk3588_hdmi {\nvoid show_console() noexcept;\nnamespace {", 1))),
+        ("namespace malum::rk3588_hdmi {\nnamespace {", "namespace malum::rk3588_hdmi {\nvoid show_console() noexcept;\nnamespace {", 1),
+        # WindowServer's pictures have 16-bit colours here
+        ("""kpi_IOSurface_getPixelFormat(surface) != 0x42475241 ||
+            kpi_IOSurface_getBytesPerElement(surface) != 4)
+            return false;
+""", """kpi_IOSurface_getBytesPerElement(surface) != (kpi_IOSurface_getPixelFormat(surface) == 0x52476841 ? 8u : 4u))
+            return false;
+        layer.half = kpi_IOSurface_getPixelFormat(surface) == 0x52476841; // RGhA
+        if (layer.half ? pointer : kpi_IOSurface_getPixelFormat(surface) != 0x42475241) return false;
+""", 1),
+        # Malum's code refuses most pictures without a word. Say why, a few times
+        ("        ret = submit(self, *st, *args);\n", "        ret = submit(self, *st, *args);\n        note_submit(*st, *args, ret);\n", 1),
+        ("void mfb_uc_dtor_d1(void *self) noexcept {", NOTE_SUBMIT + "void mfb_uc_dtor_d1(void *self) noexcept {", 1))),
     "rk3588_hdmi_frame.cpp": ("astro_frames.cpp", (("[RK3588-HDMI]", "[ASTRO-DISPLAY]", 1),)),
     "rk3588_hdmi_mode.hpp": ("rk3588_hdmi_mode.hpp", (
         # 60 Hz is only what macOS wants to hear: the panel has a memory of its own and is sent whole pictures
@@ -51,7 +82,9 @@ SERVICE = {
         ("kBankBytes = 8u << 20", "kBankBytes = 16u << 20", 1))),
     "../mali-g610/g610_service.cpp": ("astro_service.cpp", (('"Arm Mali-G610"', '"Arm Mali-G57"', 1),)),
     "rk3588_iomfb.hpp": ("rk3588_iomfb.hpp", ()),
-    "rk3588_pointer.hpp": ("rk3588_pointer.hpp", ()),
+    "rk3588_pointer.hpp": ("rk3588_pointer.hpp", (
+        ("    uint32_t stride = 0;\n    Rect from{}, to{};\n", "    uint32_t stride = 0; // in words\n    bool half = false; // two words a pixel, half_colour.hpp\n    Rect from{}, to{};\n", 1),
+        ("stride < width ||", "stride < width * (half ? 2u : 1u) ||", 1))),
     "rk3588_scanout.hpp": ("rk3588_scanout.hpp", ()),
 }
 
