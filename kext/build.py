@@ -16,7 +16,7 @@ import build_malum_kext  # noqa: E402
 import gen_vma2_kpi  # noqa: E402
 
 WORK, BUILD = pack.MALUM / "build/work", HERE.parent / "build/kext"
-SOURCES = ("astro_entry.cpp", "astro_net.cpp", "astro_display.cpp", "astro_gpu.cpp", "astro_jobs.cpp", "astro_touch.cpp", "nvram_controller.cpp", "nvram_persist.cpp", "nvram_store.cpp", "astro_service.cpp", "astro_vm.cpp", "g610_interrupts.cpp",
+SOURCES = ("astro_entry.cpp", "astro_net.cpp", "astro_display.cpp", "astro_gpu.cpp", "astro_jobs.cpp", "astro_touch.cpp", "netdisk.cpp", "boot_device_rk3588.cpp", "nvram_controller.cpp", "nvram_persist.cpp", "nvram_store.cpp", "astro_service.cpp", "astro_vm.cpp", "g610_interrupts.cpp",
            "rk3588_mali_sync.cpp", "astro_iomfb.cpp", "astro_frames.cpp", "rk3588_eth_registry.cpp", "osmetaclass_lock.cpp", "kext_runtime.cpp")
 
 
@@ -116,6 +116,8 @@ SERVICE = {
 """, "", 1),
         # Frames that come after this one may be on the GPU already
         ("seq && seq == v.sequence && seq > v.acquired_at && !v.picture_lost", "seq && !v.picture_lost", 1))),
+    # The network disk, whose folder has the Raspberry Pi's Ethernet, too
+    "../../rp1/netdisk.cpp": ("netdisk.cpp", ()),
     "rk3588_iomfb.hpp": ("rk3588_iomfb.hpp", ()),
     "rk3588_pointer.hpp": ("rk3588_pointer.hpp", (
         ("    uint32_t stride = 0;\n    Rect from{}, to{};\n", "    uint32_t stride = 0; // in words\n    bool half = false; // two words a pixel, half_colour.hpp\n    Rect from{}, to{};\n", 1),

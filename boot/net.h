@@ -6,7 +6,7 @@
 #define ASTRO_NET_H
 #include <stdint.h>
 
-#define NET_SLOTS 32u
+#define NET_SLOTS 64u
 #define NET_SLOT_BYTES 2048u
 #define NET_FRAME_MAX 1514u
 #define NET_MAGIC 0x54454E41u /* "ANET": the stub has it */

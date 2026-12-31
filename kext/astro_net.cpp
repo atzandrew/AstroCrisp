@@ -6,6 +6,8 @@
 #include "astro_net.hpp"
 #include "astro_addresses.h" /* made by build.py */
 #include "../boot/net.h"
+#include "eth_rp1_macb.hpp"
+#include "netdisk.hpp"
 #include "rk3588_eth.hpp"
 
 using namespace malum;
@@ -24,6 +26,7 @@ IOLock *g_lock = nullptr;
 ifnet_t g_ifp = nullptr;
 bool g_attached = false, g_up = false;
 uint8_t g_out[kRoom] __attribute__((aligned(8))); /* with the lock */
+uint64_t *g_in = nullptr;                         /* kRoom bytes, the worker's; the kext's own memory is nearly full */
 
 net_area *area() noexcept {
     return reinterpret_cast<net_area *>(g_area);
@@ -33,27 +36,35 @@ void poll_stub() noexcept {
     __asm__ volatile("dsb sy\n\thvc %0\n\tdsb sy" ::"i"(NET_POLL) : "x0", "memory");
 }
 
+/* With the lock. g_out has the frame; it goes at the next poll. */
+void put(size_t length) noexcept {
+    net_ring &ring = area()->to_host;
+    const uintptr_t slot = NET_SLOT(g_area, 1, ring.put);
+    const auto *from = reinterpret_cast<const uint64_t *>(g_out);
+    for (size_t at = 0; at < length; at += 8u)
+        *reinterpret_cast<volatile uint64_t *>(slot + 8u + at) = from[at / 8u];
+    *reinterpret_cast<volatile uint32_t *>(slot) = static_cast<uint32_t>(length);
+    __asm__ volatile("dsb sy" ::: "memory");
+    ring.put = ring.put + 1u;
+}
+
+bool room() noexcept {
+    net_ring &ring = area()->to_host;
+    if (ring.put - ring.get >= NET_SLOTS) poll_stub();
+    return ring.put - ring.get < NET_SLOTS;
+}
+
 errno_t output(ifnet_t ifp, mbuf_t m) noexcept {
     if (!m) return 0;
     const size_t length = kpi_mbuf_pkthdr_len(m);
     errno_t error = length < kHeader || length > NET_FRAME_MAX ? kErrorInvalid : 0;
     if (!error) kpi_bpf_tap_out(ifp, kDltEn10mb, m, nullptr, 0u);
     kpi_IOLockLock(g_lock);
-    net_ring &ring = area()->to_host;
     if (!error && !g_up) error = kErrorNetDown;
-    if (!error && ring.put - ring.get >= NET_SLOTS) {
-        poll_stub();
-        if (ring.put - ring.get >= NET_SLOTS) error = kErrorNoBuffers;
-    }
+    if (!error && !room()) error = kErrorNoBuffers;
     if (!error && kpi_mbuf_copydata(m, 0u, length, g_out) != 0) error = kErrorInvalid;
     if (!error) {
-        const uintptr_t slot = NET_SLOT(g_area, 1, ring.put);
-        const auto *from = reinterpret_cast<const uint64_t *>(g_out);
-        for (size_t at = 0; at < length; at += 8u)
-            *reinterpret_cast<volatile uint64_t *>(slot + 8u + at) = from[at / 8u];
-        *reinterpret_cast<volatile uint32_t *>(slot) = static_cast<uint32_t>(length);
-        __asm__ volatile("dsb sy" ::: "memory");
-        ring.put = ring.put + 1u;
+        put(length);
         poll_stub();
     }
     kpi_IOLockUnlock(g_lock);
@@ -62,8 +73,10 @@ errno_t output(ifnet_t ifp, mbuf_t m) noexcept {
     return error;
 }
 
-/* Only the worker calls this. Whether there was something. */
+/* Only the worker calls this. Whether there was something. The network disk gets its frames also while macOS has en0 down. */
 bool receive() noexcept {
+    const bool up = __atomic_load_n(&g_up, __ATOMIC_ACQUIRE);
+    bool any = false;
     net_ring &ring = area()->from_host;
     mbuf_t head = nullptr, tail = nullptr;
     ifnet_stat_increment_param stats{};
@@ -73,17 +86,20 @@ bool receive() noexcept {
         const uint32_t length = *reinterpret_cast<volatile uint32_t *>(slot);
         mbuf_t m = nullptr;
         unsigned int chunks = 1u;
-        if (length < kHeader || length > NET_FRAME_MAX) {
+        const bool good = length >= kHeader && length <= NET_FRAME_MAX;
+        any = true;
+        for (uint32_t at = 0; good && at < length; at += 8u) /* the slot has room for the last 8 */
+            g_in[at / 8u] = *reinterpret_cast<volatile uint64_t *>(slot + 8u + at);
+        if (!good) {
             ++stats.errors_in;
+        } else if (netdisk::receive(reinterpret_cast<const uint8_t *>(g_in), length) || !up) {
+            /* not for macOS */
         } else if (kpi_mbuf_allocpacket(kMbufDontWait, kRoom, &chunks, &m) != 0 || !m) {
             ++stats.dropped;
         } else {
             /* 2 bytes in, so that the IP header behind the 14 bytes is at a multiple of 4 */
             auto *data = static_cast<uint8_t *>(kpi_mbuf_data(m)) + 2u;
-            for (uint32_t at = 0; at < length; at += 8u) { /* the slot and the packet have room for the last 8 */
-                const uint64_t word = *reinterpret_cast<volatile uint64_t *>(slot + 8u + at);
-                __builtin_memcpy(data + at, &word, 8u);
-            }
+            kpi_memcpy(data, g_in, length);
             kpi_mbuf_pkthdr_setheader(m, data);
             kpi_mbuf_setdata(m, data + kHeader, length - kHeader);
             kpi_mbuf_pkthdr_setlen(m, length - kHeader);
@@ -104,7 +120,7 @@ bool receive() noexcept {
         kpi_ifnet_input_extended(g_ifp, head, tail, &stats);
     else if (stats.errors_in || stats.dropped)
         kpi_ifnet_stat_increment(g_ifp, &stats);
-    return head || stats.errors_in || stats.dropped;
+    return any;
 }
 
 errno_t ioctl(ifnet_t ifp, unsigned long command, void *data) noexcept {
@@ -214,11 +230,7 @@ void worker(void *) {
         kpi_IOLockUnlock(g_lock);
         const bool now = area()->link != 0u;
         if (now != link) report_link(link = now);
-        bool moved = false;
-        if (__atomic_load_n(&g_up, __ATOMIC_ACQUIRE))
-            moved = receive();
-        else
-            area()->from_host.get = area()->from_host.put;
+        bool moved = receive();
         if (area()->to_host.get != sent) sent = area()->to_host.get, moved = true;
         const uint64_t t = now_usec();
         if (moved) last = t;
@@ -237,8 +249,9 @@ bool start_network() noexcept {
     g_area = kpi_ml_io_map(ASTRO_NET_PA, ASTRO_NET_BYTES);
     if (!g_area) return off("cannot map the rings");
     if (area()->magic != NET_MAGIC) return off("the EL2 stub has none");
-    g_lock = kpi_IOLockAlloc();
-    if (!g_lock) return off("no lock");
+    g_in = static_cast<uint64_t *>(kpi_IOMallocData(kRoom));
+    g_lock = g_in ? kpi_IOLockAlloc() : nullptr;
+    if (!g_lock) return off("no memory");
     if (!kpi_IOCreateThread(worker, nullptr)) return off("no thread");
     const Interface en0{"astrocrisp-usb-en0", nullptr, output, ioctl, kMac, 1500u, kMbitPerSecond * 1000000ull};
     if (!attach_en0(en0, g_ifp)) return off("cannot attach en0"); /* the worker waits for ever */
@@ -249,3 +262,37 @@ bool start_network() noexcept {
 }
 
 } // namespace astro
+
+/* For the network disk */
+namespace malum::eth {
+void get_mac_address(uint8_t out_mac[6]) noexcept {
+    kpi_memcpy(out_mac, astro::kMac, sizeof(astro::kMac));
+}
+
+bool raw_prepare() noexcept {
+    return astro::g_area && astro::g_lock;
+}
+
+bool raw_tx(const void *head, uint32_t head_len, const void *body, uint32_t body_len) noexcept {
+    if (head_len + body_len > NET_FRAME_MAX) return false;
+    kpi_IOLockLock(astro::g_lock);
+    const bool ok = astro::room();
+    if (ok) {
+        kpi_memcpy(astro::g_out, head, head_len);
+        if (body_len) kpi_memcpy(astro::g_out + head_len, body, body_len);
+        astro::put(head_len + body_len);
+    }
+    kpi_IOLockUnlock(astro::g_lock);
+    return ok;
+}
+
+void raw_kick() noexcept {
+    kpi_IOLockLock(astro::g_lock);
+    astro::poll_stub();
+    kpi_IOLockUnlock(astro::g_lock);
+}
+
+bool link_is_up() noexcept {
+    return astro::area()->link != 0u;
+}
+} // namespace malum::eth

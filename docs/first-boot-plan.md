@@ -246,6 +246,24 @@ USB host mode waits, because the port cannot be a host and carry the console and
 
 Starting without Linux comes last. It needs a small first stage in `boot_a` that loads the rest from UFS.
 
+## The installed macOS
+
+**It starts on the Astro (2026-12-30),** from a disk image on the computer at the other end of the USB cable. SSH answers after 38 seconds. After about
+two minutes, on the first start, the account is logged in, and Dock, Finder, Control Center and Setup Assistant run, with the GPU and five cores.
+Nothing is written to the Astro's own storage.
+
+1. `image/build_image.py` makes the image with Malum's installer (28 GiB, 18 GB used). It takes a few minutes, as system images that are here
+   already are not downloaded again.
+2. Malum's `malum-bmc/host/pi5_netdisk_server.py IMAGE --overlay DIR` serves it. The changes go to DIR and the image stays as it is. It uses
+   192.168.77.1, which the computer's end of the cable needs as a second address.
+3. `boot/pack.py --machine astro --cores 0,4,5,6,7 --installed IMAGE --program build/metal/MalumMaliMetal` makes the kernel's image, and
+   `boot/stage2.sh` starts it, without a RAM disk.
+
+The disk is Malum's network disk driver as it is, on our own Ethernet rings (`kext/astro_net.cpp`).
+
+Still open: what macOS does when the cable is out for a moment, the clock (macOS is some minutes behind and has no time server), and
+`screencapture`, which makes no picture.
+
 ## Recovery
 
 **Its screen appears on the Astro (2026-12-30)**, with the GPU driver and the Metal plug-in (`gpu/metal/pack_recovery.sh`). Without them the

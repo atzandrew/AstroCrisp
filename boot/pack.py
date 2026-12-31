@@ -37,12 +37,13 @@ from rk3588_boot_data import KERNEL_ENTRY_VA, NOT_THERE, PREBOOT_UUID, VIRT_BASE
 EL2_PA, EL2_BYTES = 0x7800_0000, 0x2_0000
 FDT_PA, FDT_BYTES = 0x7820_0000, 0x10_0000
 RECOVERY_UUID = b"F8F791DE-D5B6-45E2-8E34-CA058F274722\0"  # of the volume in 022-22150-178.dmg
+INSTALLED = ("141-12228-174.dmg.aea", "141-12293-176.dmg.aea", "141-12233-179.dmg")  # the system and its two cryptexes
 LOG_PA, LOG_BYTES = 0x4D09_F000, 0x4_0000
 CONFIG_PA, CONFIG_BYTES = 0x7C00_0000, 0x10_0000  # the message address is its last word
 # Two devices that are only pages of RAM: the serial port, which the patched kernel maps and never touches, and a PL031
 # clock, whose seconds the EL2 stub counts. Without a clock the kernel waits a minute for one, longer than the watchdog.
 UART_PA, CLOCK_PA, RAM_DEVICES = CONFIG_PA + 0x1_0000, CONFIG_PA + 0x2_0000, (CONFIG_PA + 0x1_0000, 0x2_0000)
-NET_PA, NET_BYTES = CONFIG_PA + 0x4_0000, 0x2_4000  # the rings of net.h, for the driver in kext/
+NET_PA, NET_BYTES = CONFIG_PA + 0x4_0000, 0x4_4000  # the rings of net.h, for the driver in kext/
 FB_PA, FB_BYTES = 0x7000_0000, 1080 * 2340 * 4  # reserved in Linux, too, and outside of macOS's memory
 PICTURES_PA = 0x7100_0000  # what picture.h describes, for the display driver in kext/
 PHYS_BASE, MEM_END = 0x1_40F0_4000, 0x2_3FFF_C000
@@ -180,7 +181,7 @@ def description() -> bytes:
     return bytes(page)
 
 
-def device_tree(stock: bytes, machine: Machine, trust_bytes: int, ramdisk_bytes: int, system_root: bool) -> bytes:
+def device_tree(stock: bytes, machine: Machine, trust_bytes: int, ramdisk_bytes: int, system_root: bytes | None) -> bytes:
     """Apple's tree of its virtual machine, changed to the Astro. After Malum's rk3588_boot_data.py."""
     dt = DeviceTree(stock)
     dt.resolve_placeholders()
@@ -203,13 +204,14 @@ def device_tree(stock: bytes, machine: Machine, trust_bytes: int, ramdisk_bytes:
         dt.put(chosen, name, struct.pack("<I", value))
     dt.set("/device-tree/memory", "reg", struct.pack("<QQ", PHYS_BASE, MEM_SIZE))
     dt.put(f"{chosen}/memory-map", "TrustCache", struct.pack("<QQ", TC_PA, trust_bytes))
-    dt.put(chosen, "boot-ramdmg-size", struct.pack("<Q", ramdisk_bytes))
-    dt.put(chosen, "boot-ramdmg-extents", struct.pack("<QQ", RD_PA, ramdisk_bytes))
+    if ramdisk_bytes:
+        dt.put(chosen, "boot-ramdmg-size", struct.pack("<Q", ramdisk_bytes))
+        dt.put(chosen, "boot-ramdmg-extents", struct.pack("<QQ", RD_PA, ramdisk_bytes))
+        dt.put(chosen, "apfs-preboot-uuid", PREBOOT_UUID)
     if system_root:  # comes before rd=, as Recovery's second container can get the number disk1
         dt.put(chosen, "root-matching", b"<dict><key>IOProviderClass</key><string>AppleAPFSVolume</string><key>IOPropertyMatch</key>"
                                         b"<dict><key>Role</key><array><string>System</string></array></dict></dict>\0")
-        dt.put(chosen, "boot-uuid", RECOVERY_UUID)  # Apple's boot loader gives it; /usr/libexec/prebootensurer stops without
-    dt.put(chosen, "apfs-preboot-uuid", PREBOOT_UUID)
+        dt.put(chosen, "boot-uuid", system_root)  # Apple's boot loader gives it; /usr/libexec/prebootensurer stops without
     dt.set(product, "product-name", b"Astro Slide 5G\0")
     dt.set(product, "product-description", b"Astro Slide 5G running AstroCrisp\0")
     dt.put(product, "product-soc-name", b"MediaTek MT6873\0")
@@ -253,7 +255,7 @@ def device_tree(stock: bytes, machine: Machine, trust_bytes: int, ramdisk_bytes:
 
 def boot_args(tree_bytes: int, ramdisk_bytes: int, extra: str, shell: bool) -> bytes:
     """struct boot_args, revision 2, version 2 (xnu, pexpert/pexpert/arm64/boot.h)"""
-    text = " ".join(p for p in (BOOT_ARGS, extra.strip(), "rd=disk1s1", "-s" if shell else "") if p).encode()
+    text = " ".join(p for p in (BOOT_ARGS, extra.strip(), "rd=disk1s1" if ramdisk_bytes else "", "-s" if shell else "") if p).encode()
     if len(text) > 1023:
         raise PackError(f"{len(text)} bytes of boot-args; there is room for 1023")
     free = (RD_PA + ramdisk_bytes + 0x3F_FFFF) & ~0x3F_FFFF
@@ -351,8 +353,36 @@ def trust_program(trust: bytes, program: Path | None) -> bytes:
     return struct.pack("<III", 2, 12, len(apple) - 8 + 12) + apple[8:] + own
 
 
+def merge_trust(files: list[Path], program: Path | None) -> bytes:
+    """One trust cache for an installed macOS and its cryptexes, as Malum's malum_pack.py makes it: the kernel takes only two, and the
+    conditions for a program's start (constraint category, byte 22) are gone, as they do not hold on a system volume without its seal."""
+    entries = {}
+    for path in files:
+        data = trustcache(path.read_bytes())[8:]
+        version, count = struct.unpack_from("<I", data)[0], struct.unpack_from("<I", data, 20)[0]
+        size = {1: 22, 2: 24}[version]
+        if len(data) < 24 + count * size:
+            raise PackError(f"{path} is too short")
+        for at in range(24, 24 + count * size, size):
+            entries.setdefault(data[at:at + 20], data[at:at + 22] + b"\0\0")
+    if program:
+        own = bytes.fromhex(program.with_suffix(".cdhash").read_text())
+        entries[own] = own + b"\2\0\0\0"
+    return struct.pack("<II", 1, 8) + struct.pack("<I16sI", 2, uuid.uuid4().bytes, len(entries)) + b"".join(entries[k] for k in sorted(entries))
+
+
+def volume_group(image: Path) -> bytes:
+    """Of the installed macOS in a disk image, as text: the first volume's, which image/build_image.py has made to be System"""
+    sys.path[:0] = [str(MALUM / "core/installer")]
+    import gpt
+    from apfs_read import Container
+    with image.open("rb") as disk:
+        start = next(p["first_lba"] for p in gpt.partitions(disk) if p["type"].upper().startswith("7C3457EF-"))
+        return str(uuid.UUID(bytes=Container(disk, start * 512).volumes[0].sb["volume_group"])).upper().encode() + b"\0"
+
+
 def make_image(machine: Machine, kernel: bytes, stock_tree: bytes, disk_bytes: int, trust: bytes, extra: str,
-               shell: bool, system_root: bool, script: tuple[str, ...], feed_seconds: int, work: Path) -> bytes:
+               shell: bool, system_root: bytes | None, script: tuple[str, ...], feed_seconds: int, work: Path) -> bytes:
     """All but the RAM disk, which goes to RD_PA from a file of its own"""
     if RD_PA + disk_bytes > MEM_END - (1 << 30):
         raise PackError("the RAM disk leaves less than 1 GiB for macOS")
@@ -396,6 +426,7 @@ def main() -> int:
     ap.add_argument("--script", action="append", help="a line for the shell; can be given more than once (default: %s)" % "; ".join(SCRIPT))
     ap.add_argument("--quiet", action="store_true", help="after the script, leave out the lines that Recovery's services print by the hundred")
     ap.add_argument("--recovery", action="store_true", help="Apple's Recovery system instead of the smaller one that installs macOS")
+    ap.add_argument("--installed", type=Path, metavar="IMAGE", help="an installed macOS from image/build_image.py, over the network disk (Malum's pi5_netdisk_server.py); no RAM disk")
     ap.add_argument("--multi-user", action="store_true", help="boot all the way and not to the shell")
     ap.add_argument("--program", type=Path, help="one that macos/build.py has made, for the second partition of the RAM disk")
     ap.add_argument("--probe", action="store_true", help="the test program of stage 2 instead of macOS; needs no Apple files")
@@ -423,8 +454,14 @@ def main() -> int:
                 image = make_probe(machine, args.feed_seconds or PROBE_SECONDS, Path(work))
             else:
                 kernel, tree, trust = (f.read_bytes() for f in files)
-                disk_bytes = write_disk(system, build / "recovery/isc.apfs" if args.recovery else None, args.program, disk)
-                image = make_image(machine, kernel, tree, disk_bytes, trust_program(trust, args.program), args.extra_args, not args.multi_user, args.recovery, tuple(args.script or SCRIPT),
+                if args.installed:
+                    disk_bytes, args.multi_user, root = 0, True, volume_group(args.installed)
+                    args.extra_args += " malum_netdisk=2"
+                    trusted = merge_trust([MALUM / f"build/macos27-rootfs/{f}.trustcache" for f in INSTALLED], args.program)
+                else:
+                    disk_bytes = write_disk(system, build / "recovery/isc.apfs" if args.recovery else None, args.program, disk)
+                    trusted, root = trust_program(trust, args.program), RECOVERY_UUID if args.recovery else None
+                image = make_image(machine, kernel, tree, disk_bytes, trusted, args.extra_args, not args.multi_user, root, tuple(args.script or SCRIPT),
                                    args.feed_seconds or FEED_SECONDS, Path(work))
     except (OSError, ValueError) as error:
         raise SystemExit(f"pack.py: {error}") from None

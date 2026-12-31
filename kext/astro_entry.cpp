@@ -5,6 +5,7 @@
 #include "astro_gpu.hpp"
 #include "astro_net.hpp"
 #include "astro_touch.hpp"
+#include "netdisk.hpp"
 #include "nvram_controller.hpp"
 #include "trap_census.hpp"
 #include "vma2_kpi.hpp"
@@ -19,12 +20,14 @@ __attribute__((
 
 extern "C" int malum_pi5_before_find_bsd_root(char *name, unsigned int name_size, uint32_t *device,
                                               uint32_t *flags) {
-    (void)astro::start_network(); /* all say themselves what is wrong */
+    if (astro::start_network()) malum::netdisk::start(); /* all say themselves what is wrong */
     (void)astro::start_display();
     (void)astro::start_gpu();
     (void)astro::start_touch();
     (void)malum::nvram::register_controller(); /* mobileactivationd ends without it; in memory only */
-    return kpi_IOFindBSDRoot(name, name_size, device, flags);
+    const int error = kpi_IOFindBSDRoot(name, name_size, device, flags);
+    malum::netdisk::root_device_resolved();
+    return error;
 }
 
 /* kern.hv_vmm_present: what the kernel itself would have answered */
@@ -35,4 +38,9 @@ extern "C" int malum_hv_vmm_present_hook(void *oid, void *, int, void *request) 
     return kpi_sysctl_handle_int(oid, &present, 0, request);
 }
 
-extern "C" void malum_halt_hook(uint32_t) {}
+extern "C" void malum_halt_hook(uint32_t) {
+    uint64_t daif = 0u;
+    __asm__ volatile("mrs %0, daif" : "=r"(daif));
+    if (daif & 0x80u) return; /* after a panic: a lock may never be free */
+    malum::netdisk::quiesce();
+}
