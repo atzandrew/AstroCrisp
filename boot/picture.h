@@ -1,7 +1,7 @@
 /* Pictures from macOS's display driver (kext/astro_display.cpp) for the panel, which the EL2 stub drives (screen.h).
  *
- * hvc #0xA5 with x0 = the physical address of a picture shows it: 1080 by 2340 pixels of the panel, 4320 bytes a line, blue
- * first. Or x0 is one of SCREEN_*. The answer in x0 is a set of PICTURE_* flags. */
+ * hvc #0xA5 with x0 = the physical address of a picture shows it: 1080 by 2340 pixels of the panel, PICTURE_PITCH bytes a
+ * line, blue first. Or x0 is one of SCREEN_*. The answer in x0 is a set of PICTURE_* flags. */
 #ifndef ASTRO_PICTURE_H
 #define ASTRO_PICTURE_H
 
@@ -17,4 +17,5 @@
 /* PICTURES_PA has room for this many. Nobody else uses that memory. */
 #define PICTURES 2u
 #define PICTURE_BYTES 0xA00000u
+#define PICTURE_PITCH 4352u /* the GPU only draws into lines that start at a multiple of 64 */
 #endif

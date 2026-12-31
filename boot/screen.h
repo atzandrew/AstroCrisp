@@ -82,6 +82,7 @@ static uint32_t display_send(uint64_t now, uint64_t hz) {
     }
     screen.done += (DISP(DSI_STATUS) & DSI_CMD_DONE) != 0;
     DISP(OVL0 + 0xF40) = (uint32_t)(screen.picture ? screen.picture : FB_PA);
+    DISP(OVL0 + 0x44) = screen.picture ? PICTURE_PITCH : PITCH;
     DISP(OVL0 + 0x2C) = !screen.dark;
     DISP(MUTEX_EN) = 0;
     DISP(MUTEX_EN) = 1;

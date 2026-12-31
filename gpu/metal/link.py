@@ -20,7 +20,7 @@ def undefined(files: list[Path]) -> set[str]:
 
 def main() -> None:
     objects = [ROOT / "build" / Path(o).relative_to("/w") for o in (link.OUT / "objects").read_text().split()]
-    objects = [o for o in objects if o.name not in ("gpu.o", "air.o")] + [OUT / "plugin.o", OUT / "backend.o"]
+    objects = [o for o in objects if o.name not in ("gpu.o", "air.o")] + [OUT / "plugin.o", OUT / "backend.o", OUT / "present.o"]
     wanted = undefined([OUT / "plugin.o"])
     foundation = build.SYSTEM.replace("Versions/A", "Versions/C").format("Foundation")
     more = {path: set(names.split()) for path, names in link.MORE.items() if "IOMobileFramebuffer" not in path}

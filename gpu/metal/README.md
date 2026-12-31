@@ -15,6 +15,7 @@ Little of it is ours:
 |---|---|
 | `compile.sh` | takes Malum's plug-in, applies the pull request, and compiles it |
 | `backend.c` | buffers and questions about the GPU, for `../../kext/astro_jobs.cpp` |
+| `present.c` | draws the desktop's pictures into the panel's memory with the GPU, turned by 90 degrees. **Not yet tried on the Astro** |
 | `link.py` | links and signs `build/metal/MalumMaliMetal` and writes its `Info.plist` |
 | `pack_recovery.sh` | Recovery with the plug-in, for the Astro |
 | `malum_programs.h`, `not_merged.h` | names and numbers that the pull request expects |

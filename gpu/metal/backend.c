@@ -5,11 +5,15 @@
  * - Settings and shortcuts of the V3D's render queue. Without them passes are neither merged nor split. */
 #include <stdbool.h>
 #include <string.h>
+#include <sys/mman.h>
 #include "malum_drm_internal.h"
 #include "mali_gallium_present.h"
 #include "mfcs.h"
 #include "mfws.h"
 #include "../v3d_jobs.h"
+#include "not_merged.h"
+
+#define DESKTOP_BYTES (2340u * 1080u * 4u) /* as macOS sees it */
 
 /* WebKit's quiet numbers (malum_request): refused, so the plug-in uses the plain ones */
 kern_return_t astro_call_scalar(io_connect_t conn, uint32_t method, const uint64_t *in, uint32_t in_count, uint64_t *out, uint32_t *out_count) {
@@ -25,6 +29,13 @@ kern_return_t astro_call_scalar(io_connect_t conn, uint32_t method, const uint64
         return malum_drm_call_scalar(conn, MALUM_MALI_BO_FREE, in, 1, NULL, NULL);
     case MALUM_SYNC_BUFFER:
         return malum_drm_bo_sync((uint32_t)in[0], 0, 0, MALUM_MALI_SYNC_CLEAN_FOR_GPU) ? kIOReturnIOError : KERN_SUCCESS;
+    case MALUM_FRAMEBUFFER_INFO: { /* generation, width, height, bytes a line and in all, HDR */
+        const uint64_t info[6] = {1, 2340, 1080, 2340 * 4, DESKTOP_BYTES, 0};
+        if (in[0] || !out || !out_count || *out_count < 6) return kIOReturnUnsupported;
+        memcpy(out, info, sizeof(info));
+        *out_count = 6;
+        return KERN_SUCCESS;
+    }
     case MALUM_QUERY_QUEUE:
         if (!out || !out_count || *out_count < MALUM_QUEUE_WORDS) return kIOReturnBadArgument;
         memset(out, 0, MALUM_QUEUE_WORDS * sizeof(*out));
@@ -42,14 +53,16 @@ kern_return_t astro_call_struct(io_connect_t conn, uint32_t method, const void *
     return KERN_SUCCESS;
 }
 
-/* The kernel shows WindowServer's surfaces by itself (kext/astro_display.cpp) */
-void mali_picture_commit(const struct mali_picture *p, void *texture, void *commit, const uint32_t *failed, const struct mali_show *with) {
-    (void)p, (void)failed;
-    with->release(texture);
-    with->release(commit);
+/* The plug-in shows the desktop only if it has the display's memory. present.c draws there with the GPU, so all it needs is an address: these
+ * pages are never used. */
+kern_return_t astro_map_memory(io_connect_t conn, uint32_t type, mach_port_t task, mach_vm_address_t *at, mach_vm_size_t *size, uint32_t options) {
+    if (type != MALUM_MALI_MAP_PLANE0) return IOConnectMapMemory64(conn, type, task, at, size, options);
+    void *const pages = mmap(NULL, DESKTOP_BYTES, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (pages == MAP_FAILED) return kIOReturnNoMemory;
+    *at = (uintptr_t)pages;
+    *size = DESKTOP_BYTES;
+    return KERN_SUCCESS;
 }
-int mali_swap_wait(uint32_t conn, struct mali_swap *swap, uint32_t timeout_us) { (void)conn, (void)swap, (void)timeout_us; return -1; }
-int mali_swap_show(uint32_t conn, struct mali_swap *swap, const struct mali_show *with) { (void)conn, (void)swap, (void)with; return -1; }
 
 static void (*g_before_flush)(void);
 static void flush(void) { if (g_before_flush) g_before_flush(); }

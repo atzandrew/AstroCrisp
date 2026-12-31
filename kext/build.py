@@ -16,7 +16,7 @@ import build_malum_kext  # noqa: E402
 import gen_vma2_kpi  # noqa: E402
 
 WORK, BUILD = pack.MALUM / "build/work", HERE.parent / "build/kext"
-SOURCES = ("astro_entry.cpp", "astro_net.cpp", "astro_display.cpp", "astro_gpu.cpp", "astro_jobs.cpp", "astro_service.cpp", "g610_vm.cpp", "g610_interrupts.cpp",
+SOURCES = ("astro_entry.cpp", "astro_net.cpp", "astro_display.cpp", "astro_gpu.cpp", "astro_jobs.cpp", "astro_service.cpp", "astro_vm.cpp", "g610_interrupts.cpp",
            "rk3588_mali_sync.cpp", "astro_iomfb.cpp", "astro_frames.cpp", "rk3588_eth_registry.cpp", "osmetaclass_lock.cpp", "kext_runtime.cpp")
 
 
@@ -40,6 +40,29 @@ NOTE_SUBMIT = """void note_submit(MfbUcState &st, const IOExternalMethodArgument
 }
 
 """
+
+CREATE_PICTURE = """constexpr uint32_t kPictureFlags = MALUM_MALI_BO_UNMAPPED | 1u << 4; // gpu/metal/present.c asks with it
+
+static IOReturn create_picture(uintptr_t owner, uint64_t n, uint64_t *out) noexcept {
+    char name[32]{};
+    kpi_proc_selfname(name, sizeof(name));
+    if (!g610::plane_rights(kpi_kauth_getuid(), name)) return kIOReturnNotPrivileged;
+    Bo b{};
+    uint64_t pa = 0;
+    b.cpu = rk3588_hdmi::picture_memory(n, pa);
+    if (!b.cpu) return kIOReturnBadArgument;
+    if (!reserve(owner, PICTURE_BYTES)) return kIOReturnNoMemory;
+    b.cache = kIOMapCopybackCache;
+    b.md = kpi_IOMemoryDescriptor_withPhysicalAddress(pa, PICTURE_BYTES, kIODirectionInOut);
+    b.wired = b.md && !kpi_IOGeneralMemoryDescriptor_prepare(b.md, kIODirectionInOut);
+    if (b.wired && install_buffer(owner, b, PICTURE_BYTES, MALUM_MALI_BO_UNMAPPED, out)) return kIOReturnSuccess;
+    drop(b);
+    ScopedIoLock guard(lock);
+    vm_release_bytes_locked(owner, PICTURE_BYTES);
+    return kIOReturnNoMemory;
+}
+
+IOReturn create_buffer("""
 
 SERVICE = {
     "rk3588_hdmi_iomfb.cpp": ("astro_iomfb.cpp", (
@@ -81,6 +104,18 @@ SERVICE = {
                                                    148500000,""", "2340, 1080, 60000, 60, 20, 10, 20, 8, 2, 158400000,", 1),
         ("kBankBytes = 8u << 20", "kBankBytes = 16u << 20", 1))),
     "../mali-g610/g610_service.cpp": ("astro_service.cpp", (('"Arm Mali-G610"', '"Arm Mali-G57"', 1),)),
+    # The GPU draws into the panel's two pictures. They become buffers like any other, for WindowServer only, and stay mapped
+    "../mali-g610/g610_vm.cpp": ("astro_vm.cpp", (
+        ('#include "platform_helpers.hpp"\n', '#include "platform_helpers.hpp"\n#include "g610_client.hpp"\n#include "../../boot/picture.h"\n\nnamespace malum::rk3588_hdmi {\nuint8_t *picture_memory(uint64_t n, uint64_t &pa) noexcept;\n}\n', 1),
+        ("IOReturn create_buffer(", CREATE_PICTURE, 1),
+        ("    if (!arg || (flags & ~MALUM_MALI_BO_VALID_FLAGS)) return kIOReturnBadArgument;\n", "    if (!imported && flags == kPictureFlags) return create_picture(owner, arg, out);\n    if (!arg || (flags & ~MALUM_MALI_BO_VALID_FLAGS)) return kIOReturnBadArgument;\n", 1),
+        ("if (back.bytes <= (8u << 20) && v.tree.map(back_va, back.phys, back.bytes, true, false, true)) {\n            v.publish();\n            g610::changed(owner);\n", "if (back.bytes) {\n", 1),
+        ("""        v.tree.remove(back_va, v.back.bytes);
+        // On failure only confirmed eviction at close may return the bank.
+        if (!revoke_client(owner)) return kIOReturnIOError;
+""", "", 1),
+        # Frames that come after this one may be on the GPU already
+        ("seq && seq == v.sequence && seq > v.acquired_at && !v.picture_lost", "seq && !v.picture_lost", 1))),
     "rk3588_iomfb.hpp": ("rk3588_iomfb.hpp", ()),
     "rk3588_pointer.hpp": ("rk3588_pointer.hpp", (
         ("    uint32_t stride = 0;\n    Rect from{}, to{};\n", "    uint32_t stride = 0; // in words\n    bool half = false; // two words a pixel, half_colour.hpp\n    Rect from{}, to{};\n", 1),

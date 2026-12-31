@@ -84,19 +84,6 @@ IOReturn destroy_tiler_heap(uintptr_t, uint32_t) noexcept {
 void vm_destroy_owner_heaps_locked(uintptr_t, DeviceDone) noexcept {}
 } // namespace malum::rk3588_mali
 
-/* Drawing straight into the display's memory: not here yet. Pictures go through swaps, which copy them. */
-namespace malum::rk3588_hdmi {
-IOReturn reserve_back(uint64_t, BackBuffer &) noexcept {
-    return kIOReturnUnsupported;
-}
-IOReturn release_back(uint64_t, bool) noexcept {
-    return kIOReturnUnsupported;
-}
-IOReturn wait_swap(uint64_t, uint32_t, uint64_t *) noexcept {
-    return kIOReturnUnsupported;
-}
-} // namespace malum::rk3588_hdmi
-
 namespace astro {
 
 /* After gpu::start(), with no address space in use */
