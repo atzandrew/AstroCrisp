@@ -16,10 +16,12 @@ import build_malum_kext  # noqa: E402
 import gen_vma2_kpi  # noqa: E402
 
 WORK, BUILD = pack.MALUM / "build/work", HERE.parent / "build/kext"
-SOURCES = ("astro_entry.cpp", "astro_net.cpp", "astro_display.cpp", "astro_gpu.cpp", "astro_iomfb.cpp", "astro_frames.cpp", "rk3588_eth_registry.cpp", "osmetaclass_lock.cpp", "kext_runtime.cpp")
+SOURCES = ("astro_entry.cpp", "astro_net.cpp", "astro_display.cpp", "astro_gpu.cpp", "astro_jobs.cpp", "astro_service.cpp", "g610_vm.cpp", "g610_interrupts.cpp",
+           "rk3588_mali_sync.cpp", "astro_iomfb.cpp", "astro_frames.cpp", "rk3588_eth_registry.cpp", "osmetaclass_lock.cpp", "kext_runtime.cpp")
 
 
-# What macOS sees of the display is Malum's service for the RK3588's HDMI output. These copies are for the Astro's panel.
+# What macOS sees of the display is Malum's service for the RK3588's HDMI output, and of the GPU the one for the Mali-G610.
+# These copies are for the Astro's panel and its Mali-G57.
 SERVICE = {
     "rk3588_hdmi_iomfb.cpp": ("astro_iomfb.cpp", (
         ("MalumRk3588MobileFramebuffer", "AstroMobileFramebuffer", 3),
@@ -47,6 +49,7 @@ SERVICE = {
                                                    5,
                                                    148500000,""", "2340, 1080, 60000, 60, 20, 10, 20, 8, 2, 158400000,", 1),
         ("kBankBytes = 8u << 20", "kBankBytes = 16u << 20", 1))),
+    "../mali-g610/g610_service.cpp": ("astro_service.cpp", (('"Arm Mali-G610"', '"Arm Mali-G57"', 1),)),
     "rk3588_iomfb.hpp": ("rk3588_iomfb.hpp", ()),
     "rk3588_pointer.hpp": ("rk3588_pointer.hpp", ()),
     "rk3588_scanout.hpp": ("rk3588_scanout.hpp", ()),

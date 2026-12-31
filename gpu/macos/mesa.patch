@@ -1,0 +1,60 @@
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -8,10 +8,7 @@
+   'pan_kmod.c',
+   'panthor_kmod.c',
+ ]
+-# Legacy pre-CSF panfrost_kmod.c uses Linux eventfd; RK3588 Mali-G610 uses Panthor CSF.
+-if host_machine.system() != 'darwin'
+-  libpankmod_lib_code += 'panfrost_kmod.c'
+-endif
++libpankmod_lib_code += 'panfrost_kmod.c'
+ 
+ if with_panfrost_vdrm
+   libpankmod_lib_inc += [inc_virtio_gpu, inc_virtio_vdrm, include_directories('virtio')]
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -494,7 +494,11 @@
+ 
+         p_atomic_inc(&bo->refcnt);
+     } else {
++#ifdef __APPLE__
++        size_t size = malum_drm_surface_size(handle);
++#else
+         size_t size = lseek(fd, 0, SEEK_END);
++#endif
+         if (size == 0 || size == (size_t)-1) {
+             mesa_loge("invalid dmabuf size");
+             goto err_close_handle;
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -12,16 +12,6 @@
+ #include "pan_kmod.h"
+ #include "pan_kmod_backend.h"
+ 
+-#ifdef __APPLE__
+-#include <errno.h>
+-#include "panfrost_kmod.h"
+-int
+-panfrost_kmod_submit(UNUSED struct pan_kmod_dev *dev, UNUSED struct drm_panfrost_submit *args)
+-{
+-   errno = ENOSYS;
+-   return -1;
+-}
+-#endif
+ extern const struct pan_kmod_ops panfrost_kmod_ops;
+ extern const struct pan_kmod_ops panthor_kmod_ops;
+ #ifdef HAVE_PANFROST_VDRM
+@@ -33,12 +23,10 @@
+    const char *name;
+    const struct pan_kmod_ops *ops;
+ } backends[] = {
+-#ifndef __APPLE__
+    {
+       "panfrost",
+       &panfrost_kmod_ops,
+    },
+-#endif
+    {
+       "panthor",
+       &panthor_kmod_ops,

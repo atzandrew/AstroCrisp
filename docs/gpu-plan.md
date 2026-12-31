@@ -62,20 +62,27 @@ to finish. That is one rectangle on an idle system, not a desktop.
 
 Not tried on the GPU: blurs, shadows, colour correction, noise, YCbCr, and all of QuartzCore's shaders.
 
-### 3. Write the job-manager core
+### 3. Write the kernel driver (done for programs, 2026-12-30)
 
-The part of the kernel driver that does not depend on macOS: page tables, job slots, interrupts, faults and
-resets. Test it on a computer against a model of the registers, as Malum does for the G610.
+[`kext/gpu_hw.hpp`](../kext/gpu_hw.hpp) has the registers and [`kext/gpu_jobs.hpp`](../kext/gpu_jobs.hpp) decides whose job runs.
+Neither needs macOS, and `kext/gpu_test.cpp` tests both against a model. `kext/astro_jobs.cpp` connects them to Malum's service,
+buffers and page tables for the G610, which are otherwise unchanged. It is on with `pack.py --extra-args astro_gpu=1`.
 
-**Started (2026-12-30).** [`kext/gpu_hw.hpp`](../kext/gpu_hw.hpp) starts the GPU and runs one job at a time, by looking at the
-registers and not with interrupts. Page tables and address spaces are Malum's for the G610, unchanged. `kext/gpu_test.cpp`
-is its test against a model.
+[gpu/macos](../gpu/macos/README.md) is the program that uses it. In macOS on the Astro:
 
-**In macOS on the Astro** ([`kext/astro_gpu.cpp`](../kext/astro_gpu.cpp), `pack.py --extra-args astro_gpu=1`) it starts in about
-0.1 ms, and a job writes a 64-bit value to RAM through our page tables. macOS reads the right value.
+| Test | Result |
+|---|---|
+| 1,000 jobs, on both slots | all right, 0.52 ms each on average with everything around them |
+| A job that writes where there is no memory | reported to its program, GPU reset, later jobs run |
+| The 15 drawings of step 2 | all right, no channel off by more than 1 |
+| Three programs at once, one with the failing job | all 30 drawings of the other two right |
+| One rectangle of the panel's size | 7.1 ms from start to finish. It was 1.3 ms under Debian; the cause is not known |
+| A moving picture on the panel, 7 things on it | 273 pictures in 15 s; 5.5 ms each until the GPU is done |
 
-Still to do: interrupts, faults and resets while in use, buffers and address spaces for programs, tiler heaps, and an
-interface like the one of Malum's driver.
+So about 18 pictures a second reach the panel, and the GPU is not what limits that. The display driver copies every picture
+(52 ms for the first one), which is the first thing to look at.
+
+Not tried: a job that never ends (only in the model), and programs that are killed in the middle of a job.
 
 ### 4. Record how the GPU is powered up
 
@@ -91,6 +98,4 @@ Interrupts, from Linux's device tree: SPI 365 (job), 364 (MMU), 363 (GPU), all l
 
 ## Later
 
-- The Metal plug-in has to be built on macOS with Xcode, on an Apple silicon Mac.
-- The kernel driver needs macOS running on the Astro with interrupts and memory mapping working, which is after
-  stage 4 of the [first boot plan](first-boot-plan.md).
+- The Metal plug-in: Malum builds it on a Mac with Xcode. What it stands on now builds on Linux, so the plug-in may, too.

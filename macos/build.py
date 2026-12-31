@@ -82,6 +82,15 @@ def sign(data: bytearray) -> bytes:
     return hashlib.sha256(data[directory:directory + length]).digest()[:20]
 
 
+def finish(program: Path) -> None:
+    data = bytearray(program.read_bytes())
+    to_arm64e(data)
+    cdhash = sign(data)
+    program.write_bytes(data)
+    program.with_name(program.name + ".cdhash").write_text(cdhash.hex() + "\n")
+    print(f"{program}: {len(data)} bytes, {cdhash.hex()}")
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     stubs = []
@@ -96,12 +105,7 @@ def main() -> None:
                         "-fno-stack-protector", "-mcpu=cortex-a76", "-c", source, "-o", objects], check=True)
         subprocess.run(["ld64.lld", "-arch", "arm64", "-platform_version", "macos", "27.0", "27.0", "-fixup_chains", "-adhoc_codesign",
                         "-o", program, objects, *stubs], check=True)
-        data = bytearray(program.read_bytes())
-        to_arm64e(data)
-        cdhash = sign(data)
-        program.write_bytes(data)
-        (OUT / f"{source.stem}.cdhash").write_text(cdhash.hex() + "\n")
-        print(f"{program}: {len(data)} bytes, {cdhash.hex()}")
+        finish(program)
 
 
 if __name__ == "__main__":

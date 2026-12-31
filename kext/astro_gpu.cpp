@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* The GPU, so far only a test at boot: start it and let it write one value to RAM. Its supply, clock and power domains are
+/* The GPU at boot: start it, let it write one value to RAM, and then offer it to programs (astro_jobs.cpp). Its supply, clock and power domains are
  * those that Linux has left on (boot/stage2.sh), and nothing here changes them. Only with astro_gpu=1 in the boot-args. */
 #include "astro_gpu.hpp"
 #include "gpu_hw.hpp"
@@ -60,9 +60,8 @@ bool start_gpu() noexcept {
     const bool good = r == gpu::Result::Ok && *to == kValue;
     klog("[ASTRO-GPU] job %s in %llu us: result %u, exception %x, value %llx\n", good ? "ok" : "FAILED", took, unsigned(r), job[0], uint64_t(*to));
     if (g610::Fault fault{}; spaces.fault(kSpace, fault)) klog("[ASTRO-GPU] page fault %x at %llx\n", fault.status, fault.va);
-    /* Until there is a driver, nothing may reach this memory */
-    (void)spaces.install(kSpace, 0u);
-    return good;
+    if (!spaces.install(kSpace, 0u) || !good) return false;
+    return offer_gpu(g_regs, features);
 }
 
 } // namespace astro

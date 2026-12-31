@@ -39,6 +39,7 @@ template <class Region, class Delay> Result start(Region &r, Features &f, Delay 
     r.wr32(0x30, 1u); /* soft reset */
     if (!wait(r, 0x20, kResetDone, delay_us)) return Result::NoReset;
     malum::g610::mask_all(r);
+    r.wr32(0xf00, 15u << 16); /* vertices of a group, as Linux has it for this GPU */
     for (uint32_t base : malum::g610::irq_base)
         r.wr32(base + malum::g610::clear, ~0u);
     r.wr32(0x304, 31u); /* no coherency with the CPU's caches */
@@ -63,23 +64,36 @@ inline void write_value_job(volatile uint32_t *job, uint64_t to, uint64_t value)
     job[13] = uint32_t(value >> 32);
 }
 
-/* Starts the chain at `head` and waits for its end by looking. After TimedOut, the GPU needs start() again. */
-template <class Region, class Delay>
-Result run(Region &r, uint32_t n, uint32_t space, uint64_t head, uint32_t limit_us, Delay delay_us) noexcept {
-    if (r.rd32(slot(n, 0x60))) return Result::Busy;
-    const uint32_t done = 1u << n, failed = 1u << (n + 16u);
-    r.wr32(0x1004, done | failed);
+/* Starts the chain at `head`. False if the slot still has one. */
+template <class Region> bool begin(Region &r, uint32_t n, uint32_t space, uint64_t head) noexcept {
+    if (r.rd32(slot(n, 0x60))) return false;
+    r.wr32(0x1004, 0x10001u << n);
     r.wr32(slot(n, 0x40), uint32_t(head));
     r.wr32(slot(n, 0x44), uint32_t(head >> 32));
     r.wr32(slot(n, 0x50), kCores);
     r.wr32(slot(n, 0x54), 0u);
     r.wr32(slot(n, 0x58), space | 3u << 8 | 3u << 12 | 8u << 16); /* clean and drop the caches before and after */
     r.wr32(slot(n, 0x60), kStart);
+    return true;
+}
+
+/* What has become of it. A job that reaches for a page that is not there waits for it for ever, so that counts as failed. */
+template <class Region> Result look(Region &r, uint32_t n, uint32_t space) noexcept {
+    const uint32_t raw = r.rd32(0x1000);
+    if (raw & 0x10000u << n) return Result::Failed;
+    if (raw & 1u << n) return Result::Ok;
+    if (r.rd32(0x2000) & 0x10001u << space || r.rd32(0x20) & malum::g610::faults) return Result::Failed;
+    return Result::Busy;
+}
+
+/* One job, and waits for its end by looking. After Failed and TimedOut, the GPU needs start() again. */
+template <class Region, class Delay>
+Result run(Region &r, uint32_t n, uint32_t space, uint64_t head, uint32_t limit_us, Delay delay_us) noexcept {
+    if (!begin(r, n, space, head)) return Result::Busy;
     for (uint32_t us = 0u; us < limit_us; us += 10u) {
-        const uint32_t raw = r.rd32(0x1000);
-        if (raw & (done | failed)) {
-            r.wr32(0x1004, raw & (done | failed));
-            return raw & failed ? Result::Failed : Result::Ok;
+        if (const auto now = look(r, n, space); now != Result::Busy) {
+            r.wr32(0x1004, 0x10001u << n);
+            return now;
         }
         delay_us(10);
     }

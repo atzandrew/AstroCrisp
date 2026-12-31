@@ -48,6 +48,9 @@ static px old(int x, int y) {
 }
 
 static void *air(const char *name, size_t *size) {
+#ifdef EMBEDDED_AIR
+    return EMBEDDED_AIR(name, size);
+#else
     char path[600];
     snprintf(path, sizeof(path), "%s/%s.air", folder, name);
     FILE *f = fopen(path, "rb");
@@ -57,6 +60,7 @@ static void *air(const char *name, size_t *size) {
     if (fread(p, 1, *size, f) != *size) exit(2);
     fclose(f);
     return p;
+#endif
 }
 
 struct rect { float x, y, w, h; };              /* in pixels */

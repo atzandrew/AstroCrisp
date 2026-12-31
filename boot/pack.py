@@ -74,10 +74,12 @@ class Machine:
     usb: int | None = None  # MTU3 in device mode, for the console
     usb_cycles: int = 0
     display: bool = False   # the panel and the keyboard; else the picture is only in memory
+    gpu: tuple[int, int, int, int] | None = None  # registers, interrupts
 
 
 MACHINES = {
-    "astro": Machine((0x0C00_0000, 0x1400_0000), (0x0C00_0000, 0x1_0000), (0x0C04_0000, 0x10_0000), 0x1000_7000, 0x1120_0000, display=True),
+    "astro": Machine((0x0C00_0000, 0x1400_0000), (0x0C00_0000, 0x1_0000), (0x0C04_0000, 0x10_0000), 0x1000_7000, 0x1120_0000, display=True,
+                     gpu=(0x1300_0000, 32 + 365, 32 + 364, 32 + 363)),
     # The watchdog is a page of RAM, which run_qemu.py reads.
     "qemu": Machine((0x0800_0000, 0x3800_0000), (0x0800_0000, 0x1_0000), (0x080A_0000, 0x10_0000), 0x7840_0000),
 }
@@ -222,6 +224,14 @@ def device_tree(stock: bytes, machine: Machine, trust_bytes: int, ramdisk_bytes:
     dt.children[display], dt.nodes[display] = [], {}
     dt.put(display, "name", b"disp0\0")
     dt.put(display, "device_type", b"display-subsystem\0")
+    if machine.gpu:  # for its interrupts: jobs, address spaces, the rest. All are level high
+        gpu = f"{io}/mali"
+        dt.children[io].append(gpu)
+        dt.children[gpu], dt.nodes[gpu] = [], {}
+        dt.put(gpu, "name", b"mali\0")
+        dt.put(gpu, "reg", struct.pack("<QQ", machine.gpu[0] - base, 0x4000))
+        dt.put(gpu, "interrupt-parent", dt.nodes[f"{io}/gic"]["AAPL,phandle"].value)
+        dt.put(gpu, "interrupts", b"".join(struct.pack("<II", n, 1) for n in machine.gpu[1:]))
     return dt.serialize()
 
 
