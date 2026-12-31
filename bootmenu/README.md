@@ -2,7 +2,9 @@
 
 A small Linux in `boot_a` that asks for Debian, macOS or a rescue shell, before any file system is mounted. Why this way: [boot-plan.md](../docs/boot-plan.md).
 
-**Works in QEMU. Not tried on the Astro, and nothing is flashed.**
+**Is in the Astro's `boot_a` since 2026-12-31** and works there: picture, keyboard, macOS chosen by key (its desktop about 40 seconds later), and Debian on its own.
+Not tried there: the volume and power keys, the rescue shell, and damaged or missing files. After a kexec from Debian (`try.py`) the panel stays dark, as the menu draws in the
+way the boot loader leaves the display.
 
 | Choice | What happens |
 |---|---|
@@ -21,7 +23,7 @@ and only a menu that still works feeds it.
 | `init`, `menu.c`, `macos.sh` | The RAM disk's first program, the menu, the way to macOS |
 | `build.py` | Makes the RAM disk, and an image for `boot_a` from one of astro-linux618's: same kernel, device tree and command line |
 | `install.sh` | On Debian: puts macOS's files into `/var/lib/astrocrisp` |
-| `try.py` | On Debian: loads the menu for kexec, to try it without flashing |
+| `try.py` | On Debian: loads the menu for kexec, to try it without flashing. `astro.menu=60` gives more seconds, `astro.choose=macos` chooses without a key |
 | `test.py`, `test_init` | Seven cases in QEMU, with the Astro's kernel and a real Debian for the Astro |
 
 ```sh

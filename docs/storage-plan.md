@@ -43,7 +43,9 @@ them, and Debian starts. `boot_a`, the start of `super` and `flashinfo` are as b
 
 **macOS starts from the Astro's own storage (2026-12-31)**, to the desktop, by kexec from Debian with `--from-ufs`. The installed system was copied into 58 and 59 through Debian and
 read back. 2,982 files (512 MiB in one) written there had the same checksums after a restart, and `fsck_apfs` finds nothing. Outside macOS's partitions all is as in the backup,
-but for the partition tables and `expdb`, where the boot loader keeps its log. Not tried on the board: recovery from faults, power loss while writing.
+but for the partition tables and `expdb`, where the boot loader keeps its log. The container was then grown to its partition (48 GiB) while macOS
+ran. `diskutil apfs resizeContainer` cannot do that when the partition is already larger, as it adds the difference to the partition's size; `APFSContainerResize(name, bytes)`
+in APFS.framework, which it uses itself, can. Not tried on the board: recovery from faults, power loss while writing.
 
 ## What keeps the rest of the storage safe
 

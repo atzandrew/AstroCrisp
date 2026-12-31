@@ -93,7 +93,7 @@ int main(int argc, char **argv) {
                 counting = 0;
                 shown = -2;
                 close(open("/tmp/console-wake", O_WRONLY | O_CREAT, 0600));
-                if (dark) continue;
+                if (dark && does < 0) continue; /* a letter or number says what it wants, even unseen */
                 if (does == -2) at = (at + COUNT - 1) % COUNT;
                 if (does == -3) at = (at + 1) % COUNT;
                 if (does == -4) chosen = at;

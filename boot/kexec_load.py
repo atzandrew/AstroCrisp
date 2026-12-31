@@ -60,7 +60,32 @@ def without(area: tuple, others: list) -> list:
     return left
 
 
-def check_pieces(pieces: list, iomem: str, memblock: str, log: str) -> None:
+def device_tree(memblock: str, size: int, named: list) -> list:
+    """Linux's own device tree, which ends with Linux. A Linux that was itself started by kexec has it at the top of the memory and not where
+    the boot loader puts it, and no list has it by name. But it is the only area as long as the tree to the byte: the firmware's are whole pages."""
+    if size <= 0 or size % 4096 == 0:
+        return []
+    found = [(int(a, 16), int(b, 16) + 1) for a, b in re.findall(r"^ *\d+: 0x([0-9a-f]+)\.\.0x([0-9a-f]+) +\d+ NONE$", memblock, re.M)]
+    found = [(a, b) for a, b in found if b - a == size and a % 4096 == 0 and not any(a < y and x < b for x, y, _ in named)]
+    return [(a, (b + 4095) & -4096) for a, b in found] if len(found) == 1 else []
+
+
+def kernel(iomem: str) -> list:
+    """Linux itself, from its code to its data. What was between them ran only at the start: /proc/iomem has it as reserved"""
+    code, data = (re.search(rf"^ *([0-9a-f]+)-([0-9a-f]+) : Kernel {part}$", iomem, re.M) for part in ("code", "data"))
+    return [(int(code[1], 16), int(data[2], 16) + 1)] if code and data and int(code[2], 16) < int(data[1], 16) < int(code[1], 16) + (128 << 20) else []
+
+
+def ram_disk() -> list:
+    """Linux's RAM disk, where Linux was told that it is. Its memory is free again since the start, but /proc/iomem still has it as reserved"""
+    try:
+        a, b = (int.from_bytes(open(f"/proc/device-tree/chosen/linux,initrd-{end}", "rb").read(), "big") for end in ("start", "end"))
+    except OSError:
+        return []
+    return [(a & -4096, (b + 4095) & -4096)] if a < b else []
+
+
+def check_pieces(pieces: list, iomem: str, memblock: str, log: str, tree_size: int = 0, disk: list = []) -> None:
     """Refuses unless all of the pieces is Linux's ordinary memory, with nothing in it that is kept for the firmware or another
     processor. Linux chooses some of those places anew at each start, so they can move into a piece.
 
@@ -79,6 +104,7 @@ def check_pieces(pieces: list, iomem: str, memblock: str, log: str) -> None:
         raise SystemExit("no list of Linux's own memory in /sys/kernel/debug/memblock/reserved: is debugfs mounted?")
     named = [(int(a, 16), int(b, 16) + 1, name) for a, b, name in
              re.findall(r"OF: reserved mem: 0x([0-9a-f]+)\.\.0x([0-9a-f]+) \(.*\) (?:no)?map \S+ (\S+)", log)]
+    own += device_tree(memblock, tree_size, named) + disk + kernel(iomem)
     wrong = []
     for piece in pieces:
         bad = [(a, b, "is not System RAM") for a, b in without(piece, ram)]
@@ -138,7 +164,7 @@ def main() -> None:
             log = subprocess.run(["dmesg"], capture_output=True, text=True, errors="replace").stdout
             if "Linux version" not in log:
                 raise SystemExit("the kernel's log does not go back to its start, so the firmware's areas are not known")
-        check_pieces(pieces, read("/proc/iomem"), read("/sys/kernel/debug/memblock/reserved"), log)
+        check_pieces(pieces, read("/proc/iomem"), read("/sys/kernel/debug/memblock/reserved"), log, os.path.getsize("/sys/firmware/fdt"), ram_disk())
     else:
         print("an older image without a list of its memory: not compared with Linux's map")
     load(IMAGE_AT, segments)

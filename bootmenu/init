@@ -9,7 +9,7 @@ mkdir -p /proc /sys /dev /tmp
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
-say() { echo "bootmenu: $*" > /dev/kmsg; }
+say() { echo "bootmenu: $*" > /dev/kmsg; echo "bootmenu: $*" > /dev/pmsg0; } 2>/dev/null # pmsg0: for Debian after a reset
 
 # From here on the board restarts by itself, unless the menu or macos.sh is well and says so on descriptor 3
 WDT=/dev/watchdog0
@@ -29,11 +29,13 @@ debian() {
 /bin/astro-disp black > /tmp/menu-panel.txt 2>&1 && { /bin/astro-console 60 & }
 dmesg -n 1 # the kernel's messages would run through the menu
 
-seconds=5
+seconds=$(sed -n 's/.*astro\.menu=\([1-9][0-9]*\).*/\1/p' /proc/cmdline) # for try.py
+: "${seconds:=5}"
 note=
+first=$(sed -n 's/.*astro\.choose=\([a-z]*\).*/\1/p' /proc/cmdline) # for try.py: once, without the menu
 while true; do
 	rm -f /tmp/choice
-	/bin/menu $seconds "$note"
+	if [ -n "$first" ]; then echo "$first" > /tmp/choice; first=; else /bin/menu $seconds "$note"; fi
 	choice=$(cat /tmp/choice 2>/dev/null)
 	say "chosen: ${choice:-nothing}"
 	case "$choice" in

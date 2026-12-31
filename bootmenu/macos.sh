@@ -10,7 +10,7 @@ NEEDED="macos.img stage2.sh kexec_load.py stop_dma.ko keep_display.ko"
 export PATH=/bin
 result=1
 
-say() { echo "$*" >> /tmp/macos.txt; echo "    $*" > /dev/tty0; echo "macos: $*" > /dev/kmsg; }
+say() { echo "$*" >> /tmp/macos.txt; echo "    $*" > /dev/tty0; echo "macos: $*" > /dev/kmsg; echo "macos: $*" > /dev/pmsg0; } 2>/dev/null
 feed() { printf . >&3; }
 fail() { [ $result = 1 ] && umount $R 2>/dev/null; say "macOS cannot start: $*"; exit $result; }
 # Runs a command and feeds the watchdog meanwhile, but not longer than SECONDS

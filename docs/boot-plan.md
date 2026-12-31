@@ -1,6 +1,6 @@
 # Choosing between Debian and macOS at power-on
 
-Written 2026-12-31. The user chose A, the small Linux menu. It is built and works in QEMU: [bootmenu/](../bootmenu/README.md). Nothing is flashed.
+Written 2026-12-31. The user chose A, the small Linux menu. It is in `boot_a` since then and works: [bootmenu/](../bootmenu/README.md).
 
 **Today** the Astro always starts Debian in full, and a script there replaces it with macOS by kexec. So Debian's drivers must first be talked out of the
 panel, the storage and DMA, and Debian's root file system is in use up to the last moment.

@@ -142,11 +142,11 @@ OF: reserved mem: 0x000000023ffff000..0x000000023fffffff (4 KiB) nomap non-reusa
 """
 
 
-def said(iomem=IOMEM, memblock=MEMBLOCK, log=LOG, pieces=OURS) -> str:
+def said(iomem=IOMEM, memblock=MEMBLOCK, log=LOG, pieces=OURS, tree=0, disk=[]) -> str:
     """What the refusal says, or nothing if it does not refuse."""
     try:
         with redirect_stdout(io.StringIO()):
-            check_pieces(pieces, iomem, memblock, log)
+            check_pieces(pieces, iomem, memblock, log, tree, disk)
     except SystemExit as error:
         return str(error)
     return ""
@@ -188,6 +188,25 @@ expect("mapped area placed by Linux for the device tree", said(log=moved(LOG, ("
        "0xf0000000-0xf0000fff belongs to reserve-memory-dram_r1_dummy_read")
 expect("one page over the end of a piece", said(pieces=[(0xC000_0000, 0xFD87_1000)]), "0xfd870000-0xfd870fff is not System RAM")
 expect("one piece over everything", said(pieces=[(0xC000_0000, MEM_END)]), "mblock-23-DPM-reserved", "mblock-12-PICACHU", "mblock-10-tee-reserved", "mblock-1-dramc-rk0")
+# Linux started by kexec, as for a try of the boot menu: its device tree is in a piece (seen on the Astro)
+TREE = 0x1C589
+MOVED = moved(IOMEM, (C0, C0 + "  c8f00000-c8f1cfff : reserved\n"), ("  4bc80000-4bc9cfff : reserved\n", ""))
+MOVED_BLOCK = moved(MEMBLOCK, ("0x000000004bc80000..0x000000004bc9c588", "0x00000000c8f00000..0x00000000c8f1c588"))
+NOT_FREE = "0xc8f00000-0xc8f1cfff is reserved, and not by Linux"
+expect("the device tree is in a piece", said(MOVED, MOVED_BLOCK, tree=TREE))
+expect("the same, size not known", said(MOVED, MOVED_BLOCK), NOT_FREE)
+expect("an area that is one byte longer than the tree", said(MOVED, MOVED_BLOCK, tree=TREE - 1), NOT_FREE)
+expect("an area of whole pages", said(MOVED, moved(MOVED_BLOCK, ("c8f1c588", "c8f1cfff")), tree=0x1D000), NOT_FREE)
+expect("two areas as long as the tree", said(MOVED, MOVED_BLOCK + " 41: 0x000000004bc80000..0x000000004bc9c588    0 NONE\n", tree=TREE), NOT_FREE)
+expect("an area as long as the tree, but with a name", said(MOVED, MOVED_BLOCK, moved(LOG, ("0x000000023fffe000..0x000000023fffefff", "0x00000000c8f00000..0x00000000c8f1c588")), tree=TREE), "belongs to")
+DISK = moved(IOMEM, (C0, C0 + "  c8e20000-c8efdfff : reserved\n"))
+DISK_BLOCK = MEMBLOCK + " 41: 0x00000000c8e20000..0x00000000c8efdfff    0 NONE\n"
+expect("Linux's RAM disk is in a piece", said(DISK, DISK_BLOCK, disk=[(0xC8E20000, 0xC8EFE000)]))
+expect("the same, but it is a page longer than the RAM disk", said(DISK, DISK_BLOCK, disk=[(0xC8E20000, 0xC8EFD000)]), "0xc8efd000-0xc8efdfff is reserved")
+CODE = moved(IOMEM, (C0, C0 + "  c8100000-ca35ffff : Kernel code\n  ca360000-ca6cffff : reserved\n  ca6d0000-cae1ffff : Kernel data\n  cae20000-cae20fff : reserved\n"),
+             ("  40080000-422dffff : Kernel code\n", ""), ("  42650000-42d9ffff : Kernel data\n", ""))
+expect("Linux itself is in a piece, and something right behind it", said(CODE), "\n  0xcae20000-0xcae20fff is reserved")
+expect("only Linux itself", said(moved(CODE, ("  cae20000-cae20fff : reserved\n", ""))))
 expect("not root", said("00000000-00000000 : System RAM\n  00000000-00000000 : reserved\n"), "as root")
 expect("no debugfs", said(memblock=""), "debugfs")
 
