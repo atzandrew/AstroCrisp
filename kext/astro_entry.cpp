@@ -4,6 +4,8 @@
 #include "astro_display.hpp"
 #include "astro_gpu.hpp"
 #include "astro_net.hpp"
+#include "astro_touch.hpp"
+#include "nvram_controller.hpp"
 #include "trap_census.hpp"
 #include "vma2_kpi.hpp"
 
@@ -20,6 +22,8 @@ extern "C" int malum_pi5_before_find_bsd_root(char *name, unsigned int name_size
     (void)astro::start_network(); /* all say themselves what is wrong */
     (void)astro::start_display();
     (void)astro::start_gpu();
+    (void)astro::start_touch();
+    (void)malum::nvram::register_controller(); /* mobileactivationd ends without it; in memory only */
     return kpi_IOFindBSDRoot(name, name_size, device, flags);
 }
 

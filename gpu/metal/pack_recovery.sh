@@ -4,7 +4,7 @@
 # Recovery has mounted its data volume: just before that, its start script takes away every RAM disk.
 cd "$(dirname "$0")/../.." || exit 1
 E=/System/Library/Extensions
-python3 boot/pack.py --machine ${1:-astro} --cores 0,4,5,6,7 --recovery --quiet --extra-args 'astro_gpu=1 bs_data_size=1024 fips_mode=0x40 launchd_log_serial=0' --program build/metal/MalumMaliMetal --feed-seconds 900 \
+python3 boot/pack.py --machine ${1:-astro} --cores 0,4,5,6,7 --recovery --quiet --extra-args 'astro_gpu=1 astro_touch=1 bs_data_size=1024 fips_mode=0x40 launchd_log_serial=0' --program build/metal/MalumMaliMetal --feed-seconds 900 \
  --script "E=$E; C=\$E/MalumMaliMetal.bundle/Contents" \
  --script 'k() { echo "<key>$1</key><string>$2</string>"; }' \
  --script "l() { echo '<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>'; k CFBundleExecutable MalumMaliMetal; }" \

@@ -16,7 +16,7 @@ import build_malum_kext  # noqa: E402
 import gen_vma2_kpi  # noqa: E402
 
 WORK, BUILD = pack.MALUM / "build/work", HERE.parent / "build/kext"
-SOURCES = ("astro_entry.cpp", "astro_net.cpp", "astro_display.cpp", "astro_gpu.cpp", "astro_jobs.cpp", "astro_service.cpp", "astro_vm.cpp", "g610_interrupts.cpp",
+SOURCES = ("astro_entry.cpp", "astro_net.cpp", "astro_display.cpp", "astro_gpu.cpp", "astro_jobs.cpp", "astro_touch.cpp", "nvram_controller.cpp", "nvram_persist.cpp", "nvram_store.cpp", "astro_service.cpp", "astro_vm.cpp", "g610_interrupts.cpp",
            "rk3588_mali_sync.cpp", "astro_iomfb.cpp", "astro_frames.cpp", "rk3588_eth_registry.cpp", "osmetaclass_lock.cpp", "kext_runtime.cpp")
 
 

@@ -196,8 +196,9 @@ def device_tree(stock: bytes, machine: Machine, trust_bytes: int, ramdisk_bytes:
     for node, name in (("defaults", "has-xart"), ("defaults", "force-sep-nonce"), ("filesystems-props", "isc_size")):
         dt.nodes.get(f"/device-tree/{node}", {}).pop(name, None)
     bank = 0x4000
-    dt.put(chosen, "nvram-proxy-data",
-           empty_bank(NVRAMBootSpec(format="chrp-v2", bank_size=bank, bank_count=1, common_end=0x2000)))
+    variables = empty_bank(NVRAMBootSpec(format="chrp-v2", bank_size=bank, bank_count=1, common_end=0x2000))
+    dt.put(chosen, "nvram-proxy-data", variables)
+    dt.put(chosen, "malum-nvram-bank", variables)  # for Malum's nvram_controller.cpp: macOS removes the other one
     for name, value in (("nvram-bank-size", bank), ("nvram-bank-count", 1), ("nvram-current-bank", 0), ("nvram-total-size", bank)):
         dt.put(chosen, name, struct.pack("<I", value))
     dt.set("/device-tree/memory", "reg", struct.pack("<QQ", PHYS_BASE, MEM_SIZE))
