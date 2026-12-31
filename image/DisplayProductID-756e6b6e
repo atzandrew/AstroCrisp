@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
 	<key>DisplayProductID</key>
-	<integer>21319</integer>
+	<integer>1970170734</integer>
 	<key>DisplayProductName</key>
 	<string>Astro Slide</string>
 	<key>DisplayVendorID</key>
-	<integer>16723</integer>
+	<integer>1552</integer>
 	<key>scale-resolutions</key>
 	<array>
 		<data>
@@ -17,5 +17,9 @@
 		AAAGGAAAAtAAAAAB
 		</data>
 	</array>
+	<key>default-resolution</key>
+	<data>
+	AAAEkgAAAhwAAAAB
+	</data>
 </dict>
 </plist>

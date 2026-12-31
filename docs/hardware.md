@@ -46,7 +46,9 @@ port uses. "Notes" are the documents in astro-linux618.
 | `0x70000000` | Console framebuffer of the Astro's initramfs |
 | `0x78000000`-`0x7dd7ffff` | Free |
 | `0x7dd80000`-`0x7fafffff` | LK's framebuffer |
-| `0x7fb00000`-`0xffffffff` | Many holes: MCUPM, SSPM, secure memory, modem, TEE |
+| `0x7fb00000`-`0xbfffffff` | Many holes: MCUPM, SSPM, modem |
+| `0xc0000000`-`0xfd86ffff` | Free. Linux's CMA area is in it, from `0xe9800000` |
+| `0xfd870000`-`0xffffffff` | Holes: TEE and others |
 | `0x100000000`-`0x13fffefff` | Free |
 | `0x13ffff000`-`0x13fffffff` | Reserved by the DRAM controller |
 | `0x140000000`-`0x23fffdfff` | Free: the largest block without a hole |

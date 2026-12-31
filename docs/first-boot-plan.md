@@ -38,7 +38,7 @@ the Astro's RAM. That is enough for a shell and will be tight for a desktop.
 | Copy of the Linux device tree, for our drivers | `0x78200000` |
 | RAM in place of devices: the hypervisor's description, serial port, clock | `0x7c000000` |
 | Text for the panel | `0x70000000` |
-| macOS's two pictures for the panel | `0x71000000` |
+| macOS's three pictures for the panel | `0x71000000` |
 | Log | `0x4d09f000` (pstore console zone) |
 | macOS memory | `0x140f04000` to `0x23fffc000`, 4080 MiB |
 | - trust cache | `0x140f04000` |
@@ -233,14 +233,16 @@ USB host mode waits, because the port cannot be a host and carry the console and
    with Malum's service for the RK3588. A test program (`macos/picture.c`) showed 663 pictures in 20 s through Apple's own
    library, without an error. The CPU copies and turns each picture. The first one took 34 ms, so 33 a second is about the
    limit until the GPU draws them. The panel link needs 16 ms.
-   `IOMobileFramebufferGetMainDisplay` finds it: that needs a `display-subsystem` node in the device tree. The display is an
-   external one for macOS, with a size in centimetres (`DisplayAttributes`): macOS never reads the size of a built-in one, takes it
-   for 0 mm, and Control Center then counts display modes in an endless loop and fills the memory.
+   `IOMobileFramebufferGetMainDisplay` finds it: that needs a `display-subsystem` node in the device tree. The display is a
+   built-in one for macOS. Its size does not come from `DisplayAttributes`, which macOS only reads for external displays, but from the
+   framebuffer's call 29, `GetDisplayArea`: two floats in inches, for the panel as it is built, upright. Without a believable answer
+   Control Center counts display modes in an endless loop and fills the memory.
    **It is a Retina display:** macOS draws 2340 x 1080 pixels and everything is as large as on a screen of 1170 x 540. System Settings
    offers other sizes, also 1560 x 720 drawn with 3120 x 1440 pixels, and the GPU fits those to the panel. What macOS needs for it, all
-   seen on the Astro: a believable size in centimetres (with the panel's own 15 x 7 it assumes 72 dots an inch and no Retina; 28 x 13 works),
-   `IOMFBMaxSrcPixels` and `IOMFBScalingLimits`, and for sizes with more pixels than the panel a file in `/Library/Displays`
-   (`image/DisplayProductID-5347`). An entry there has 12 bytes. One of 16 bytes is skipped if its last number is above 7, as in the usual
+   seen on the Astro: the entry
+   `default-resolution` in a file in `/Library/Displays` (WindowServer takes every panel of 6.5 inches or less in width for one with 72 dots an
+   inch, and then chooses no Retina by itself; the entry names the size in points, 1170 x 540), `IOMFBMaxSrcPixels` and `IOMFBScalingLimits`, and for sizes with more pixels than the panel the entries `scale-resolutions` in the same file
+   (`image/DisplayProductID-756e6b6e`; for a built-in display of a machine that macOS does not know, it looks for maker 610 and this model, "unkn"). An entry there has 12 bytes. One of 16 bytes is skipped if its last number is above 7, as in the usual
    recipes for Intel Macs. Still open: the pointer
    has no layer of its own, and there is no signal from the panel for the right moment.
 5. **Keyboard and touch.** **The keyboard types into the console (2026-12-30):** the EL2 stub reads the AW9523 on i2c8
@@ -269,8 +271,8 @@ Nothing is written to the Astro's own storage.
 3. `boot/pack.py --machine astro --cores 0,4,5,6,7 --installed IMAGE --program build/metal/MalumMaliMetal` makes the kernel's image, and
    `boot/stage2.sh` starts it, without a RAM disk.
 
-Once, for the size of 1560 x 720: copy `image/DisplayProductID-5347` to
-`/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-4153/` on the installed macOS, and restart it.
+Once, for Retina by default and the size of 1560 x 720: copy `image/DisplayProductID-756e6b6e` to
+`/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/` on the installed macOS, and restart it.
 
 The disk is Malum's network disk driver as it is, on our own Ethernet rings (`kext/astro_net.cpp`).
 

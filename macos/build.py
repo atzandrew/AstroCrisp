@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 OUT = HERE.parent / "build/macos"
 SYSTEM = "/System/Library/Frameworks/{0}.framework/Versions/A/{0}"
 LIBRARIES = {
-    "/usr/lib/libSystem.B.dylib": "_printf _atoi _clock_gettime_nsec_np _sleep _mach_task_self_ _memset _memcpy dyld_stub_binder",
+    "/usr/lib/libSystem.B.dylib": "_printf _atoi _clock_gettime_nsec_np _sleep _mach_task_self_ _memset _memcpy _open _pread _valloc _pthread_create _pthread_join dyld_stub_binder",
     SYSTEM.format("CoreFoundation"): "_CFDictionaryCreateMutable _CFNumberCreate _CFDictionarySetValue _kCFTypeDictionaryKeyCallBacks _kCFTypeDictionaryValueCallBacks",
     SYSTEM.format("IOKit"): "_IOServiceMatching _IOServiceGetMatchingService",
     SYSTEM.format("IOSurface"): "_IOSurfaceCreate _IOSurfaceLock _IOSurfaceUnlock _IOSurfaceGetBaseAddress _IOSurfaceGetBytesPerRow _kIOSurfaceWidth _kIOSurfaceHeight _kIOSurfaceBytesPerElement _kIOSurfacePixelFormat",
