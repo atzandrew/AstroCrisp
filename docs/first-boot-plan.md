@@ -220,6 +220,7 @@ USB host mode waits, because the port cannot be a host and carry the console and
      Astro does 38 and 42 over the same cable. 200 MiB sent through macOS and back came back whole. Each slot of the rings has a descriptor of
      the controller's own queues ("QMU"), and the stub only hands them over. macOS still polls, without a sleep while frames move. Under full
      load macOS's output ring fills up now and then (1634 of 327177 frames), and TCP sends those again. Interrupts are for later.
+     After the cable was out for 7 seconds, the network came back by itself, at the same speed.
 2. **USB host.** The controller is a standard xHCI one (Linux uses `xhci-mtk`), and macOS's kernel has Apple's xHCI
    driver, hubs, keyboards, storage and network adapters (CDC ECM and NCM, ASIX). Malum has already attached that driver to
    a controller that is not a real PCI device, on the Pi 5 (its `docs/APPLE-USB-STACK.md`). We need the glue for MediaTek's
