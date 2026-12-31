@@ -30,10 +30,11 @@ STOP = 'insmod "$here/stop_dma.ko" ||'
 # name: (what is wrong with macOS's files, keys as (after this text, key), texts that must come in this order, texts that must not come, RAM)
 CASES = {
     "nothing": (None, (), ("Debian starts in", "chosen: debian", "booting Debian", "running in system mode"), ("chosen: macos",), "2G"),
-    "rescue": (None, (("Debian starts in", "3"),), ("chosen: rescue", "staying in the rescue initramfs"), ("booting Debian",), "2G"),
-    "keys": (None, (("Debian starts in", "down"), ("Debian starts in", "down"), ("Debian starts in", "down"), ("Debian starts in", "ret")), ("chosen: debian",), ("chosen: macos",), "2G"),
+    "rescue": (None, (("Debian starts in", "4"),), ("chosen: rescue", "staying in the rescue initramfs"), ("booting Debian",), "2G"),
+    "keys": (None, (("Debian starts in", "down"), ("Debian starts in", "down"), ("Debian starts in", "down"), ("Debian starts in", "down"), ("Debian starts in", "ret")), ("chosen: debian",), ("chosen: macos",), "2G"),
     "damaged": ("damaged", (("Debian starts in", "m"),), ("chosen: macos", "a file is damaged: macos.img: FAILED", "SCREEN", "Debian starts in", "chosen: debian", "booting Debian", "running in system mode"), ("files are good",), "2G"),
     "missing": ("missing", (("Debian starts in", "m"),), ("chosen: macos", "it is not installed", "SCREEN", "Debian starts in", "chosen: debian"), ("files are good",), "2G"),
+    "test": ("only test", (("Debian starts in", "t"),), ("chosen: test", "files are good", "hardware is set up", "starting macOS"), ("cannot start",), "8G"),
     "again": ("again", (("Debian starts in", "m"),), ("chosen: macos", "starting macOS", "Booting Linux on physical CPU", "SCREEN", "Debian starts in", "chosen: debian"), ("cannot start",), "2G"),
     "macos": (None, (("Debian starts in", "down"), ("Debian starts in", "ret")), ("chosen: macos", "files are good", "hardware is set up", "starting macOS"), ("cannot start",), "8G"),
 }
@@ -52,16 +53,17 @@ def make_disk(rootfs: Path, to: Path, wrong: str | None) -> None:
         if wrong == "again":  # in stage2.sh's place: the menu itself, by try.py
             files |= {"stage2.sh": b'set -e\ncd "$(dirname "$0")"\npython3 try.py kernel ramdisk.gz\nexec python3 kexec_load.py --go\n',
                       "try.py": HERE / "try.py", "kernel": BUILD / "kernel", "ramdisk.gz": WORK / "ramdisk.gz"}
-        sums, commands = "", "mkdir /var/lib/astrocrisp\n"
+        folder = "/var/lib/astrocrisp" + ("-test" if wrong == "only test" else "")
+        sums, commands = "", f"mkdir {folder}\n"
         for name, content in files.items():
             path = content
             if isinstance(content, bytes):
                 path = to.with_suffix("." + name)
                 path.write_bytes(content)
             sums += f"{hashlib.sha256(b'other' if wrong == 'damaged' and name == 'macos.img' else path.read_bytes()).hexdigest()}  {name}\n"
-            commands += f"write {path} /var/lib/astrocrisp/{name}\n"
+            commands += f"write {path} {folder}/{name}\n"
         to.with_suffix(".sums").write_text(sums)
-        commands += f"write {to.with_suffix('.sums')} /var/lib/astrocrisp/SHA256SUMS\n"
+        commands += f"write {to.with_suffix('.sums')} {folder}/SHA256SUMS\n"
         said = subprocess.run(["/usr/sbin/debugfs", "-w", "-f", "-", root], input=commands, text=True, capture_output=True)
         if "No space" in said.stderr or "rror" in said.stderr:
             raise SystemExit(said.stderr)

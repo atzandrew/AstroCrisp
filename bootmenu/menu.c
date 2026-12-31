@@ -11,6 +11,7 @@
 static const struct { const char *name, *title, *about; int letter; } entries[] = {
     {"debian", "Debian", "the system on the built-in storage", KEY_D},
     {"macos", "macOS", "AstroCrisp", KEY_M},
+    {"test", "macOS test", "another kernel, its disk over USB from the computer", KEY_T},
     {"rescue", "Rescue shell", "a small Linux; shell over USB: telnet 10.15.21.1", KEY_R},
 };
 #define COUNT ((int)(sizeof(entries) / sizeof(entries[0])))
@@ -105,7 +106,7 @@ int main(int argc, char **argv) {
             }
         }
     }
-    draw(chosen, -1, chosen == 1 ? "macOS is being prepared ..." : "");
+    draw(chosen, -1, chosen == 1 || chosen == 2 ? "macOS is being prepared ..." : "");
     int file = open("/tmp/choice", O_WRONLY | O_CREAT | O_TRUNC, 0600);
     write(file, entries[chosen].name, strlen(entries[chosen].name));
     close(file);

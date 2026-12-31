@@ -1,11 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# On the Astro's Debian, as root: install.sh FOLDER. Puts macOS where the boot menu looks for it. FOLDER has macos.img (from boot/pack.py), stage2.sh,
+# On the Astro's Debian, as root: install.sh FOLDER [test]. Puts macOS where the boot menu looks for it, with `test` for
+# its entry "macOS test". FOLDER has macos.img (from boot/pack.py), stage2.sh,
 # kexec_load.py, stop_dma.ko and keep_display.ko, and may have macos.disk (the RAM disk), keep_ufs.ko, KEEP_UFS and NO_WIFI (both empty files).
 # The old files stay until all of the new ones are written, so there has to be room for both.
 set -eu
 from=$1
-to=/var/lib/astrocrisp
+to=/var/lib/astrocrisp${2:+-$2}
+case "${2:-}" in "" | test) ;; *) echo "only: test"; exit 1 ;; esac
 for f in macos.img stage2.sh kexec_load.py stop_dma.ko keep_display.ko; do [ -f "$from/$f" ] || { echo "no $f in $from"; exit 1; }; done
 rm -rf "$to.new"
 mkdir -p "$to.new"

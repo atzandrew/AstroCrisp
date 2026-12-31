@@ -39,8 +39,9 @@ while true; do
 	choice=$(cat /tmp/choice 2>/dev/null)
 	say "chosen: ${choice:-nothing}"
 	case "$choice" in
-	macos)
-		/bin/macos.sh
+	macos | test)
+		[ "$choice" = test ] && from=/var/lib/astrocrisp-test || from=/var/lib/astrocrisp
+		/bin/macos.sh $from
 		result=$?
 		note=$(tail -n 1 /tmp/macos.txt 2>/dev/null | cut -c 1-300)
 		say "macOS did not start ($result): $note"
