@@ -1,0 +1,22 @@
+The second of two draws from the same vertex buffer and offset drew nothing. Mesa's cso (u_vbuf) leaves out buffers that it takes for bound,
+and they had been taken away without telling it. ../device-test checks it ("pass 2").
+--- a/mali_gallium_render.c
++++ b/mali_gallium_render.c
+@@ -541,7 +541,7 @@
+     if (p->fs_cso) mali_unbind_stage_resources(ctx, MESA_SHADER_FRAGMENT, &fs_bound);
+     cso_set_vertex_shader_handle(cso, NULL);
+     cso_set_fragment_shader_handle(cso, NULL);
+-    pipe->set_vertex_buffers(pipe, 0, NULL);
++    cso_set_vertex_buffers(cso, 0, NULL); /* not past cso: it leaves out buffers that it takes for bound */
+     for (unsigned i = 0u; i < vb_ref_count; ++i)
+         pipe_resource_reference(&vb_refs[i], NULL);
+     return true;
+@@ -552,7 +552,7 @@
+ fail_vb:
+     cso_set_vertex_shader_handle(cso, NULL);
+     cso_set_fragment_shader_handle(cso, NULL);
+-    pipe->set_vertex_buffers(pipe, 0, NULL);
++    cso_set_vertex_buffers(cso, 0, NULL);
+     for (unsigned i = 0u; i < vb_ref_count; ++i)
+         pipe_resource_reference(&vb_refs[i], NULL);
+     return false;

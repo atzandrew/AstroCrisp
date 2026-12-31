@@ -1,0 +1,32 @@
+Patch to Mesa 26.3.2 (MIT), for Panfrost: a fragment shader may read a colour attachment that its draw doesn't write (a colour mask of 0, or
+no output at all, as when it stores the result in an image). The tile was loaded from memory only for attachments that some draw writes, so
+such a shader read an empty tile. ../device-test checks it ("a target that is only read").
+--- a/src/gallium/drivers/panfrost/pan_helpers.c
++++ b/src/gallium/drivers/panfrost/pan_helpers.c
+@@ -236,6 +236,14 @@
+       if (blend->info[i].enabled && batch->key.cbufs[i].texture)
+          panfrost_draw_target(batch, PIPE_CLEAR_COLOR0 << i);
+    }
++
++   /* Framebuffer fetch reads colour buffers, also those that are not drawn to */
++   struct panfrost_compiled_shader *fs = ctx->prog[MESA_SHADER_FRAGMENT];
++   if (fs) {
++      u_foreach_bit(i, fs->info.fs.outputs_read >> FRAG_RESULT_DATA0)
++         if (i < batch->key.nr_cbufs)
++            batch->read |= PIPE_CLEAR_COLOR0 << i;
++   }
+ }
+ 
+ void
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -3265,7 +3265,8 @@
+    if (dirty & PAN_DIRTY_TLS_SIZE)
+       panfrost_batch_adjust_stack_size(batch);
+ 
+-   if (dirty & PAN_DIRTY_BLEND)
++   if ((dirty & PAN_DIRTY_BLEND) ||
++       (ctx->dirty_shader[MESA_SHADER_FRAGMENT] & PAN_DIRTY_STAGE_SHADER))
+       panfrost_set_batch_masks_blend(batch);
+ 
+    if (dirty & PAN_DIRTY_ZS)

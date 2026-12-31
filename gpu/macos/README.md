@@ -37,5 +37,5 @@ The program contains Apple's shader functions, so it stays out of the repo like 
 ## Limits
 
 - One job at a time on the whole GPU. It could run pixels and vertices side by side.
-- The tiler's memory (128 MB for each program) is there from the start, where Linux lets it grow.
+- The tiler's memory grows 2 MB at a time, up to 128 MB, when a job runs into a missing page, as with Linux (kext/astro_heap.cpp). A program can have one such heap.
 - After a failed job the GPU is reset. Only the program whose job failed notices.

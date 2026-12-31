@@ -277,11 +277,62 @@ static void speed(const struct test *t) { /* the whole panel, 60 times */
     printf("     full panel, %-15s %.2f ms a frame\n", t->name, ((z.tv_sec - a.tv_sec) * 1e3 + (z.tv_nsec - a.tv_nsec) / 1e6) / 60);
 }
 
+/* Each pixel of the target gets two triangles of its own, TIMES over, in one draw: about 200000 corners each time, and all of them are in
+ * the tiler's memory at once */
+static int triangles(uint32_t corners, struct mfrp_pipeline *p, int times, uint64_t *us, char *err, size_t n) {
+    struct mfrp_pass_desc pd = {.width = W, .height = H, .samples = 1, .layers = 1};
+    pd.color[0] = (struct mfrp_attachment){.pixel_format = BGRA8, .handle = target, .width = W, .height = H, .pitch = 4 * W, .load = 2, .store = 1, .clear = {.25, .5, .75, 1}};
+    struct mfrp_pass *pass = mfrp_pass_begin(&pd, err, n);
+    if (!pass) return 0;
+    const float matrix[16] = {2.f / W, 0, 0, 0, 0, -2.f / H, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1};
+    static const float args[8] = {0};
+    struct mfrp_draw_state s = {.pipeline = p, .viewport = {0, 0, W, H, 0, 1}, .depth_compare = 7};
+    s.vs.buffers[0] = (struct mfcs_buffer){.handle = corners, .size = W * H * 6 * 28};
+    s.vs.buffers[1].bytes = matrix, s.vs.buffers[1].bytes_len = sizeof(matrix);
+    s.fs.buffers[0].bytes = args, s.fs.buffers[0].bytes_len = sizeof(args);
+    const struct mfrp_draw d = {.primitive = 3, .vertex_count = W * H * 6, .instance_count = (uint32_t)times};
+    if (!mfrp_draw(pass, &s, &d, err, n)) return mfrp_pass_abort(pass), 0;
+    return mfrp_pass_end(pass, us, err, n);
+}
+
+static void two_for_each_pixel(float (*v)[7]) {
+    for (int i = 0; i < W * H * 6; i++) {
+        static const uint8_t cx[6] = {0, 1, 0, 1, 1, 0}, cy[6] = {0, 0, 1, 0, 1, 1};
+        const float x = (float)(i / 6 % W + cx[i % 6]), y = (float)(i / 6 / W + cy[i % 6]);
+        const px c = corner(x / W, y / H);
+        v[i][0] = c.r, v[i][1] = c.g, v[i][2] = c.b, v[i][3] = 1, v[i][4] = x, v[i][5] = y, v[i][6] = 0;
+    }
+}
+
+/* The same pipeline and the same buffer in two passes: the second one has to draw as well */
+static void again(void) {
+    void *memory;
+    char err[1024] = "";
+    const uint32_t corners = bo_new(W * H * 6 * 28, &memory);
+    const struct test color = {.vertex = "SimpleColorVertex", .fragment = "SimpleColorFragment", .to = {0, 0, W, H}};
+    now = &color;
+    two_for_each_pixel(memory);
+    struct mfrp_pipeline *p = pipeline(&color, err, sizeof(err));
+    for (int pass = 1; pass <= 2; pass++) {
+        uint64_t us = 0;
+        memset(target_px, 0, 4 * W * H);
+        const int good = p && triangles(corners, p, 1, &us, err, sizeof(err));
+        int wrong = 0;
+        for (int i = 0; i < W * H; i++) {
+            const px e = e_color(i % W, i / W, 0, 0);
+            const uint8_t *g = target_px + 4 * i;
+            wrong += abs(g[0] - (int)lrintf(e.b * 255)) > 1 || abs(g[1] - (int)lrintf(e.g * 255)) > 1 || abs(g[2] - (int)lrintf(e.r * 255)) > 1;
+        }
+        printf("%s 65536 triangles, pass %d        %d wrong %s, %u us\n", good && !wrong ? "ok  " : "FAIL", pass, wrong, good ? "" : err, (unsigned)us);
+        failures += !good || wrong;
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     folder = argv[1];
     setvbuf(stdout, NULL, _IOLBF, 0);
-    setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+    setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
     void *a, *b;
     target = bo_new(4 * W * H, &a), texture = bo_new(4 * TW * TH, &b);
     if (!target || !texture) { perror("panfrost"); return 2; }
@@ -314,6 +365,7 @@ int main(int argc, char **argv) {
     };
     fill();
     for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) run(&tests[i]);
+    again();
     speed(&tests[0]), speed(&tests[3]), speed(&tests[12]);
     printf("%s\n", failures ? "there are failures" : "all right");
     return failures != 0;

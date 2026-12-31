@@ -1,0 +1,1437 @@
+--- a/drivers/v3d71/metal/arguments.h
++++ b/drivers/v3d71/metal/arguments.h
+@@ -3,8 +3,9 @@
+ #include <stdint.h>
+ #include <string.h>
+ 
+-// The fixed Metal argument record stores addresses, opaque resource IDs
+-// and sampler presence in eight-byte fields. Client offsets may be unaligned.
++// Addresses and opaque IDs of textures and samplers are eight-byte fields of an argument buffer. An encoder that was
++// made from a function or from descriptors puts them, and the constants, where the function's struct has them; one that
++// was made without either has the fixed record: field n at byte 8n. Client offsets may be unaligned.
+ enum { MALUM_ARGUMENT_BYTES = 512, MALUM_ARGUMENT_ALIGN = 8 };
+ 
+ static inline size_t malum_argument_offset(size_t offset, size_t element) {
+@@ -12,6 +13,12 @@
+     return offset + element * MALUM_ARGUMENT_BYTES;
+ }
+ 
++// size: of what is written there
++static inline uint8_t *malum_argument_place(void *bytes, size_t length, size_t offset, size_t at, size_t size) {
++    if (!bytes || length < offset || at >= length - offset || size > length - offset - at) return NULL;
++    return (uint8_t *)bytes + offset + at;
++}
++
+ static inline uint8_t *malum_argument_slot(void *bytes, size_t length, size_t offset, size_t index) {
+     if (!bytes || length < offset || index >= (length - offset) / sizeof(uint64_t)) return NULL;
+     return (uint8_t *)bytes + offset + index * sizeof(uint64_t);
+--- a/drivers/v3d71/metal/pixels.h
++++ b/drivers/v3d71/metal/pixels.h
+@@ -40,17 +40,31 @@
+     *bh = 1;
+ }
+ 
++#ifdef MALUM_RK3588_MALI_METAL
++/* What the GPU's texture units decode: Mesa says so, from the GPU's feature register. */
++int mfcs_format_sampled(uint32_t format);
++static inline bool malum_compressed_supported(size_t format) {
++    return format >= 130 && format <= 236 && mfcs_format_sampled((uint32_t)format);
++}
++#else
+ /* Compressed pixel formats wired end-to-end through mfcs/formats.inc, texture_tmu.inc, and mfv3d_job.c.
+  * Currently only MTLPixelFormatASTC_8x8_sRGB (194) and MTLPixelFormatASTC_8x8_LDR (212). */
+ static inline bool malum_compressed_supported(size_t format) {
+     return format == 194 || format == 212;
+ }
++#endif
+ 
+-static inline size_t malum_block_side(size_t format) {
++/* a block is not always a square: ASTC 8x5 */
++static inline size_t malum_block_w(size_t format) {
+     size_t bw = 1, bh = 1;
+     malum_block_dims(format, &bw, &bh);
+     return bw;
+ }
++static inline size_t malum_block_h(size_t format) {
++    size_t bw = 1, bh = 1;
++    malum_block_dims(format, &bw, &bh);
++    return bh;
++}
+ 
+ static inline size_t malum_blocks(size_t extent, size_t side) {
+     return extent / side + (extent % side != 0);
+@@ -72,7 +86,7 @@
+         (format >= 180 && format <= 183))
+         return 8;
+     /* 16-byte compressed blocks: BC2/3 (132-135), BC5 (142-143), BC6H/BC7 (150-153), EAC_RG11/RGBA8 (174,176,178-179), ASTC (186-199, 204-217) */
+-    if (malum_block_side(format) > 1) return 16;
++    if (malum_block_w(format) > 1) return 16;
+     if ((format >= 103 && format <= 105) || format == 110 || (format >= 112 && format <= 115) ||
+         format == 260 || format == 261 || format == 552 || format == 553)
+         return 8;
+--- a/drivers/v3d71/metal/plugin/app_encoder.inc
++++ b/drivers/v3d71/metal/plugin/app_encoder.inc
+@@ -29,7 +29,7 @@
+     MalumV3DBuffer *_bufObj[2][MFCS_MAX_BUFFERS];
+     MalumV3DTexture *_colorTexs[MFRP_MAX_RTS];
+     MalumV3DTexture *_zsTexs[2];
+-    MalumV3DTexture *_resolveTexs[MFRP_MAX_RTS]; /* 4x: the resolve textures (kept by rvKeep:) */
++    MalumV3DTexture *_resolveTexs[MFRP_MAX_RTS + 1]; /* 4x: the resolve textures, the depth's last (kept by rvKeep:) */
+     /* tile render pipelines: the pass (continued after -dispatchThreadsPerTile:), its colour
+      * attachments' mipmap levels, tile size (0: 32), bound tile pipeline (kept by rvKeep:) and
+      * the tile function's bindings */
+@@ -127,9 +127,9 @@
+  * writes them even when no pipeline writes memory, and only a writeback of the buffer's mirror
+  * brings that to host memory. Without it the next pass that uses the buffer uploads the stale host
+  * bytes over the GPU's result (RenderBox's icon layers: stripes and noise in Dock icons). */
+-#define RV_ATT_SLOTS (2 * MFRP_MAX_RTS + 2)
++#define RV_ATT_SLOTS (2 * MFRP_MAX_RTS + 3)
+ static unsigned rv_stored_attachment_buffers(MalumV3DTexture *const colors[MFRP_MAX_RTS],
+-                                             MalumV3DTexture *const resolves[MFRP_MAX_RTS],
++                                             MalumV3DTexture *const resolves[MFRP_MAX_RTS + 1],
+                                              MalumV3DTexture *const zs[2], const struct mfrp_pass_desc *pd,
+                                              const void *out[RV_ATT_SLOTS]) {
+     const void *parent[RV_ATT_SLOTS];
+@@ -145,6 +145,8 @@
+     stored[n++] = pd->depth.store;
+     parent[n] = zs[1] ? (__bridge const void *)zs[1]->_parentBuf : NULL;
+     stored[n++] = pd->stencil.store;
++    parent[n] = resolves[MFRP_MAX_RTS] ? (__bridge const void *)resolves[MFRP_MAX_RTS]->_parentBuf : NULL;
++    stored[n++] = pd->depth.resolve;
+     return malum_stored_parents(parent, stored, n, out);
+ }
+ 
+@@ -228,7 +230,14 @@
+     *samples = ms ? 4u : 1u;
+     id rtex = rv_msg_o(att, @selector(resolveTexture));
+     const NSUInteger store = rv_msg_u(att, @selector(storeAction), 1);
++#ifdef MALUM_RK3588_MALI_METAL
++    /* the depth of the first sample, which is Metal's default */
++    if (rtex && !color &&
++        (![att respondsToSelector:@selector(depthResolveFilter)] || rv_msg_u(att, @selector(depthResolveFilter), 0)))
++        return "a stencil resolve, or a depth resolve to the nearest or farthest sample, is unsupported";
++#else
+     if (rtex && !color) return "depth/stencil multisample resolve is unsupported";
++#endif
+     if (rtex && !ms) return "a resolve texture for a single-sampled attachment";
+     if (rtex) {
+         /* MTLStoreActionMultisampleResolve / StoreAndMultisampleResolve, or Unknown (set later) */
+@@ -288,7 +297,7 @@
+         ma->clear[3] = cc.alpha;
+     } else {
+         /* Unknown reserves backing now so the encoder can request Store later. */
+-        ma->store = store == 1 || store == 4;
++        ma->store = store == 1 || store == 3 || store == 4;
+         /* their stencil is UIF S8, which only a native allocation lays out */
+         if ((ma->pixel_format == 260 || ma->pixel_format == 253) && (ma->load == 1 || ma->store)) {
+             MalumV3DTexture *root = rv_tex_root(t);
+@@ -430,6 +439,10 @@
+         if (!bad && asamples) {
+             _zsTexs[z] = (MalumV3DTexture *)rv_msg_o(za, @selector(texture));
+             [self rvKeep:_zsTexs[z]];
++            if (!z && pd.depth.resolve_handle) {
++                _resolveTexs[MFRP_MAX_RTS] = (MalumV3DTexture *)rv_msg_o(za, @selector(resolveTexture));
++                [self rvKeep:_resolveTexs[MFRP_MAX_RTS]];
++            }
+         }
+         if (!bad && asamples && samples && asamples != samples)
+             bad = "attachments of different sample counts";
+@@ -1131,6 +1144,10 @@
+     struct mfcs_texture mt;
+     uint8_t stage, slot;
+ };
++struct rv_indirect_sampler {
++    struct mfcs_sampler ms;
++    uint8_t stage, slot;
++};
+ - (BOOL)rvIndirectEntry:(unsigned)ident ofBuffer:(unsigned)buffer stage:(unsigned)s value:(uint64_t *)value {
+     const struct mfcs_buffer *ab = &rv_stage(self, (int)s)->buffers[buffer];
+     MalumV3DBuffer *abo = _bufObj[s][buffer];
+@@ -1154,13 +1171,10 @@
+                 [self rvFail:m];
+                 return n;
+             }
+-            MalumV3DTexture *to = nil;
+-            for (NSUInteger k = _nkeep; value && k && !to; --k) {
+-                MalumV3DTexture *t = malum_is_cls(_keep[k - 1], "MalumV3DTexture") ? _keep[k - 1] : nil;
+-                if (t && [t gpuResourceID] == value) to = t;
+-            }
++            MalumV3DTexture *to = retain_texture(value); /* of a heap that the encoder uses, perhaps */
++            if (to) [self rvKeep:to], [to release];
+             if (value && !to) {
+-                snprintf(m, sizeof(m), "argument buffer %u: entry %u is no texture the encoder uses", buffer,
++                snprintf(m, sizeof(m), "argument buffer %u: entry %u is no texture", buffer,
+                          ident);
+                 [self rvFail:m];
+                 return n;
+@@ -1173,6 +1187,28 @@
+     }
+     return n;
+ }
++/* And for samplers */
++- (unsigned)rvBindIndirectSamplers:(struct rv_indirect_sampler *)was max:(unsigned)max {
++    unsigned n = 0, slot, buffer, ident;
++    for (unsigned s = 0; s < 2; ++s) {
++        for (unsigned i = 0; mfrp_pipeline_indirect_sampler(_st.pipeline, s, i, &slot, &buffer, &ident); ++i) {
++            uint64_t value = 0;
++            MalumV3DSamplerState *to = nil;
++            if (n < max && [self rvIndirectEntry:ident ofBuffer:buffer stage:s value:&value]) to = retain_sampler(value);
++            if (!to) {
++                char m[160];
++                snprintf(m, sizeof(m), "argument buffer %u: entry %u is no sampler", buffer, ident);
++                [self rvFail:m];
++                return n;
++            }
++            struct mfcs_sampler *ms = &rv_stage(self, (int)s)->samplers[slot];
++            was[n++] = (struct rv_indirect_sampler){*ms, (uint8_t)s, (uint8_t)slot};
++            rv_app_sampler(ms, to);
++            [to release];
++        }
++    }
++    return n;
++}
+ - (unsigned)rvBindIndirect:(struct rv_indirect *)was max:(unsigned)max {
+     unsigned n = 0, slot, buffer, ident;
+     for (unsigned s = 0; s < 2; ++s) {
+@@ -1184,12 +1220,7 @@
+                 [self rvFail:m];
+                 return n;
+             }
+-            MalumV3DBuffer *to = nil;
+-            for (NSUInteger k = _nkeep; value && k && !to; --k) {
+-                MalumV3DBuffer *b = malum_is_cls(_keep[k - 1], "MalumV3DBuffer") ? _keep[k - 1] : nil;
+-                const uint64_t base = b ? [b gpuAddress] : 0;
+-                if (b && value >= base && value - base < b->_length) to = b;
+-            }
++            MalumV3DBuffer *to = rv_buffer_at(_keep, _nkeep, value);
+             if (value && !to) {
+                 snprintf(m, sizeof(m), "argument buffer %u: entry %u is in no buffer the encoder uses",
+                          buffer, ident);
+@@ -1229,6 +1260,8 @@
+     const unsigned nwas = [self rvBindIndirect:was max:2 * MFCS_MAX_BUFFERS];
+     struct rv_indirect_texture twas[2 * MFCS_MAX_TEXTURES];
+     const unsigned ntwas = _failed ? 0 : [self rvBindIndirectTextures:twas max:2 * MFCS_MAX_TEXTURES];
++    struct rv_indirect_sampler swas[2 * MFCS_MAX_SAMPLERS];
++    const unsigned nswas = _failed ? 0 : [self rvBindIndirectSamplers:swas max:2 * MFCS_MAX_SAMPLERS];
+     _st.indirect_bound = !_failed;
+     const uint64_t t0 = rv_uptime_ns();
+     const int drawn = !_failed && mfrp_draw(_pass, &_st, dr, err, sizeof(err));
+@@ -1238,6 +1271,8 @@
+         rv_stage(self, w->stage)->buffers[w->slot] = w->mb;
+         _bufObj[w->stage][w->slot] = w->obj;
+     }
++    for (unsigned i = nswas; i; --i)
++        rv_stage(self, swas[i - 1].stage)->samplers[swas[i - 1].slot] = swas[i - 1].ms;
+     for (unsigned i = ntwas; i; --i)
+         rv_stage(self, twas[i - 1].stage)->textures[twas[i - 1].slot] = twas[i - 1].mt;
+     if (_failed) return;
+@@ -1423,17 +1458,21 @@
+ }
+ - (void)rvZsStoreAction:(NSUInteger)sa stencil:(BOOL)stencil {
+     if (_failed || _ended) return;
+-    if (sa == 2 || sa == 3) {
+-        [self rvFail:"depth/stencil multisample resolve is unsupported"];
++    struct mfrp_attachment *a = stencil ? &_pd.stencil : &_pd.depth;
++    if ((sa == 2 || sa == 3) && (stencil || !a->resolve_handle)) {
++        [self rvFail:stencil ? "stencil multisample resolve is unsupported"
++                             : "setDepthStoreAction: resolve without a resolve texture"];
+         return;
+     }
+-    struct mfrp_attachment *a = stencil ? &_pd.stencil : &_pd.depth;
+     if (!a->pixel_format || sa == 4) return;
+-    if (!mfrp_pass_set_zs_store(_pass, stencil, sa == 1)) {
++#ifdef MALUM_RK3588_MALI_METAL
++    if (!stencil) mfrp_pass_set_depth_resolve(_pass, a->resolve = sa == 2 || sa == 3);
++#endif
++    if (!mfrp_pass_set_zs_store(_pass, stencil, sa == 1 || sa == 3)) {
+         [self rvFail:"depth/stencil store requires backing storage"];
+         return;
+     }
+-    a->store = sa == 1;
++    a->store = sa == 1 || sa == 3;
+ }
+ - (void)setDepthStoreAction:(NSUInteger)sa {
+     [self rvZsStoreAction:sa stencil:NO];
+@@ -1557,7 +1596,9 @@
+     const BOOL surfOK = root && (!root->_iosurface || (async && !gIsWindowServer));
+     const BOOL resOK =
+         !resRoot || (!resRoot->_parentBuf && (!resRoot->_iosurface || (async && !gIsWindowServer)));
+-    const BOOL zsOK = (!zsRoot0 || !zsRoot0->_parentBuf) && (!zsRoot1 || !zsRoot1->_parentBuf);
++    MalumV3DTexture *const zsRes = _resolveTexs[MFRP_MAX_RTS];
++    const BOOL zsOK = (!zsRoot0 || !zsRoot0->_parentBuf) && (!zsRoot1 || !zsRoot1->_parentBuf) &&
++                      (!zsRes || !rv_tex_root(zsRes)->_parentBuf);
+     const BOOL colorStores = _pd.color[0].store || (_resolveTexs[0] && _pd.color[0].resolve);
+     const uint32_t queuedBefore = _cb ? __atomic_load_n(&_cb->_renderTicket.queued, __ATOMIC_RELAXED) : 0;
+     /* (NULL: a resumed pass came with the ticket, and is waited for as well then) */
+@@ -1613,6 +1654,7 @@
+                 }
+             }
+         }
++        if (_pd.depth.resolve) rv_tex_mark_gpu_wrote(_resolveTexs[MFRP_MAX_RTS], gIsWindowServer ? 1 : 0);
+         if (_pd.depth.store) rv_tex_mark_gpu_wrote(_zsTexs[0], gIsWindowServer ? 1 : 0);
+         if (_pd.stencil.store && (!_pd.depth.store || _zsTexs[1] != _zsTexs[0]))
+             rv_tex_mark_gpu_wrote(_zsTexs[1], gIsWindowServer ? 1 : 0);
+--- a/drivers/v3d71/metal/plugin/blit_encoder.inc
++++ b/drivers/v3d71/metal/plugin/blit_encoder.inc
+@@ -229,7 +229,8 @@
+                  malum_is_cls(src, "MalumV3DTexture") ? "destination" : "source");
+     } else if (!sz.width || !sz.height || !sz.depth) {
+         return; /* an empty region: nothing to copy */
+-    } else if (malum_block_side(src->_pixelFormat) != malum_block_side(dst->_pixelFormat) ||
++    } else if (malum_block_w(src->_pixelFormat) != malum_block_w(dst->_pixelFormat) ||
++               malum_block_h(src->_pixelFormat) != malum_block_h(dst->_pixelFormat) ||
+                malum_bpp(src->_pixelFormat) != malum_bpp(dst->_pixelFormat)) {
+         snprintf(why, sizeof(why), "pixel formats %lu and %lu have pixels of another size",
+                  (unsigned long)src->_pixelFormat, (unsigned long)dst->_pixelFormat);
+@@ -247,8 +248,16 @@
+         /* 4x to 4x: a pixel's samples are a 2x2 block of the stored rows (_rvKind), so the
+          * region's samples are the rows of the region scaled by 2 */
+         mfws_flush();
++#ifdef MALUM_RK3588_MALI_METAL
++        /* or the region in each of the four images */
++        for (NSUInteger s = 0; s < RV_MS_ROWS; ++s)
++            if (!rv_blit_tex_rows(_cb, src, 0, so.x, s * src->_height + so.y, dst, 0, do_.x,
++                                  s * dst->_height + do_.y, sz.width, sz.height, why, sizeof(why)))
++                break;
++#else
+         (void)rv_blit_tex_rows(_cb, src, 0, 2 * so.x, 2 * so.y, dst, 0, 2 * do_.x, 2 * do_.y, 2 * sz.width,
+                                2 * sz.height, why, sizeof(why));
++#endif
+     } else if (sl == 0 && dl == 0 && rv_img0(src, ss, so, sz) && rv_img0(dst, ds, do_, sz) &&
+                gIsWindowServer && rv_gpu_blit_tex(src, so.x, so.y, sz.width, sz.height, dst, do_.x, do_.y)) {
+         dst->_srcKind |= 4;
+@@ -263,8 +272,8 @@
+         }
+         return;
+     } else {
+-        const NSUInteger side = malum_block_side(dst->_pixelFormat);
+-        const NSUInteger w = malum_blocks(sz.width, side), h = malum_blocks(sz.height, side);
++        const NSUInteger w = malum_blocks(sz.width, malum_block_w(dst->_pixelFormat));
++        const NSUInteger h = malum_blocks(sz.height, malum_block_h(dst->_pixelFormat));
+         const NSUInteger bpp = malum_bpp(dst->_pixelFormat);
+         BOOL done = NO;
+         mfws_flush();
+@@ -392,10 +401,9 @@
+     } else if (dst->_rvKind == RV_TEX_2D_MS) {
+         snprintf(why, sizeof(why), "a copy from a buffer to a 4x texture (Metal has none)");
+     } else if (!rv_tex_region_why(dst, ds, dl, do_, sz, "destination", why, sizeof(why))) {
+-        const NSUInteger side = malum_block_side(dst->_pixelFormat);
+         const int plane = rv_tex_plane(dst, opts);
+-        const NSUInteger rowBytes = malum_blocks(sz.width, side) * rv_plane_bpp(dst, plane);
+-        const NSUInteger rows = malum_blocks(sz.height, side);
++        const NSUInteger rowBytes = malum_blocks(sz.width, malum_block_w(dst->_pixelFormat)) * rv_plane_bpp(dst, plane);
++        const NSUInteger rows = malum_blocks(sz.height, malum_block_h(dst->_pixelFormat));
+         const NSUInteger pitch = sbpr ? sbpr : rowBytes;
+         if (pitch < rowBytes) {
+             snprintf(why, sizeof(why),
+@@ -476,10 +484,9 @@
+     } else if (src->_rvKind == RV_TEX_2D_MS) {
+         snprintf(why, sizeof(why), "a copy from a 4x texture to a buffer (Metal has none)");
+     } else if (!rv_tex_region_why(src, ss, sl, so, sz, "source", why, sizeof(why))) {
+-        const NSUInteger side = malum_block_side(src->_pixelFormat);
+         const int plane = rv_tex_plane(src, opts);
+-        const NSUInteger rowBytes = malum_blocks(sz.width, side) * rv_plane_bpp(src, plane);
+-        const NSUInteger rows = malum_blocks(sz.height, side);
++        const NSUInteger rowBytes = malum_blocks(sz.width, malum_block_w(src->_pixelFormat)) * rv_plane_bpp(src, plane);
++        const NSUInteger rows = malum_blocks(sz.height, malum_block_h(src->_pixelFormat));
+         const NSUInteger pitch = dbpr ? dbpr : rowBytes;
+         if (pitch < rowBytes) {
+             snprintf(why, sizeof(why),
+--- a/drivers/v3d71/metal/plugin/blit_kernels.inc
++++ b/drivers/v3d71/metal/plugin/blit_kernels.inc
+@@ -120,9 +120,9 @@
+     } else if (!malum_tex_level(t, level, &p, &pitch, &w, &h)) {
+         snprintf(why, whyLen, "the %s %lux%lu texture has no level %lu", side, (unsigned long)t->_width,
+                  (unsigned long)t->_height, (unsigned long)level);
+-    } else if (malum_block_side(t->_pixelFormat) > 1 &&
+-               (!malum_block_range(o.x, sz.width, w, malum_block_side(t->_pixelFormat)) ||
+-                !malum_block_range(o.y, sz.height, h, malum_block_side(t->_pixelFormat)))) {
++    } else if (malum_block_w(t->_pixelFormat) > 1 &&
++               (!malum_block_range(o.x, sz.width, w, malum_block_w(t->_pixelFormat)) ||
++                !malum_block_range(o.y, sz.height, h, malum_block_h(t->_pixelFormat)))) {
+         snprintf(why, whyLen, "%s region must cover whole compressed blocks or end at the mip edge", side);
+     } else if (o.x > w || sz.width > w - o.x || o.y > h || sz.height > h - o.y) {
+         snprintf(why, whyLen, "%s region (%lu,%lu)+%lux%lu is outside level %lu (%lux%lu)", side,
+@@ -150,7 +150,7 @@
+                  (unsigned long)t->_height, (unsigned long)level);
+         return nil;
+     }
+-    const NSUInteger side = malum_block_side(t->_pixelFormat);
++    const NSUInteger bw = malum_block_w(t->_pixelFormat), bh = malum_block_h(t->_pixelFormat);
+     if (plane == RV_PLANE_STENCIL) {
+         *host = 1;
+         *off = 0;
+@@ -172,15 +172,13 @@
+         }
+         return b;
+     }
+-    NSUInteger image = 0; /* rows of depth: from the start of their image */
+-    if (plane == RV_PLANE_DEPTH) {
+-        if (t->_rvKind == RV_TEX_2D_MS) lh *= 2;
+-        image = y / lh * lh * lp;
+-        y %= lh;
+-        lp /= 2;
+-    }
+-    const NSUInteger at = (NSUInteger)(p - (uint8_t *)t->_contents) + image + (y / side) * lp +
+-                          (x / side) * rv_plane_bpp(t, plane);
++    /* y counts the pixels of whole images; an image has rows of blocks, the last ones perhaps not full */
++    if (t->_rvKind == RV_TEX_2D_MS) lh *= RV_MS_ROWS;
++    const NSUInteger image = y / lh * malum_blocks(lh, bh) * lp;
++    y %= lh;
++    if (plane == RV_PLANE_DEPTH) lp /= 2; /* rows of depth: from the start of their image */
++    const NSUInteger at = (NSUInteger)(p - (uint8_t *)t->_contents) + image + (y / bh) * lp +
++                          (x / bw) * rv_plane_bpp(t, plane);
+     const NSUInteger extent = (rows - 1) * lp + rowBytes;
+     *pitch = lp;
+     if (t->_parentBuf) {
+@@ -234,7 +232,7 @@
+         if (root->_gpuVa && root->_contents && malum_tex_level(t, level, &lvlPtr, &lp, &lw, &lh) &&
+             lvlPtr >= (uint8_t *)root->_contents) {
+             NSUInteger effW = lw, effH = lh;
+-            if (t->_rvKind == RV_TEX_2D_MS) effW *= 2, effH *= 2;
++            if (t->_rvKind == RV_TEX_2D_MS) effW *= RV_MS_COLUMNS, effH *= RV_MS_ROWS;
+             const NSUInteger firstSlice = effH ? (y / effH) : 0;
+             const NSUInteger lastSlice = (effH && rows) ? ((y + rows - 1) / effH) : firstSlice;
+             const NSUInteger sliceCount = lastSlice - firstSlice + 1;
+--- a/drivers/v3d71/metal/plugin/buffers.inc
++++ b/drivers/v3d71/metal/plugin/buffers.inc
+@@ -372,7 +372,16 @@
+     return rv_buf_client(self);
+ }
+ - (NSUInteger)length { return _length; }
++#ifdef MALUM_RK3588_MALI_METAL
++/* _gpuVa is only the handle here, and handles are neighbours: buffer 5 with an offset of 1 would be buffer 6. So 4 GB of
++ * addresses for each handle, away from the CPU's, which are the addresses of buffers without one. */
++- (uint64_t)gpuAddress {
++    if (!_boHandle) return (uint64_t)(uintptr_t)_contents;
++    return 1ull << 60 | (uint64_t)_boHandle << 32 | (_rvHeap ? _rvHeapOff : 0);
++}
++#else
+ - (uint64_t)gpuAddress { return _gpuVa ? (uint64_t)_gpuVa : (uint64_t)(uintptr_t)_contents; }
++#endif
+ /* MPSGraphTensorData asks buffers for their surface (Geekbench GPU crashed on the missing
+  * selector). Only newBufferWithIOSurface: buffers have one; the rest answer NULL, like Apple's. */
+ - (void *)iosurface {
+@@ -443,7 +452,7 @@
+     NSUInteger pf = desc ? [desc pixelFormat] : 80;
+     if (!w) w = 1; if (!h) h = 1;
+     NSUInteger bpp = malum_bpp(pf);
+-    if (malum_block_side(pf) > 1) return nil; // no linear Metal buffer view
++    if (malum_block_w(pf) > 1) return nil; // no linear Metal buffer view
+     const BOOL texel = desc && [desc textureType] == 9; // MTLTextureTypeTextureBuffer
+     const NSUInteger texels = texel ? w : 0;
+     if (texel) h = (w + 4095) / 4096, w = 4096, bpr = w * bpp;
+--- a/drivers/v3d71/metal/plugin/compute_encoder.inc
++++ b/drivers/v3d71/metal/plugin/compute_encoder.inc
+@@ -31,7 +31,7 @@
+ static BOOL rv_cs_tex_mirror(struct mfcs_texture *mt, MalumV3DTexture *t) {
+     if (!t || !t->_contents || t->_parentBuf || t->_boHandle || !gDev.conn) return NO;
+     if (rv_tex_imgs(t, 0) > 1) return NO; /* textures of several images always have a BO */
+-    const NSUInteger len = t->_pitch * malum_blocks(t->_height, malum_block_side(t->_pixelFormat));
++    const NSUInteger len = t->_pitch * malum_blocks(t->_height, malum_block_h(t->_pixelFormat));
+     if (!len || len > t->_bytesLen) return NO;
+     if (!t->_csMirH) {
+         uint64_t out3[3] = {0, 0, 0};
+@@ -77,7 +77,7 @@
+     if (!t || !t->_contents || t->_parentBuf || t->_boHandle || !t->_csMirH || !t->_csMirMap ||
+         rv_tex_imgs(t, 0) > 1)
+         return NO;
+-    const NSUInteger len = t->_pitch * malum_blocks(t->_height, malum_block_side(t->_pixelFormat));
++    const NSUInteger len = t->_pitch * malum_blocks(t->_height, malum_block_h(t->_pixelFormat));
+     if (!len || len > t->_bytesLen || len != t->_csMirLen || memcmp(t->_csMirMap, t->_contents, len))
+         return NO;
+     mt->handle = t->_csMirH;
+@@ -121,14 +121,30 @@
+ }
+ /* residency: every buffer, texture and heap of this device is in GPU memory while it exists */
+ - (void)useHeaps:(const id *)h count:(NSUInteger)c {
+-    (void)h;
+-    (void)c;
++    for (NSUInteger i = 0; h && i < c; ++i)
++        [self rvUse:h[i]];
++}
++/* What kernels may reach through argument buffers */
++- (void)rvUse:(id)o {
++    if (!o) return;
+     _usesIndirect = YES;
++    for (NSUInteger k = _usedCount, m = 0; k && m < 8; --k, ++m)
++        if (_used[k - 1] == o) return;
++    if (_usedCount == _usedCap) {
++        const NSUInteger cap = _usedCap ? 2 * _usedCap : 16;
++        id *used = realloc(_used, cap * sizeof(id));
++        if (!used) return; /* the dispatch says that the entry is in no buffer it uses */
++        _used = used;
++        _usedCap = cap;
++    }
++    _used[_usedCount++] = [o retain];
++    rv_cb_use(_cb, o);
+ }
+-/* the stage-in region feeds a pipeline's stage_in inputs; pipelines with a stageInputDescriptor are
+- * refused when they are made, and for any other pipeline Metal ignores the region */
++/* the stage-in region feeds a pipeline's stage_in inputs, from the thread at its origin on. For any other pipeline
++ * Metal ignores it. */
+ - (void)setStageInRegion:(MTLRegion)r {
+-    (void)r;
++    if (r.origin.x || r.origin.y || r.origin.z)
++        [self rvUnsupported:"setStageInRegion: a region that does not start at 0 is not supported"];
+ }
+ - (void)setStageInRegionWithIndirectBuffer:(id)b indirectBufferOffset:(NSUInteger)o {
+     (void)b;
+@@ -141,10 +157,14 @@
+         if (_boundBufs[i]) [_boundBufs[i] release];
+         if (_csBytes[i]) free(_csBytes[i]);
+     }
+-    for (int i = 0; i < 16; ++i) {
++    for (int i = 0; i < MFCS_MAX_TEXTURES; ++i)
+         if (_boundTexs[i]) [_boundTexs[i] release];
++    for (int i = 0; i < MFCS_MAX_SAMPLERS; ++i) {
+         if (_boundSamps[i]) [_boundSamps[i] release];
+     }
++    for (NSUInteger i = 0; i < _usedCount; ++i)
++        [_used[i] release];
++    free(_used);
+     [super dealloc];
+ }
+ - (void)setComputePipelineState:(MalumV3DComputePipelineState *)pso {
+@@ -214,7 +234,7 @@
+     }
+ }
+ - (void)setTexture:(MalumV3DTexture *)tex atIndex:(NSUInteger)idx {
+-    if (idx < 16) {
++    if (idx < MFCS_MAX_TEXTURES) {
+         rv_cb_use(_cb, tex);
+         malum_assign_retained((id *)&_boundTexs[idx], tex, "MalumV3DTexture");
+     }
+@@ -255,19 +275,16 @@
+     _ibHeight = h;
+ }
+ - (void)useResource:(id)r usage:(NSUInteger)u {
+-    (void)r;
+     (void)u;
+-    _usesIndirect = YES;
++    [self rvUse:r];
+ }
+ - (void)useResources:(const id *)r count:(NSUInteger)c usage:(NSUInteger)u {
+-    (void)r;
+-    (void)c;
+     (void)u;
+-    _usesIndirect = YES;
++    for (NSUInteger i = 0; r && i < c; ++i)
++        [self rvUse:r[i]];
+ }
+ - (void)useHeap:(id)h {
+-    (void)h;
+-    _usesIndirect = YES;
++    [self rvUse:h];
+ }
+ - (void)memoryBarrierWithScope:(NSUInteger)s { (void)s; }
+ - (void)memoryBarrierWithResources:(const id *)r count:(NSUInteger)c { (void)r; (void)c; }
+@@ -295,7 +312,7 @@
+     return rv_ws_cs_queue() && !_usesIndirect;
+ #else
+     BOOL queue = rv_ws_cs_queue() && !_usesIndirect;
+-    for (int i = 0; i < 16 && queue; ++i) {
++    for (int i = 0; i < MFCS_MAX_TEXTURES && queue; ++i) {
+         MalumV3DTexture *r = rv_tex_root(_boundTexs[i]);
+         if (r && (r->_parentBuf || !r->_boHandle || !r->_gpuVa)) queue = NO;
+     }
+@@ -306,19 +323,19 @@
+     if (queue) {
+         /* the job's user-space cache sync of a texture that is not GPU-clean must not race a
+          * queued pass on it (mfrp_wait_queued_access); mirrors are filled ordered (rv_mirror_upload) */
+-        for (int i = 0; i < 16; ++i) {
++        for (int i = 0; i < MFCS_MAX_TEXTURES; ++i) {
+             MalumV3DTexture *r = rv_tex_root(_boundTexs[i]);
+             if (!r) continue;
+             mfrp_wait_queued_access(r->_boHandle, r->_iosurface ? IOSurfaceGetID(r->_iosurface) : 0u,
+                                     !rv_tex_is_gpu_clean(r));
+         }
+     }
+-    struct mfws_use h[47];
++    struct mfws_use h[MFCS_MAX_TEXTURES + 31];
+     unsigned n = 0;
+     BOOL known = !_usesIndirect;
+     /* offreorder: both sides know the IOSurface behind a handle */
+     const BOOL surfaces = gIsWindowServer && !rv_off_word("offreorder");
+-    for (int i = 0; i < 16 && known; ++i) {
++    for (int i = 0; i < MFCS_MAX_TEXTURES && known; ++i) {
+         MalumV3DTexture *t = _boundTexs[i];
+         if (!t) continue;
+         MalumV3DTexture *r = rv_tex_root(t);
+@@ -350,6 +367,85 @@
+     return queue;
+ #endif
+ }
++/* What the kernel reaches through argument buffers, bound for this dispatch at the numbers that it reads it at
++ * (mfcs_pipeline_indirect): the GPU never follows what is in an argument buffer, it is read here. Those numbers are no
++ * arguments of the function, so whatever the application bound there is for another kernel; it is put back. */
++struct rv_kernel_was {
++    id object;
++    NSUInteger offset, bytes;
++    uint8_t what, slot, lod;
++};
++- (BOOL)rvBindIndirect:(struct rv_kernel_was *)was max:(unsigned)max count:(unsigned *)count {
++    static const char *const kinds[] = {"in a buffer that the encoder uses", "a texture", "a sampler"};
++    unsigned slot, buffer, ident;
++    *count = 0;
++    for (unsigned what = 0; what < 3; ++what)
++        for (unsigned i = 0; mfcs_pipeline_indirect((struct mfcs_pipeline *)_pso->_mfcs, what, i, &slot, &buffer, &ident); ++i) {
++            MalumV3DBuffer *from = _csBytesLen[buffer] ? nil : _boundBufs[buffer];
++            uint8_t *field = _csBytesLen[buffer] ? malum_argument_slot(_csBytes[buffer], _csBytesLen[buffer], 0, ident)
++                             : from && rv_buf_cpu(from)
++                                 ? malum_argument_slot(from->_contents, from->_length, _boundOffs[buffer], ident)
++                                 : NULL;
++            uint64_t value = 0;
++            if (field) memcpy(&value, field, sizeof(value));
++            id to = what == 0   ? [rv_buffer_at(_used, _usedCount, value) retain]
++                    : what == 1 ? (id)retain_texture(value)
++                                : (id)retain_sampler(value);
++            if (!to && (value || !field)) {
++                char m[200];
++                snprintf(m, sizeof(m), "%.80s: entry at byte %u of argument buffer %u is not %s",
++                         _pso->_fnName ? [_pso->_fnName UTF8String] : "a kernel", 8 * ident, buffer,
++                         field ? kinds[what] : "readable");
++                [self rvUnsupported:m];
++                return NO;
++            }
++            if (*count == max) { /* more entries than there are slots */
++                [to release];
++                [self rvUnsupported:"a kernel's argument buffers have too many entries"];
++                return NO;
++            }
++            struct rv_kernel_was *w = &was[(*count)++];
++            *w = (struct rv_kernel_was){.what = (uint8_t)what, .slot = (uint8_t)slot};
++            if (what == 0) {
++                w->object = _boundBufs[slot];
++                w->offset = _boundOffs[slot];
++                w->bytes = _csBytesLen[slot];
++                _boundBufs[slot] = to;
++                _boundOffs[slot] = to ? value - [(MalumV3DBuffer *)to gpuAddress] : 0;
++                _csBytesLen[slot] = 0;
++            } else if (what == 1) {
++                w->object = _boundTexs[slot];
++                _boundTexs[slot] = to;
++            } else {
++                w->object = _boundSamps[slot];
++                w->lod = _sampLodSet[slot];
++                _boundSamps[slot] = to;
++                _sampLodSet[slot] = 0;
++            }
++        }
++    return YES;
++}
++- (void)rvDispatchKernel:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg threads:(const MTLSize *)threads {
++    struct rv_kernel_was was[MFCS_MAX_BUFFERS + MFCS_MAX_TEXTURES + MFCS_MAX_SAMPLERS];
++    unsigned count;
++    if ([self rvBindIndirect:was max:sizeof(was) / sizeof(*was) count:&count]) [self rvDispatchAir:grid threadsPerThreadgroup:tg threads:threads];
++    while (count) {
++        const struct rv_kernel_was *w = &was[--count];
++        if (w->what == 0) {
++            [_boundBufs[w->slot] release];
++            _boundBufs[w->slot] = w->object;
++            _boundOffs[w->slot] = w->offset;
++            _csBytesLen[w->slot] = w->bytes;
++        } else if (w->what == 1) {
++            [_boundTexs[w->slot] release];
++            _boundTexs[w->slot] = w->object;
++        } else {
++            [_boundSamps[w->slot] release];
++            _boundSamps[w->slot] = w->object;
++            _sampLodSet[w->slot] = w->lod;
++        }
++    }
++}
+ /* Run an AIR kernel (mfcs): resolve the bound resources to GPU memory and dispatch on the
+  * CSD; the job has finished and the caches are synchronised when this returns. */
+ - (void)rvDispatchAir:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg threads:(const MTLSize *)threads {
+@@ -410,7 +506,7 @@
+             b->buffers[i].size = _boundOffs[i] < bb->_length ? (uint32_t)(bb->_length - _boundOffs[i]) : 0;
+         }
+     }
+-    for (int i = 0; i < 16; ++i) {
++    for (int i = 0; i < MFCS_MAX_TEXTURES; ++i) {
+         MalumV3DTexture *t = _boundTexs[i];
+         if (!t) continue;
+         struct mfcs_texture *mt = &b->textures[i];
+@@ -526,7 +622,7 @@
+                 if (!mir.rng[i].lo && mir.rng[i].hi == mir.b[i]->_length) rv_buf_writeback(mir.b[i]);
+             rv_mirror_free(&mir);
+             const uint32_t wmask = mfcs_pipeline_tex_write_mask((struct mfcs_pipeline *)_pso->_mfcs);
+-            for (int i = 0; i < 16; ++i) {
++            for (int i = 0; i < MFCS_MAX_TEXTURES; ++i) {
+                 MalumV3DTexture *t = _boundTexs[i];
+                 if (!t) continue;
+                 if (wmask & (1u << i)) {
+@@ -562,7 +658,7 @@
+         /* the kernel did not run: its outputs hold stale data, so mark them as a kernel we
+          * cannot run does (draws that sample them are skipped instead of showing stale data) */
+         const uint32_t wmask = mfcs_pipeline_tex_write_mask((struct mfcs_pipeline *)_pso->_mfcs);
+-        for (int i = 0; i < 16; ++i) {
++        for (int i = 0; i < MFCS_MAX_TEXTURES; ++i) {
+             MalumV3DTexture *t = _boundTexs[i];
+             if (t && (wmask & (1u << i)) && t->_contents) rv_cs_mark(t->_contents, 1);
+         }
+@@ -580,7 +676,7 @@
+ - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
+     if (!_cb || !_pso) return;
+     if (_pso->_mfcs) {
+-        [self rvDispatchAir:grid threadsPerThreadgroup:tg threads:NULL];
++        [self rvDispatchKernel:grid threadsPerThreadgroup:tg threads:NULL];
+         return;
+     }
+     for (int i = 0; i < 31; ++i)
+@@ -754,7 +850,7 @@
+             }
+         }
+         int first = 1;
+-        for (int i = 0; i < 16; ++i) {
++        for (int i = 0; i < MFCS_MAX_TEXTURES; ++i) {
+             MalumV3DTexture *t = _boundTexs[i];
+             if (!t) continue;
+             if (first && !rv_cs_dirty(t->_contents)) {
+@@ -790,7 +886,7 @@
+     };
+     /* non-uniform threadgroups: the threads past the grid do not run */
+     if (_cb && _pso && _pso->_mfcs) {
+-        [self rvDispatchAir:grid threadsPerThreadgroup:tg threads:&threads];
++        [self rvDispatchKernel:grid threadsPerThreadgroup:tg threads:&threads];
+         return;
+     }
+     [self dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+--- a/drivers/v3d71/metal/plugin/device.inc
++++ b/drivers/v3d71/metal/plugin/device.inc
+@@ -198,6 +198,23 @@
+     }
+     MalumGpuInfo info;
+     if (!malum_probe_gpu(conn, &info)) {
++#ifdef MALUM_RK3588_MALI_METAL
++        static int sProbeLogged = 0;
++        if (!__atomic_exchange_n(&sProbeLogged, 1, __ATOMIC_RELAXED)) {
++            MalumGpuInfo now = {0};
++            size_t size = sizeof(now);
++            uint64_t stats[MALUM_QUEUE_WORDS];
++            uint32_t count = MALUM_QUEUE_WORDS;
++            const kern_return_t infoKr = IOConnectCallStructMethod(conn, MALUM_GPU_INFO, NULL, 0, &now, &size);
++            const kern_return_t queueKr =
++                IOConnectCallScalarMethod(conn, MALUM_QUERY_QUEUE, NULL, 0, stats, &count);
++            char msg[160];
++            snprintf(msg, sizeof(msg),
++                     "RavynRk3588Metal: not our GPU driver (info kr=0x%x %u bytes board 0x%x, queue kr=0x%x %u words)",
++                     (unsigned)infoKr, (unsigned)size, now.board_rev, (unsigned)queueKr, count);
++            malum_public_log(msg);
++        }
++#endif
+         if (opening) IOServiceClose(conn);
+         [self release];
+         return nil;
+@@ -298,8 +315,8 @@
+ }
+ #ifdef MALUM_RK3588_MALI_METAL
+ - (NSString *)vendorName { return [NSString stringWithUTF8String:"ARM"]; }
+-- (NSString *)familyName { return [NSString stringWithUTF8String:"Mali-G610"]; }
+-- (NSString *)productName { return [NSString stringWithUTF8String:"ARM Mali-G610 MP4 (RK3588 CSF)"]; }
++- (NSString *)familyName { return [NSString stringWithUTF8String:"Mali-G57"]; }
++- (NSString *)productName { return [NSString stringWithUTF8String:"ARM Mali-G57 MC4"]; }
+ #else
+ - (NSString *)vendorName { return [NSString stringWithUTF8String:"Broadcom"]; }
+ - (NSString *)familyName { return [NSString stringWithUTF8String:"VideoCore VII"]; }
+@@ -332,7 +349,8 @@
+ - (BOOL)areRasterOrderGroupsSupported { return NO; }
+ - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
+ - (BOOL)areBarycentricCoordsSupported { return NO; }
+-- (BOOL)isBCTextureCompressionSupported { return NO; }
++- (BOOL)isBCTextureCompressionSupported { return malum_compressed_supported(130) && malum_compressed_supported(152); }
++- (BOOL)supportsBCTextureCompression { return [self isBCTextureCompressionSupported]; }
+ - (NSUInteger)location { return 0; }
+ - (NSUInteger)locationNumber { return 0; }
+ - (uint64_t)maxTransferRate { return 0; }
+@@ -343,11 +361,26 @@
+ - (BOOL)supportsCounterSampling:(NSUInteger)pt { (void)pt; return NO; }
+ /* the V3D TMU cannot filter 32-bit float (Mesa v3dvx_formats.c); no multisample textures (C11) */
+ - (BOOL)supports32BitFloatFiltering {
++#ifdef MALUM_RK3588_MALI_METAL
++    return YES;
++#else
+     return NO;
++#endif
+ }
+ - (BOOL)supports32BitMSAA {
++#ifdef MALUM_RK3588_MALI_METAL
++    return YES;
++#else
+     return NO;
++#endif
+ }
++#ifdef MALUM_RK3588_MALI_METAL
++/* No tile functions run in the tile memory of this GPU, and a SIMD-group has 16 threads (threadExecutionWidth says
++ * so). QuartzCore asks for both: only a device with tile shaders and simd_shuffle_and_fill gets its compute_simd_blur_*,
++ * which count on SIMD-groups of 32. The others get narrow_blur_*_compute. */
++- (BOOL)supportsTileShaders { return NO; }
++- (BOOL)supportsSIMDShuffleAndFill { return NO; }
++#endif
+ - (BOOL)supportsQueryTextureLOD { return YES; }
+ - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
+ - (BOOL)supportsFunctionPointersFromRender { return NO; }
+@@ -421,7 +454,7 @@
+     return 31;
+ }
+ - (NSUInteger)maxComputeTextures {
+-    return 16;
++    return MFCS_MAX_TEXTURES;
+ }
+ - (NSUInteger)maxComputeSamplers {
+     return 16;
+@@ -474,10 +507,9 @@
+  * 4x textures, render passes, resolves, sample masks, per-sample shading and texture2d_ms reads */
+ - (BOOL)supportsTextureSampleCount:(NSUInteger)count {
+ #ifdef MALUM_RK3588_MALI_METAL
+-    return count == 1; /* the staging path has no Metal multisample layout conversion */
+-#else
+-    return count == 1 || count == 4;
++    /* Mali's tile buffer too (its own default positions are Metal's) */
+ #endif
++    return count == 1 || count == 4;
+ }
+ /* The encoder and pipeline accept one view. V3D has no multiview support. */
+ - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count {
+@@ -584,7 +616,7 @@
+ }
+ static BOOL rv_pf_known(NSUInteger pf, BOOL iosurface) {
+     /* 2-plane formats: only over an IOSurface, whose planes they read */
+-    if (malum_block_side(pf) > 1) return !iosurface && malum_compressed_supported(pf);
++    if (malum_block_w(pf) > 1) return !iosurface && malum_compressed_supported(pf);
+     if (pf >= 505u && pf <= 507u) return iosurface && gIsWindowServer;
+     if (pf == 543u) return iosurface; /* 'x420', raw values: for compute (HDRProcessing) */
+     if (pf == 500u || pf == 502u || pf == 503u || pf == 550u || pf == 551u) return iosurface;
+@@ -672,16 +704,17 @@
+     if (tt == 8u)
+         snprintf(buf, n, "texture type 8: multisample arrays are not supported");
+ #ifdef MALUM_RK3588_MALI_METAL
+-    else if (pf == 260u || pf == 261u)
+-        snprintf(buf, n, "Mali cannot import combined depth/stencil planes");
+-    else if (tt == 4u || sc > 1u)
+-        snprintf(buf, n, "Mali does not support multisample texture storage");
+-#endif
++    else if ((pf == 260u || pf == 261u) && ((tt != 2u && tt != 4u) || lv > 1u || iosurface))
++        snprintf(buf, n, "depth and stencil in one: only a 2D texture of its own with one level on Mali");
++    else if (pf == 253u && (tt == 4u || sc > 1u))
++        snprintf(buf, n, "a 4x texture with stencil alone is not supported on Mali");
++#else
+     else if ((tt == 4u || sc > 1u) && gDev.isWindowServer)
+         snprintf(buf, n,
+                  "texture type %lu, sample count %lu: WindowServer's compositor renders single-sampled (4x "
+                  "render passes are the application encoder's)",
+                  (unsigned long)tt, (unsigned long)sc);
++#endif
+     else if (tt == 4u && sc != 4u)
+         snprintf(
+             buf, n,
+@@ -691,8 +724,14 @@
+         snprintf(buf, n, "sample count %lu for a type %lu texture", (unsigned long)sc, (unsigned long)tt);
+     else if (tt == 4u && lv > 1u)
+         snprintf(buf, n, "a 4x texture with %lu mipmap levels", (unsigned long)lv);
+-    else if (malum_block_side(pf) > 1 && kind != RV_TEX_2D)
++#ifdef MALUM_RK3588_MALI_METAL
++    else if (malum_block_w(pf) > 1 && kind != RV_TEX_2D && kind != RV_TEX_2D_ARRAY && kind != RV_TEX_CUBE &&
++             kind != RV_TEX_CUBE_ARRAY)
++        snprintf(buf, n, "a compressed texture of type %lu", (unsigned long)tt);
++#else
++    else if (malum_block_w(pf) > 1 && kind != RV_TEX_2D)
+         snprintf(buf, n, "ASTC sampling requires a 2D texture");
++#endif
+     else if (kind < 0)
+         snprintf(buf, n, "texture type %lu is not supported", (unsigned long)tt);
+     else if (iosurface && kind != RV_TEX_2D)
+@@ -715,10 +754,16 @@
+ /* G4: the largest texture V3D is known to handle - Mesa's V3D_MAX_IMAGE_DIMENSION, for the TMU
+  * and the tile buffer: "The HW can do 16384 (15), but we run into hangs when we expose that"
+  * (broadcom/common/v3d_limits.h) - per 1D/2D/cube dimension; 3D 2048 per dimension; 2048 slices */
++#ifdef MALUM_RK3588_MALI_METAL
++/* Mali: 65536 (Mesa's panfrost), and what an import takes (wrap_linear_2d_or_fallback) */
++#define RV_MAX_TEX_DIM 16384u
++#define RV_MAX_TEX_DIM_2D 16384u
++#else
+ #define RV_MAX_TEX_DIM 4096u
+ /* plain 2D textures without multisampling: what Mesa's v3d_nonmsaa_texture_size_limit reports. Geekbench's
+  * RAW test needs 4208 x 3122; MetalPerformanceShaders retries a refused temporary texture without end. */
+ #define RV_MAX_TEX_DIM_2D 7680u
++#endif
+ #define RV_MAX_TEX_DIM_3D 2048u
+ #define RV_MAX_TEX_LAYERS 2048u
+ static const char *rv_tex_size_refusal(id desc, char *buf, size_t n) {
+@@ -788,14 +833,15 @@
+     }
+     const NSUInteger imgs0 = kind == RV_TEX_3D ? dep : imgs;
+     NSUInteger bpp = malum_bpp(pf);
+-    /* 4x: the samples, rows of 2 x width pixels, 2 x height of them (_rvKind) */
+-    const NSUInteger msf = kind == RV_TEX_2D_MS ? 2u : 1u;
+-    const NSUInteger side = malum_block_side(pf);
++    /* 4x: the samples (RV_MS_ROWS, _rvKind) */
++    const NSUInteger msw = kind == RV_TEX_2D_MS ? RV_MS_COLUMNS : 1u;
++    const NSUInteger msh = kind == RV_TEX_2D_MS ? RV_MS_ROWS : 1u;
++    const NSUInteger bw = malum_block_w(pf), bh = malum_block_h(pf);
+     /* Depth32Float_Stencil8 and Stencil8 hold UIF S8 (mfrp_zs_pitch, mfrp_s8_pitch) */
+-    NSUInteger pitch = pf == 260   ? mfrp_zs_pitch(w * msf, h * msf)
+-                       : pf == 253 ? mfrp_s8_pitch(w * msf, h * msf)
+-                                   : ((msf * malum_blocks(w, side) * bpp) + 63) & ~63UL;
+-    NSUInteger bytes = pitch * malum_blocks(h, side) * msf;
++    NSUInteger pitch = pf == 260   ? mfrp_zs_pitch(w * msw, h * msh)
++                       : pf == 253 ? mfrp_s8_pitch(w * msw, h * msh)
++                                   : ((msw * malum_blocks(w, bw) * bpp) + 63) & ~63UL;
++    NSUInteger bytes = pitch * malum_blocks(h, bh) * msh;
+     MALUM_TRACE("newTex %lux%lu pf=%lu bpp=%lu", (unsigned long)w, (unsigned long)h, (unsigned long)pf,
+                 (unsigned long)bpp);
+     MalumV3DTexture *tex = [[MalumV3DTexture alloc] init];
+@@ -832,8 +878,8 @@
+             tex->_rvLvlOff[l] = total;
+             tex->_rvLvlPitch[l] = pf == 260   ? mfrp_zs_pitch(lw, lh)
+                                   : pf == 253 ? mfrp_s8_pitch(lw, lh)
+-                                              : ((malum_blocks(lw, side) * bpp) + 63) & ~63UL;
+-            total += tex->_rvLvlPitch[l] * malum_blocks(lh, side) * rv_tex_imgs(tex, l);
++                                              : ((malum_blocks(lw, bw) * bpp) + 63) & ~63UL;
++            total += tex->_rvLvlPitch[l] * malum_blocks(lh, bh) * rv_tex_imgs(tex, l);
+         }
+     }
+     tex->_rvLevels = levels > 1 ? levels : 1;
+@@ -841,12 +887,12 @@
+     bytes = total; /* _bytesLen describes a single level-zero image */
+ #ifdef MALUM_RK3588_MALI_METAL
+     int wantHwBo =
+-        gDev.useHwBo || side > 1 || (imgs0 > 1 && bytes <= 64u * 1024u * 1024u) ||
++        gDev.useHwBo || bw > 1 || (imgs0 > 1 && bytes <= 64u * 1024u * 1024u) ||
+         (gIsWindowServer && bytes <= 40u * 1024u * 1024u &&
+          ((rv_msg_u(desc, @selector(usage), 0) & 4u) || (w >= 4 && h >= 4)));
+ #else
+     int wantHwBo =
+-        gDev.useHwBo || side > 1 || (imgs0 > 1 && bytes <= 64u * 1024u * 1024u) ||
++        gDev.useHwBo || bw > 1 || (imgs0 > 1 && bytes <= 64u * 1024u * 1024u) ||
+         (gIsWindowServer &&
+          ((levels > 1 && bytes <= 40u * 1024u * 1024u) ||
+           ((pf == 80u || pf == 81u || pf == 70u || pf == 71u || pf == 554u || pf == 555u || pf == 115u) &&
+@@ -939,6 +985,11 @@
+         rv_iosurface_refused(sid, "x420 needs R16Unorm luma or RG16Unorm chroma at level zero");
+         return nil;
+     }
++    /* Tiles in the layout of Apple's GPUs, with "bytes per row" of a row of tiles ('&BGA' and others) */
++    if (IOSurfaceGetCompressionTypeOfPlane(iosurface, plane)) {
++        rv_iosurface_refused(sid, "it has Apple's compressed layout, which this GPU has not");
++        return nil;
++    }
+     /* Direct zero-copy userspace IOSurface mapping (plus lazy V3D MMU import via Selector 8
+      * in malum_tex_ensure_gpu_va) so both CPU and VideoCore VII share physical RAM zero-copy! */
+     CFRetain(iosurface);
+@@ -1078,7 +1129,7 @@
+         rv_shared_texture_refused(kWhat, "only one mipmap level and one sample can be shared");
+         return nil;
+     }
+-    if (!w || !h || !bpp || malum_block_side(pf) > 1 || (pf >= 500u && pf <= 551u)) {
++    if (!w || !h || !bpp || malum_block_w(pf) > 1 || (pf >= 500u && pf <= 551u)) {
+         rv_shared_texture_refused(kWhat, "pixel format has no single-plane IOSurface layout");
+         return nil;
+     }
+@@ -1139,9 +1190,8 @@
+     return tex;
+ }
+ /* Metal's function objects make an argument encoder from the compiler's reflection of the function, a
+- * format only Apple's back end writes, and abort the process without it. Ours need no layout: every
+- * entry [[id(n)]] is the eight bytes at 8n (arguments.h). So functions of this device get their
+- * encoder directly; those of any other device go on to Metal. */
++ * format only Apple's back end writes, and abort the process without it. Ours take the layout from the function's
++ * AIR (rv_function_arguments). So functions of this device get their encoder directly; those of any other device go on to Metal. */
+ typedef id (*RvNewArgEncoder)(id, SEL, NSUInteger, void *, void *);
+ enum { RV_ARG_ENCODER_FORMS = 5 };
+ static const char *const kRvArgEncoderForms[RV_ARG_ENCODER_FORMS] = {
+@@ -1156,7 +1206,7 @@
+     id device = [fn device];
+     if (!malum_is_cls(device, "MalumV3DMTLDevice")) return gRvArgEncoderNext[form](fn, sel, index, a, b);
+     if (form >= 1 && form <= 3 && a) *(id *)a = nil; /* the reflection asked for with it */
+-    return [device newArgumentEncoderWithArguments:nil];
++    return rv_function_arguments(device, fn, index);
+ }
+ #define RV_ARG_ENCODER_FORM(n)                                                                               \
+     static id rv_fn_arg_encoder_##n(id fn, SEL sel, NSUInteger index, void *a, void *b) {                    \
+@@ -1417,6 +1467,33 @@
+ 
+ /* 'desc' (nil from -newComputePipelineStateWithFunction:): its linkedFunctions are linked in,
+  * its label and maxTotalThreadsPerThreadgroup kept */
++#ifdef MALUM_RK3588_MALI_METAL
++/* How the buffers hold a kernel's [[stage_in]] inputs. 0: no attributes; -1: a layout that is not supported. */
++static int rv_cs_stage_input(id desc, struct mf_air_stage_input *in) {
++    memset(in, 0, sizeof(*in));
++    id sid = rv_msg_o(desc, @selector(stageInputDescriptor));
++    id attrs = rv_msg_o(sid, @selector(attributes)), layouts = rv_msg_o(sid, @selector(layouts));
++    int n = 0;
++    for (NSUInteger i = 0; attrs && layouts && i < MF_AIR_MAX_STAGE_INPUTS; ++i) {
++        id a = [attrs objectAtIndexedSubscript:i];
++        const NSUInteger buffer = rv_msg_u(a, @selector(bufferIndex), 0);
++        if (!a || !rv_msg_u(a, @selector(format), 0) || buffer >= MF_AIR_MAX_STAGE_INPUTS) continue;
++        in->attr[i].format = (uint32_t)rv_msg_u(a, @selector(format), 0);
++        in->attr[i].buffer = (uint32_t)buffer;
++        in->attr[i].offset = (uint32_t)rv_msg_u(a, @selector(offset), 0);
++        id l = [layouts objectAtIndexedSubscript:buffer];
++        const NSUInteger stride = rv_msg_u(l, @selector(stride), 0);
++        if (stride > 0xffffffffu) return -1; /* MTLBufferLayoutStrideDynamic */
++        in->layout[buffer].stride = (uint32_t)stride;
++        in->layout[buffer].step = (uint32_t)rv_msg_u(l, @selector(stepFunction), 1);
++        in->layout[buffer].rate = (uint32_t)rv_msg_u(l, @selector(stepRate), 1);
++        ++n;
++    }
++    in->index_buffer = (uint32_t)rv_msg_u(sid, @selector(indexBufferIndex), 0);
++    in->index_32 = rv_msg_u(sid, @selector(indexType), 0) == 1;
++    return n;
++}
++#endif
+ static id rv_new_air_compute_pipeline(MalumV3DMTLDevice *dev, id fn, id desc, NSError **err) {
+     char msg[384];
+     NSString *nm = [fn respondsToSelector:@selector(name)] ? [fn name] : nil;
+@@ -1439,8 +1516,19 @@
+         snprintf(msg, sizeof(msg), "compute pipeline %s: V3D compute back end unavailable", name);
+     } else {
+         char emsg[320];
++#ifdef MALUM_RK3588_MALI_METAL
++        struct mf_air_stage_input in;
++        const int input = rv_cs_stage_input(desc, &in);
++        struct mfcs_pipeline *mp = NULL;
++        if (input < 0)
++            snprintf(emsg, sizeof(emsg), "stageInputDescriptor: a stride that is set with the buffer");
++        else
++            mp = mfcs_pipeline_create_with_input(bytes, len, name, NULL, linked, nlinked, input ? &in : NULL,
++                                                 emsg, sizeof(emsg));
++#else
+         struct mfcs_pipeline *mp =
+             mfcs_pipeline_create_linked(bytes, len, name, NULL, linked, nlinked, emsg, sizeof(emsg));
++#endif
+         if (mp && mfcs_pipeline_tile_rt_mask(mp)) {
+             mfcs_pipeline_destroy(mp);
+             mp = NULL;
+@@ -2376,6 +2464,7 @@
+         rv_desc_dylibs(desc, @selector(insertLibraries), "compute pipeline: insertLibraries", why,
+                        sizeof(why)))
+         return why;
++#ifndef MALUM_RK3588_MALI_METAL
+     id sid = rv_msg_o(desc, @selector(stageInputDescriptor));
+     id attrs = rv_msg_o(sid, @selector(attributes));
+     for (NSUInteger i = 0; attrs && i < 31; ++i) {
+@@ -2388,6 +2477,7 @@
+             return why;
+         }
+     }
++#endif
+     return NULL;
+ }
+ - (id)rvNewCSWithDescriptor:(id)desc error:(NSError **)err {
+@@ -2442,7 +2532,7 @@
+     (void)desc; (void)v; if (em) *em = nil; return [self newComputePipelineStateWithFunction:nil error:NULL];
+ }
+ - (id)newArgumentEncoderWithArguments:(id)args {
+-    (void)args;
++    if (args) return rv_described_arguments(self, args);
+     MalumV3DArgumentEncoder *ae = [[MalumV3DArgumentEncoder alloc] init];
+     ae->_device = self;
+     return ae;
+--- a/drivers/v3d71/metal/plugin/objects.inc
++++ b/drivers/v3d71/metal/plugin/objects.inc
+@@ -132,7 +132,8 @@
+      * stored one after the other, each _rvLvlPitch[l] x (level height) bytes (rv_tex_image); a
+      * view's first array slice in its root texture. A 4x texture (RV_TEX_2D_MS) keeps its
+      * samples as V3D's tile buffer stores them: rows of 2 x width pixels, 2 x height of them,
+-     * sample s of pixel (x, y) at (2x + (s & 1), 2y + (s >> 1)); _pitch is such a row's */
++     * sample s of pixel (x, y) at (2x + (s & 1), 2y + (s >> 1)); _pitch is such a row's.
++     * On Mali: RV_MS_ROWS */
+     uint8_t _rvKind;
+     NSUInteger _rvImgs, _rvDepth, _rvBaseSlice;
+     NSUInteger _ioPlane;           /* retained IOSurface root owns the selected plane */
+@@ -465,7 +466,10 @@
+     MalumV3DBuffer *_argBuf;
+     NSUInteger _argOff;
+     NSString *_label;
+-    uint8_t _scratch[256];
++    void *_scratch; /* as large as the whole struct, for constants that have no place in the application's buffer */
++    /* where the function's struct has the entries; without it, entry n is at byte 8n (arguments.h) */
++    struct mf_air_argument *_entries;
++    uint32_t _entryCount, _size, _align;
+ }
+ - (id)device;
+ - (NSUInteger)encodedLength;
+@@ -616,8 +620,10 @@
+     /* lodMinClamp, lodMaxClamp, maxAnisotropy */
+     float _rvLodMin, _rvLodMax;
+     uint8_t _rvAniso;
++    uint64_t _resId; /* what an argument buffer holds */
+ }
+ - (id)device;
++- (uint64_t)gpuResourceID;
+ @end
+ 
+ @interface MalumV3DHeap : NSObject {
+@@ -816,7 +822,7 @@
+     MalumV3DCommandBuffer *_cb;
+     MalumV3DComputePipelineState *_pso;
+     MalumV3DBuffer *_boundBufs[31];
+-    MalumV3DTexture *_boundTexs[16];
++    MalumV3DTexture *_boundTexs[MFCS_MAX_TEXTURES];
+     uint8_t _inlineBytes[12][256];
+     NSUInteger _inlineLens[12];
+     NSUInteger _boundOffs[31];
+@@ -834,6 +840,8 @@
+     NSString *_label;
+     NSUInteger _dispatchType; /* MTLDispatchType the encoder was made with */
+     BOOL _usesIndirect;       /* useResource / useHeap: kernels may reach more than the bound resources */
++    id *_used;                /* those resources and heaps */
++    NSUInteger _usedCount, _usedCap;
+     /* the plug-in's own copies: the bytes the dispatch uses of buffers 0 and 1, from their offsets on */
+     uint32_t _rvTouch[2];
+ }
+--- a/drivers/v3d71/metal/plugin/pipeline_objects.inc
++++ b/drivers/v3d71/metal/plugin/pipeline_objects.inc
+@@ -265,9 +265,102 @@
+ }
+ @end
+ 
+-static uint8_t *argument_field(MalumV3DArgumentEncoder *encoder, NSUInteger index) {
++/* constant: the application may write everything from there to the end of the entry's array, else an address or an ID goes in */
++static uint8_t *argument_field(MalumV3DArgumentEncoder *encoder, NSUInteger index, int constant) {
+     MalumV3DBuffer *buffer = encoder->_argBuf;
+-    return buffer ? malum_argument_slot(buffer->_contents, buffer->_length, encoder->_argOff, index) : NULL;
++    if (!buffer) return NULL;
++    if (!encoder->_entries) {
++        if (constant && index < MALUM_ARGUMENT_BYTES / sizeof(uint64_t))
++            return malum_argument_place(buffer->_contents, buffer->_length, encoder->_argOff, index * sizeof(uint64_t),
++                                        MALUM_ARGUMENT_BYTES - index * sizeof(uint64_t));
++        return malum_argument_slot(buffer->_contents, buffer->_length, encoder->_argOff, index);
++    }
++    for (uint32_t i = 0; i < encoder->_entryCount; ++i) {
++        const struct mf_air_argument *e = &encoder->_entries[i];
++        if (index >= e->first && index - e->first < e->count)
++            return malum_argument_place(buffer->_contents, buffer->_length, encoder->_argOff,
++                                        e->offset + (index - e->first) * e->stride,
++                                        constant ? (e->first + e->count - index - 1) * (uint64_t)e->stride + e->size
++                                                 : sizeof(uint64_t));
++    }
++    return NULL;
++}
++/* An encoder for the struct that a function's argument buffer 'index' has. nil: it has none, or its AIR can't be read. */
++static MalumV3DArgumentEncoder *rv_function_arguments(MalumV3DMTLDevice *device, id function, NSUInteger index) {
++    id bitcode = [function respondsToSelector:@selector(bitcodeData)] ? [function bitcodeData] : nil;
++    NSString *name = [function name];
++    char why[160] = "the function has no AIR";
++    struct mf_air_reflection *r =
++        bitcode ? mf_air_reflect([bitcode bytes], [bitcode length], name ? [name UTF8String] : NULL, why, sizeof(why)) : NULL;
++    if (r) snprintf(why, sizeof(why), "the function has no argument buffer there");
++    MalumV3DArgumentEncoder *ae = nil;
++    for (uint32_t i = 0; r && i < r->count && !ae; ++i) {
++        const struct mf_air_binding *b = &r->bindings[i];
++        const uint32_t count = b->kind == MF_AIR_BUFFER && b->index == index ? mf_air_arguments(&b->type, NULL, 0) : 0;
++        if (!count) continue;
++        ae = [[MalumV3DArgumentEncoder alloc] init];
++        ae->_device = device;
++        ae->_entries = calloc(count, sizeof(*ae->_entries));
++        ae->_entryCount = ae->_entries ? mf_air_arguments(&b->type, ae->_entries, count) : 0;
++        ae->_size = b->size;
++        ae->_align = b->align;
++    }
++    mf_air_reflection_free(r);
++    if (!ae) {
++        char m[300];
++        snprintf(m, sizeof(m), "no argument encoder for buffer %lu of %s: %s", (unsigned long)index,
++                 name ? [name UTF8String] : "a function", why);
++        malum_public_log(m);
++    }
++    return ae;
++}
++/* Bytes of an MTLDataType in a struct, and its alignment. 0: no constant */
++static uint32_t rv_constant_size(NSUInteger type, uint32_t *align) {
++    static const struct {
++        uint8_t first, bytes; /* the scalar; the vectors of 2 to 4 follow */
++    } scalars[] = {{3, 4}, {16, 2}, {29, 4}, {33, 4}, {37, 2}, {41, 2}, {45, 1}, {49, 1}, {53, 1}, {81, 8}, {85, 8}, {121, 2}};
++    for (unsigned i = 0; i < sizeof(scalars) / sizeof(scalars[0]); ++i)
++        if (type >= scalars[i].first && type < scalars[i].first + 4u) {
++            const uint32_t n = (uint32_t)type - scalars[i].first + 1;
++            return *align = scalars[i].bytes * (n == 3 ? 4 : n);
++        }
++    /* float2x2 to float4x4 are 7 to 15, the same of half 20 to 28: columns 2 to 4, each with rows 2 to 4 */
++    if ((type < 7 || type > 15) && (type < 20 || type > 28)) return 0;
++    const uint32_t k = (uint32_t)type - (type < 16 ? 7 : 20);
++    *align = (type < 16 ? 4 : 2) * (k % 3 ? 4 : 2);
++    return *align * (k / 3 + 2);
++}
++/* An encoder for MTLArgumentDescriptors: the struct has them in the order of their indices */
++static MalumV3DArgumentEncoder *rv_described_arguments(MalumV3DMTLDevice *device, id descriptors) {
++    const NSUInteger count = [descriptors count];
++    MalumV3DArgumentEncoder *ae = [[MalumV3DArgumentEncoder alloc] init];
++    ae->_device = device;
++    ae->_entries = calloc(count ? count : 1, sizeof(*ae->_entries));
++    ae->_align = 8;
++    uint32_t end = 0;
++    for (NSUInteger done = 0, from = 0; ae->_entries && done < count; ++done) {
++        id next = nil; /* the lowest index from 'from' on */
++        for (NSUInteger i = 0; i < count; ++i) {
++            id d = [descriptors objectAtIndexedSubscript:i];
++            if (rv_msg_u(d, @selector(index), 0) >= from &&
++                (!next || rv_msg_u(d, @selector(index), 0) < rv_msg_u(next, @selector(index), 0)))
++                next = d;
++        }
++        if (!next) break; /* two have the same index */
++        const NSUInteger index = rv_msg_u(next, @selector(index), 0), length = rv_msg_u(next, @selector(arrayLength), 0),
++                         wanted = rv_msg_u(next, @selector(constantBlockAlignment), 0);
++        uint32_t align = 8, size = rv_constant_size(rv_msg_u(next, @selector(dataType), 0), &align);
++        if (!size) size = align = 8; /* a pointer, texture or sampler */
++        if (wanted > align) align = (uint32_t)wanted;
++        end = (end + align - 1) / align * align;
++        ae->_entries[ae->_entryCount++] =
++            (struct mf_air_argument){(uint32_t)index, length ? (uint32_t)length : 1, end, size, size};
++        end += size * (length ? (uint32_t)length : 1);
++        if (align > ae->_align) ae->_align = align;
++        from = index + 1;
++    }
++    ae->_size = (end + ae->_align - 1) / ae->_align * ae->_align;
++    return ae;
+ }
+ 
+ @implementation MalumV3DArgumentEncoder
+@@ -277,14 +370,16 @@
+ - (void)dealloc {
+     if (_argBuf) [_argBuf release];
+     if (_label) [_label release];
++    free(_entries);
++    free(_scratch);
+     [super dealloc];
+ }
+ - (id)device { return _device; }
+ - (NSUInteger)encodedLength {
+-    return MALUM_ARGUMENT_BYTES;
++    return _entries ? _size : MALUM_ARGUMENT_BYTES;
+ }
+ - (NSUInteger)alignment {
+-    return MALUM_ARGUMENT_ALIGN;
++    return _entries && _align > MALUM_ARGUMENT_ALIGN ? _align : MALUM_ARGUMENT_ALIGN;
+ }
+ - (void)setArgumentBuffer:(id)buf offset:(NSUInteger)off {
+     malum_assign_retained((id *)&_argBuf, buf, "MalumV3DBuffer");
+@@ -292,10 +387,10 @@
+     _argOff = off;
+ }
+ - (void)setArgumentBuffer:(id)buf startOffset:(NSUInteger)off arrayElement:(NSUInteger)el {
+-    [self setArgumentBuffer:buf offset:malum_argument_offset(off, el)];
++    [self setArgumentBuffer:buf offset:_entries ? off + el * _size : malum_argument_offset(off, el)];
+ }
+ - (void)setBuffer:(id)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
+-    uint8_t *field = argument_field(self, idx);
++    uint8_t *field = argument_field(self, idx, 0);
+     if (field) malum_encode(field, buf ? [(MalumV3DBuffer *)buf gpuAddress] + off : 0);
+ }
+ - (void)setBuffers:(const id *)bufs offsets:(const NSUInteger *)offs withRange:(NSRange)r {
+@@ -303,7 +398,7 @@
+         [self setBuffer:(bufs ? bufs[i] : nil) offset:(offs ? offs[i] : 0) atIndex:r.location + i];
+ }
+ - (void)setTexture:(id)tex atIndex:(NSUInteger)idx {
+-    uint8_t *field = argument_field(self, idx);
++    uint8_t *field = argument_field(self, idx, 0);
+     if (field) malum_encode(field, tex ? [(MalumV3DTexture *)tex gpuResourceID] : 0);
+ }
+ - (void)setTextures:(const id *)texs withRange:(NSRange)r {
+@@ -311,16 +406,18 @@
+         [self setTexture:(texs ? texs[i] : nil) atIndex:r.location + i];
+ }
+ - (void)setSamplerState:(id)s atIndex:(NSUInteger)idx {
+-    uint8_t *field = argument_field(self, idx);
+-    if (field) malum_encode(field, s != nil);
++    uint8_t *field = argument_field(self, idx, 0);
++    if (field) malum_encode(field, malum_is_cls(s, "MalumV3DSamplerState") ? [(MalumV3DSamplerState *)s gpuResourceID] : 0);
+ }
+ - (void)setSamplerStates:(const id *)s withRange:(NSRange)r {
+     for (NSUInteger i = 0; i < r.length; ++i)
+         [self setSamplerState:(s ? s[i] : nil) atIndex:r.location + i];
+ }
+ - (void *)constantDataAtIndex:(NSUInteger)idx {
+-    uint8_t *field = argument_field(self, idx);
+-    return field ? field : _scratch;
++    uint8_t *field = argument_field(self, idx, 1);
++    if (field) return field;
++    if (!_scratch) _scratch = calloc(1, _entries && _size > MALUM_ARGUMENT_BYTES ? _size : MALUM_ARGUMENT_BYTES);
++    return _scratch;
+ }
+ - (NSString *)label { return _label; }
+ - (void)setLabel:(NSString *)label { if (_label) [_label release]; _label = label ? [label retain] : nil; }
+@@ -366,5 +463,12 @@
+ - (uint64_t)globalTraceObjectID {
+     return (uint64_t)(uintptr_t)self;
+ }
++- (void)dealloc {
++    retire_sampler(self);
++    [super dealloc];
++}
++- (uint64_t)gpuResourceID {
++    return sampler_resource_id(self);
++}
+ - (id)device { return _device; }
+ @end
+--- a/drivers/v3d71/metal/plugin/runtime.inc
++++ b/drivers/v3d71/metal/plugin/runtime.inc
+@@ -116,6 +116,7 @@
+ extern void *IOSurfaceCopyValue(void *buffer, void *key);
+ extern void *IOSurfaceCreate(void *properties);
+ extern uint32_t IOSurfaceGetPixelFormat(void *buffer);
++extern size_t IOSurfaceGetCompressionTypeOfPlane(void *surface, size_t planeIndex); /* 0: none */
+ 
+ #include "rv_handlers.h"
+ #include "rv_overlap.h"
+@@ -150,6 +151,7 @@
+ extern void *method_setImplementation(void *m, void *imp);
+ extern SEL sel_registerName(const char *name);
+ #include "mfcs.h"       /* Metal compute/render pipelines from AIR (V3D or RK3588 Mali-G610 Gallium) */
++#include "air_stage_input.h"
+ #define mfrp_backend_available(conn) mfcs_init(conn)
+ #ifdef MALUM_RK3588_MALI_METAL
+ #include "mali_gallium_present.h"
+--- a/drivers/v3d71/metal/plugin/surfaces.inc
++++ b/drivers/v3d71/metal/plugin/surfaces.inc
+@@ -369,6 +369,13 @@
+ static NSUInteger rv_plane_bpp(MalumV3DTexture *t, int plane) {
+     return plane == RV_PLANE_STENCIL ? 1 : plane == RV_PLANE_DEPTH ? 4 : malum_bpp(t->_pixelFormat);
+ }
++/* How a 4x texture keeps the samples of its pixels: V3D's tile buffer stores a pixel as a block of 2 x 2; Mali writes an
++ * image for each sample, one after the other, which is rows of the same width and four times as many. */
++#ifdef MALUM_RK3588_MALI_METAL
++enum { RV_MS_COLUMNS = 1, RV_MS_ROWS = 4 };
++#else
++enum { RV_MS_COLUMNS = 2, RV_MS_ROWS = 2 };
++#endif
+ /* one of the two is depth and stencil, and the other has no such plane to copy to or from */
+ static BOOL rv_planes_differ(MalumV3DTexture *a, MalumV3DTexture *b) {
+     const int pa = rv_tex_plane(a, 0), pb = rv_tex_plane(b, 0);
+@@ -381,7 +388,8 @@
+     uint8_t *p = NULL;
+     NSUInteger lp = 0, lw = 0, lh = 0;
+     if (!malum_tex_level(t, level, &p, &lp, &lw, &lh)) return;
+-    if (t->_rvKind == 6 /* RV_TEX_2D_MS: the samples are stored as pixels */) lw *= 2, lh *= 2;
++    if (t->_rvKind == 6 /* RV_TEX_2D_MS: the samples are stored as pixels */)
++        lw *= RV_MS_COLUMNS, lh *= RV_MS_ROWS;
+     p += y / lh * lh * lp;
+     y %= lh;
+     if (plane == RV_PLANE_STENCIL) {
+--- a/drivers/v3d71/metal/plugin/textures.inc
++++ b/drivers/v3d71/metal/plugin/textures.inc
+@@ -182,8 +182,9 @@
+         why = "a cube array view of slices not a multiple of 6";
+     else if (rv_swz_norm(sw) == 0xffffffffu)
+         why = "swizzle channel value above 5 (not a MTLTextureSwizzle)";
+-    else if (malum_block_side(pf) != malum_block_side(root->_pixelFormat) ||
+-             (malum_block_side(pf) > 1 && (!malum_compressed_supported(pf) || vk != RV_TEX_2D)))
++    else if (malum_block_w(pf) != malum_block_w(root->_pixelFormat) ||
++             malum_block_h(pf) != malum_block_h(root->_pixelFormat) ||
++             (malum_block_w(pf) > 1 && !malum_compressed_supported(pf)))
+         why = "incompatible compressed texture view";
+     else if (pf != 261u ? malum_bpp(pf) != malum_bpp(root->_pixelFormat) /* X32_Stencil8: its stencil */
+                         : root->_pixelFormat != 260u)
+@@ -218,8 +219,10 @@
+     if (!haveLevel) return nil;
+     /* the view's first slice in the root; its images follow on every level as in the root */
+     const NSUInteger absSlice = _rvKind == RV_TEX_3D ? 0 : _rvBaseSlice + sl.location;
+-    basePtr += absSlice * basePitch * baseH;
+-    const NSUInteger baseOff = (absBase == 0 ? 0 : root->_rvLvlOff[absBase]) + absSlice * basePitch * baseH;
++    const NSUInteger bh = malum_block_h(pf);
++    const NSUInteger sliceOff = absSlice * basePitch * malum_blocks(baseH, bh);
++    basePtr += sliceOff;
++    const NSUInteger baseOff = (absBase == 0 ? 0 : root->_rvLvlOff[absBase]) + sliceOff;
+     MalumV3DTexture *v = [[MalumV3DTexture alloc] init];
+     v->_viewOf = [root retain];
+     v->_device = root->_device;
+@@ -229,7 +232,7 @@
+     v->_width = baseW;
+     v->_height = baseH;
+     v->_pitch = basePitch;
+-    v->_bytesLen = basePitch * malum_blocks(baseH, malum_block_side(pf));
++    v->_bytesLen = basePitch * malum_blocks(baseH, bh);
+     v->_contents = basePtr;
+     v->_iosurface = root->_iosurface;
+     v->_ioLockOpts = root->_ioLockOpts;
+@@ -253,7 +256,7 @@
+     v->_rvLvlPitch[0] = basePitch;
+     for (NSUInteger l = 1; l < lv.length && l < RV_MAX_LEVELS; ++l) {
+         const NSUInteger rl = absBase + l, rh = root->_height >> rl ? root->_height >> rl : 1;
+-        v->_rvLvlOff[l] = root->_rvLvlOff[rl] + absSlice * root->_rvLvlPitch[rl] * rh - baseOff;
++        v->_rvLvlOff[l] = root->_rvLvlOff[rl] + absSlice * root->_rvLvlPitch[rl] * malum_blocks(rh, bh) - baseOff;
+         v->_rvLvlPitch[l] = root->_rvLvlPitch[rl];
+     }
+     v->_rvKind = (uint8_t)vk;
+@@ -369,8 +372,8 @@
+     MalumBox box = {region.origin.x,   region.origin.y,    volume ? region.origin.z : slice,
+                     region.size.width, region.size.height, volume ? region.size.depth : 1};
+     MalumTransfer plan;
+-    const NSUInteger side = malum_block_side(t->_pixelFormat);
+-    if ((side > 1 && !malum_block_region(&layout, &box, side)) ||
++    const NSUInteger bw = malum_block_w(t->_pixelFormat), bh = malum_block_h(t->_pixelFormat);
++    if ((bw > 1 && !malum_block_region(&layout, &box, bw, bh)) ||
+         __builtin_add_overflow(t->_rvViewBaseOff, level ? t->_rvLvlOff[level] : 0, &layout.offset) ||
+         !malum_transfer_plan(layout, box, stride, &plan)) {
+         rv_tex_io_refused(t, operation, region, level, slice);
+--- a/drivers/v3d71/metal/plugin/texture_table.inc
++++ b/drivers/v3d71/metal/plugin/texture_table.inc
+@@ -133,6 +133,39 @@
+     return result;
+ }
+ 
++/* Samplers in argument buffers: a table of their own, with the textures' lock */
++static MalumTextureTable samplers;
++static uint64_t sampler_resource_id(MalumV3DSamplerState *sampler) {
++    malum_tex_lock();
++    if (!sampler->_resId) sampler->_resId = malum_publish_texture(&samplers, sampler);
++    const uint64_t result = sampler->_resId;
++    malum_tex_unlock();
++    return result;
++}
++static void retire_sampler(MalumV3DSamplerState *sampler) {
++    malum_tex_lock();
++    if (sampler->_resId) malum_retire_texture(&samplers, sampler->_resId, sampler);
++    malum_tex_unlock();
++}
++static MalumV3DSamplerState *retain_sampler(uint64_t token) {
++    if ((token >> 32) != (malum_texture_tag >> 32) || !malum_texture_slot(token)) return nil;
++    malum_tex_lock();
++    MalumV3DSamplerState *result = [(MalumV3DSamplerState *)malum_find_texture(&samplers, token) retain];
++    malum_tex_unlock();
++    return result;
++}
++/* The buffer that an address in an argument buffer is in, of those that an encoder uses: buffers and heaps */
++static MalumV3DBuffer *rv_buffer_at(const id *used, NSUInteger count, uint64_t address) {
++    for (NSUInteger k = address ? count : 0; k; --k) {
++        MalumV3DBuffer *b = malum_is_cls(used[k - 1], "MalumV3DBuffer") ? used[k - 1]
++                            : malum_is_cls(used[k - 1], "MalumV3DHeap") ? ((MalumV3DHeap *)used[k - 1])->_back
++                                                                        : nil;
++        const uint64_t base = b ? [b gpuAddress] : 0;
++        if (b && address >= base && address - base < b->_length) return b;
++    }
++    return nil;
++}
++
+ static MalumBitmap texture_bitmap(MalumV3DTexture *tex) {
+     return (MalumBitmap){tex->_contents, tex->_pitch,  tex->_bytesLen,
+                          tex->_width,    tex->_height, tex->_pixelFormat};
+--- a/drivers/v3d71/metal/transfer.h
++++ b/drivers/v3d71/metal/transfer.h
+@@ -31,16 +31,15 @@
+            (extent % side == 0 || extent == limit - origin);
+ }
+ 
+-static inline int malum_block_region(MalumLevel *l, MalumBox *b, size_t side) {
+-    if (!malum_block_range(b->x, b->width, l->width, side) ||
+-        !malum_block_range(b->y, b->height, l->height, side))
++static inline int malum_block_region(MalumLevel *l, MalumBox *b, size_t bw, size_t bh) {
++    if (!malum_block_range(b->x, b->width, l->width, bw) || !malum_block_range(b->y, b->height, l->height, bh))
+         return 0;
+-    l->width = malum_blocks(l->width, side);
+-    l->height = malum_blocks(l->height, side);
+-    b->x /= side;
+-    b->y /= side;
+-    b->width = malum_blocks(b->width, side);
+-    b->height = malum_blocks(b->height, side);
++    l->width = malum_blocks(l->width, bw);
++    l->height = malum_blocks(l->height, bh);
++    b->x /= bw;
++    b->y /= bh;
++    b->width = malum_blocks(b->width, bw);
++    b->height = malum_blocks(b->height, bh);
+     return 1;
+ }
+ 

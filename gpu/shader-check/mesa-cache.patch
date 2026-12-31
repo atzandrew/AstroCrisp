@@ -1,0 +1,59 @@
+The shader cache's folder comes from the program that contains Mesa (disk_cache_use_directory), not through the environment. So a process
+that has changed its user, such as macOS's WindowServer and loginwindow, has a cache, too. Mesa refuses one there (__normal_user), because
+the folder could come from the environment of whoever started the process.
+--- a/src/util/disk_cache.h	2026-12-31 02:53:56.517385048 -0800
++++ b/src/util/disk_cache.h	2026-12-31 02:54:05.769950819 -0800
+@@ -136,6 +136,14 @@
+ #ifdef ENABLE_SHADER_CACHE
+ 
+ /**
++ * The folder for the caches that are created from now on, chosen by the program that contains Mesa, which has checked
++ * that it belongs to the effective user and that nobody else can write to it. It goes before what the environment says,
++ * and so also serves a process that has changed its user (issetugid()), where the environment is not to be trusted.
++ */
++void
++disk_cache_use_directory(const char *path);
++
++/**
+  * Create a new cache object.
+  *
+  * This function creates the handle necessary for all subsequent cache_*
+--- a/src/util/disk_cache_os.c	2026-12-31 02:53:56.517436131 -0800
++++ b/src/util/disk_cache_os.c	2026-12-31 02:54:05.770192902 -0800
+@@ -81,6 +81,18 @@
+ 
+ #ifdef ENABLE_SHADER_CACHE
+ 
++/* Set before the first cache is created */
++static char chosen_directory[4096];
++
++void
++disk_cache_use_directory(const char *path)
++{
++   const size_t length = strlen(path);
++
++   if (length < sizeof(chosen_directory))
++      memcpy(chosen_directory, path, length + 1);
++}
++
+ #if DETECT_OS_WINDOWS
+ /* TODO: implement disk cache support on windows */
+ 
+@@ -987,7 +999,7 @@
+          cache_dir_name = CACHE_DIR_NAME_DB;
+    }
+ 
+-   const char *path = os_get_option_secure("MESA_SHADER_CACHE_DIR");
++   const char *path = chosen_directory[0] ? chosen_directory : os_get_option_secure("MESA_SHADER_CACHE_DIR");
+ 
+    if (!path) {
+       path = os_get_option_secure("MESA_GLSL_CACHE_DIR");
+@@ -1080,7 +1092,7 @@
+ disk_cache_enabled()
+ {
+    /* If running as a users other than the real user disable cache */
+-   if (!__normal_user())
++   if (!__normal_user() && !chosen_directory[0])
+       return false;
+ 
+    /* At user request, disable shader cache entirely.

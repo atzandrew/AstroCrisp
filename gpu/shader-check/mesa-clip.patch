@@ -1,0 +1,13 @@
+Patch to Mesa 26.3.2 (MIT): clipping in the fragment shader looked for the entry point by its name, "main". Metal's functions have
+other names, and the shader cache keeps none, so it crashed or did nothing. ../device-test checks it ("[[clip_distance]]").
+--- a/src/compiler/nir/nir_lower_clip.c
++++ b/src/compiler/nir/nir_lower_clip.c
+@@ -715,7 +715,7 @@
+    }
+ 
+    nir_foreach_function_with_impl(function, impl, shader) {
+-      if (!strcmp(function->name, "main")) {
++      if (function->is_entrypoint) {
+          lower_clip_fs(impl, ucp_enables, driver_location, use_clipdist_array,
+                        use_load_interp);
+       }

@@ -21,7 +21,7 @@ P
 pids=(); O=()
 one() { local o="$OUT/$(basename "${1%.*}").o"; O+=("$o"); mac-cc "${FLAGS[@]}" -c "$1" -o "$o" & pids+=($!); }
 for f in "$METAL"/mali_{gallium_{ctx,formats},imageblock,shader_cache}.c "$OUT"/mali_gallium_{pipeline,compute,queue,render,submit,worker}.c \
-  "$METAL/mali_air_nir.c" /src/combine_threads.c "$RT"/{air2nir,air_stitch,air_reflect,mfcs_zstd_stubs}.c "$METAL"/drm/malum_drm_{call,map}.c; do one "$f"; done
+  "$METAL/mali_air_nir.c" /src/combine_threads.c /src/meet_at_barriers.c "$RT"/{air2nir,air_stitch,air_reflect,mfcs_zstd_stubs}.c "$METAL"/drm/malum_drm_{call,map}.c; do one "$f"; done
 for p in "${pids[@]}"; do wait "$p"; done; pids=()
 (FLAGS+=(-Dmalum_drm_clear_loss=panthor_clear_loss); mac-cc "${FLAGS[@]}" -c "$METAL/drm/malum_drm_sync.c" -o "$OUT/malum_drm_sync.o") & pids+=($!); O+=("$OUT/malum_drm_sync.o") # panfrost_calls.c wraps it
 one /mac/panfrost_calls.c; one /ac/gpu/macos/gpu.c

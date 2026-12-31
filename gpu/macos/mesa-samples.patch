@@ -1,0 +1,126 @@
+Patch to Mesa 26.3.2 (MIT), for Panfrost: linear memory that somebody else allocated can also be a multisample image (the samples follow
+each other, an image each: how Panfrost lays out its own) and a depth and stencil image in one (the stencil image behind the depth image).
+Without it a 4x texture or a Depth32Float_Stencil8 of Metal could only be a copy.
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -199,6 +199,11 @@
+       pipe_resource_reference(
+          (struct pipe_resource **)&rsrc->shadow_image, NULL);
+ 
++   /* That of a created one belongs to u_transfer_helper */
++   if (rsrc->imported_stencil)
++      pipe_resource_reference(
++         (struct pipe_resource **)&rsrc->separate_stencil, NULL);
++
+    if (rsrc->bo) {
+       if (rsrc->owns_label) {
+          /* The resource owns the label, which it dynamically allocated, so
+@@ -299,10 +304,12 @@
+    return !(drm_is_afbc(mod) || drm_is_afrc(mod) || drm_is_mtk_tiled(mod));
+ }
+ 
++/* bo: the memory, if it is imported already */
+ static struct pipe_resource *
+-panfrost_resource_from_handle(struct pipe_screen *pscreen,
++panfrost_resource_from_memory(struct pipe_screen *pscreen,
+                               const struct pipe_resource *templat,
+-                              struct winsys_handle *whandle, unsigned usage)
++                              struct winsys_handle *whandle,
++                              struct panfrost_bo *bo)
+ {
+    PAN_TRACE_FUNC(PAN_TRACE_GL_RESOURCE);
+ 
+@@ -375,7 +382,14 @@
+       return NULL;
+    }
+ 
+-   int ret = panfrost_resource_import_bo(rsc, dev, whandle->handle);
++   int ret = 0;
++   if (bo) {
++      panfrost_bo_reference(bo);
++      rsc->bo = bo;
++      pan_crc_state_set_ptr(&rsc->crc_state, &bo->ptr);
++   } else {
++      ret = panfrost_resource_import_bo(rsc, dev, whandle->handle);
++   }
+    /* Sometimes an import can fail e.g. on an invalid buffer fd, out of
+     * memory space to mmap it etc.
+     */
+@@ -399,6 +413,47 @@
+    return prsc;
+ }
+ 
++static struct pipe_resource *
++panfrost_resource_from_handle(struct pipe_screen *pscreen,
++                              const struct pipe_resource *templat,
++                              struct winsys_handle *whandle, unsigned usage)
++{
++   if (templat->format != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ||
++       whandle->stride == 0)
++      return panfrost_resource_from_memory(pscreen, templat, whandle, NULL);
++
++   /* Depth and stencil are two images to us, as in what we create. In linear
++    * memory the stencil follows the depth, with its rows on 64 bytes. */
++   struct pipe_resource t = *templat;
++   struct winsys_handle handle = *whandle;
++
++   if ((whandle->modifier != DRM_FORMAT_MOD_LINEAR &&
++        whandle->modifier != DRM_FORMAT_MOD_INVALID) ||
++       t.array_size > 1 || t.last_level)
++      return NULL;
++
++   t.format = PIPE_FORMAT_Z32_FLOAT;
++   struct pipe_resource *depth =
++      panfrost_resource_from_memory(pscreen, &t, &handle, NULL);
++   if (!depth)
++      return NULL;
++
++   t.format = PIPE_FORMAT_S8_UINT;
++   handle.offset += pan_resource(depth)->plane.layout.data_size_B;
++   handle.stride = ALIGN_POT(t.width0, 64);
++   struct pipe_resource *stencil = panfrost_resource_from_memory(
++      pscreen, &t, &handle, pan_resource(depth)->bo);
++   if (!stencil) {
++      pipe_resource_reference(&depth, NULL);
++      return NULL;
++   }
++
++   depth->format = templat->format;
++   pan_resource(depth)->separate_stencil = pan_resource(stencil);
++   pan_resource(depth)->imported_stencil = true;
++   return depth;
++}
++
+ static void
+ panfrost_set_resource_label(UNUSED struct pipe_screen *pscreen,
+                             struct pipe_resource *presource,
+--- a/src/gallium/drivers/panfrost/pan_resource.h
++++ b/src/gallium/drivers/panfrost/pan_resource.h
+@@ -57,6 +57,7 @@
+    struct renderonly_scanout *scanout;
+ 
+    struct panfrost_resource *separate_stencil;
++   bool imported_stencil; /* separate_stencil is ours to release */
+ 
+    /* image created when detiling a resource whose
+       constant modifier we cannot change */
+--- a/src/panfrost/lib/pan_layout.c
++++ b/src/panfrost/lib/pan_layout.c
+@@ -84,13 +84,15 @@
+ 
+    const bool use_explicit_layout = layout_constraints.wsi_row_pitch_B != 0;
+ 
+-   /* Explicit stride only works with single-sample 2D image without CRC.
++   /* Explicit stride only works with 2D image without CRC. In a linear image,
++    * the samples of a multisample one follow each other, a whole image each.
+     * Array images are allowed when an explicit array pitch is provided.
+     * In a linear mipmap, the stride and the offset are those of level 0, and
+     * the other levels follow it as in a native image.
+     */
+    if (use_explicit_layout &&
+-       (props->extent_px.depth > 1 || props->nr_samples > 1 ||
++       (props->extent_px.depth > 1 ||
++        (props->nr_samples > 1 && props->modifier != DRM_FORMAT_MOD_LINEAR) ||
+         props->dim != MALI_TEXTURE_DIMENSION_2D ||
+         (props->nr_slices > 1 && props->modifier != DRM_FORMAT_MOD_LINEAR) ||
+         props->crc))

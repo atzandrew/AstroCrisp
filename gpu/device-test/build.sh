@@ -2,6 +2,8 @@
 # Builds build/device-test/device_test: Malum's Mali render code for macOS, unchanged but for the GPU's version, on Linux's
 # panfrost. Runs in the container of ../shader-check, after its build.sh, with the same folders and
 #   /test   this folder (read-only)
+#   /st     ../shader-test (read-only)
+#   /metal  ../metal (read-only)
 set -euo pipefail
 SHARED=/w/shader-check; OUT=/w/device-test; mkdir -p "$OUT/o"
 METAL=/w/shader-check/mali-g610/metal # a copy with our changes: ../shader-check/build.sh
@@ -26,21 +28,25 @@ FLAGS=(-std=gnu11 -O2 -g -w -D_GNU_SOURCE -include /test/linux/malum_calls.h -in
 sed 's/\*handles\[MESA_SHADER_STAGES\]/*handles[MESA_SHADER_MESH_STAGES]/' "$METAL/mali_gallium_pipeline.c" > "$OUT/o/mali_gallium_pipeline.c"
 grep -q 'handles\[MESA_SHADER_MESH_STAGES\]' "$OUT/o/mali_gallium_pipeline.c"
 pids=(); objects=()
-for f in "$METAL"/mali_{gallium_{compute,ctx,formats,queue,render,submit,worker},imageblock,shader_cache}.c "$OUT/o/mali_gallium_pipeline.c" "$METAL/mali_air_nir.c" /src/combine_threads.c \
-  "$RT"/{air2nir,air_stitch,air_reflect,mfcs_zstd_stubs}.c /test/panfrost_bo.c /test/device_test.c; do
+for f in "$METAL"/mali_{gallium_{compute,ctx,formats,queue,render,submit,worker},imageblock,shader_cache}.c "$OUT/o/mali_gallium_pipeline.c" "$METAL/mali_air_nir.c" /src/combine_threads.c /src/meet_at_barriers.c \
+  "$RT"/{air2nir,air_stitch,air_reflect,mfcs_zstd_stubs}.c /test/panfrost_bo.c; do
   o="$OUT/o/$(basename "$f" .c).o"; objects+=("$o")
   clang "${FLAGS[@]}" -c "$f" -o "$o" & pids+=($!)
 done
 clang++ -std=c++17 -O2 -fno-rtti -fno-exceptions -DNDEBUG -c "$RT/air2nir_passes.cpp" -o "$OUT/o/passes.o" & pids+=($!)
+for f in /test/device_test.c /test/samples_test.c /st/run_cases.c; do clang "${FLAGS[@]}" -I/test -c "$f" -o "$OUT/o/$(basename "$f" .c).o" & pids+=($!); done
+clang "${FLAGS[@]}" -I/test -I/metal/pr107 -I"$METAL/drm" -DPRESENT="\"${PRESENT:-/metal/present.c}\"" -c /test/present_test.c -o "$OUT/o/present_test.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 mapfile -t LIBS < <(cd "$B" && find . -name '*.a' ! -name '*clc*' ! -path '*/targets/*' | sort)
-(cd "$B" && clang++ -o "$OUT/device_test" "${objects[@]}" "$OUT/o/passes.o" \
-  -Wl,--start-group "${LIBS[@]}" -Wl,--end-group $(llvm-config --libs --system-libs) -ldrm -lz -lzstd -lexpat -lm -lpthread)
-echo "built $OUT/device_test"
-# Debian on the Astro has an older C library, so the program brings its own.
-rm -rf "$OUT/run"; mkdir -p "$OUT/run/lib"
-cp "$OUT/device_test" "$OUT/run/"
-ldd "$OUT/device_test" | grep -oE '/[^ ]+' | xargs -I{} cp -L {} "$OUT/run/lib/"
-strip "$OUT/run/device_test"
-printf '#!/bin/sh\ncd "$(dirname "$0")"\nexec ./lib/ld-linux-aarch64.so.1 --library-path ./lib ./device_test "$@"\n' > "$OUT/run/run.sh"
+for program in device_test samples_test present_test run_cases; do
+  (cd "$B" && clang++ -o "$OUT/$program" "$OUT/o/$program.o" "${objects[@]}" "$OUT/o/passes.o" \
+    -Wl,--start-group "${LIBS[@]}" -Wl,--end-group $(llvm-config --libs --system-libs) -ldrm -lz -lzstd -lexpat -lm -lpthread)
+  echo "built $OUT/$program"
+done
+# Debian on the Astro has an older C library, so the programs bring their own.
+RUN="${OUT:?}/run"; mkdir -p "$RUN/lib"
+ldd "$OUT/device_test" | grep -oE '/[^ ]+' | xargs -I{} cp -L {} "$RUN/lib/"
+for program in device_test samples_test present_test run_cases; do strip -o "$RUN/$program" "$OUT/$program"; done
+mkdir -p "$RUN/samples"; for f in /test/samples/*.ll; do llvm-as "$f" -o "$RUN/samples/$(basename "$f" .ll).air"; done
+printf '#!/bin/sh\ncd "$(dirname "$0")"\nexec ./lib/ld-linux-aarch64.so.1 --library-path ./lib ./${PROGRAM:-device_test} "$@"\n' > "$OUT/run/run.sh"
 chmod +x "$OUT/run/run.sh"

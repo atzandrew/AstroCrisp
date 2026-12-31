@@ -1,0 +1,62 @@
+Patch to Mesa 26.3.2 (MIT), for Panfrost on Valhall: spilled registers more than 32 KB into a thread's memory. A load or store has 16 bits for
+its offset. Further ones were an assertion, and in a release build they went to wrong places. ../shader-test/kernels/far_spills.py checks it.
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -734,14 +734,42 @@
+    return bi_fau(BIR_FAU_TLS_PTR, hi);
+ }
+ 
++/*
++ * Valhall's loads and stores have a signed offset of 16 bits. What is further
++ * away gets its address in a register pair. It is written word by word, as
++ * va_lower_split_64bit and bi_lower_vector have it, because this is also
++ * called after them.
++ */
++static bi_index
++bi_tls_address(bi_builder *b, unsigned *offset)
++{
++   if (*offset < 0x8000)
++      return bi_tls_ptr(false);
++
++   bi_index lo = bi_temp(b->shader), hi = lo;
++   hi.offset = 1;
++   bi_iadd_imm_i32_to(b, lo, bi_tls_ptr(false), *offset & ~0x7fff)->no_spill =
++      true;
++   bi_mov_i32_to(b, hi, bi_tls_ptr(true))->no_spill = true;
++   *offset &= 0x7fff;
++   return lo;
++}
++
++static bi_index
++bi_tls_address_hi(bi_index lo)
++{
++   lo.offset++;
++   return lo;
++}
++
+ bi_instr *
+ bi_load_tl(bi_builder *b, unsigned bits, bi_index dst, unsigned offset)
+ {
+    bi_instr *I;
+    if (b->shader->arch >= 9) {
+-      assert(offset < 0x8000);  /* valhall has 16 bit signed offset */
+-      I = bi_load_to(b, bits, dst, bi_tls_ptr(false), bi_tls_ptr(true),
+-                     BI_SEG_TL, offset);
++      bi_index lo = bi_tls_address(b, &offset);
++      I = bi_load_to(b, bits, dst, lo, bi_tls_address_hi(lo), BI_SEG_TL,
++                     offset);
+    } else {
+       I = bi_load_to(b, bits, dst, bi_imm_u32(offset), bi_zero(), BI_SEG_TL, 0);
+    }
+@@ -755,9 +783,8 @@
+ {
+    bi_instr *I;
+    if (b->shader->arch >= 9) {
+-      assert(offset < 0x8000);  /* valhall has 16 bit signed offset */
+-      I = bi_store(b, bits, src, bi_tls_ptr(false), bi_tls_ptr(true), BI_SEG_TL,
+-                   offset);
++      bi_index lo = bi_tls_address(b, &offset);
++      I = bi_store(b, bits, src, lo, bi_tls_address_hi(lo), BI_SEG_TL, offset);
+    } else {
+       I = bi_store(b, bits, src, bi_imm_u32(offset), bi_zero(), BI_SEG_TL, 0);
+    }

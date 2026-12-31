@@ -10,3 +10,4 @@ static inline CFBundleRef CFBundleGetMainBundle(void) { return NULL; }
 static inline CFStringRef CFBundleGetIdentifier(CFBundleRef b) { (void)b; return NULL; }
 static inline int CFStringGetCString(CFStringRef s, char *to, size_t n, int e) { (void)s; (void)to; (void)n; (void)e; return 0; }
 static inline const char *getprogname(void) { return "device-test"; }
+static inline int issetugid(void) { return 0; }

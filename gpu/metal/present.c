@@ -15,6 +15,7 @@
 #include "mali_gallium_present.h"
 #include "mali_gallium_queue.h"
 #include "malum_drm_internal.h"
+#include "util/format/u_format.h"
 #include "util/u_inlines.h"
 #include "xf86drm.h"
 
@@ -114,9 +115,9 @@ static void *shader_locked(struct mali_ctx *ctx, mesa_shader_stage stage) {
         nir_variable *const out = nir_create_variable_with_location(b.shader, nir_var_shader_out, VARYING_SLOT_POS, glsl_vec4_type());
         nir_store_var(&b, out, nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
     } else { /* macOS's top is the panel's right edge: turn() in kext/astro_display.cpp */
-        nir_def *const at = nir_load_frag_coord(&b); /* the middle of the pixel */
-        nir_def *const from = nir_vec2(&b, nir_fmul_imm(&b, nir_channel(&b, at, 1), 1.0 / PANEL_H),
-                                       nir_fsub(&b, nir_imm_float(&b, 1.0f), nir_fmul_imm(&b, nir_channel(&b, at, 0), 1.0 / PANEL_W)));
+        nir_def *const corner = nir_load_frag_coord(&b); /* Panfrost gives whole numbers. The middle of the pixel is half a pixel further */
+        nir_def *const x = nir_fadd_imm(&b, nir_channel(&b, corner, 0), 0.5), *const y = nir_fadd_imm(&b, nir_channel(&b, corner, 1), 0.5);
+        nir_def *const from = nir_vec2(&b, nir_fmul_imm(&b, y, 1.0 / PANEL_H), nir_fsub(&b, nir_imm_float(&b, 1.0f), nir_fmul_imm(&b, x, 1.0 / PANEL_W)));
         nir_def *const color = nir_build_tex(&b, nir_texop_txl, .coord = from, .lod = nir_imm_float(&b, 0.0f), .texture_index = 0, .sampler_index = 0, .dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
         nir_variable *const out = nir_create_variable_with_location(b.shader, nir_var_shader_out, FRAG_RESULT_DATA0, glsl_vec4_type());
         nir_store_var(&b, out, nir_vector_insert_imm(&b, color, nir_imm_float(&b, 1.0f), 3), 0xf);
@@ -124,6 +125,7 @@ static void *shader_locked(struct mali_ctx *ctx, mesa_shader_stage stage) {
         BITSET_SET(b.shader->info.samplers_used, 0);
     }
     b.shader->info.io_lowered = false;
+    b.shader->info.first_ubo_is_default_ubo = true; /* there is none. Mesa asks for it */
     nir_shader_gather_info(b.shader, b.impl);
     const struct pipe_shader_state state = {.type = PIPE_SHADER_IR_NIR, .ir.nir = b.shader};
     return stage == MESA_SHADER_VERTEX ? ctx->pipe->create_vs_state(ctx->pipe, &state) : ctx->pipe->create_fs_state(ctx->pipe, &state);
@@ -140,10 +142,10 @@ static bool shaders_locked(struct mali_ctx *ctx) {
     return true;
 }
 
-static bool draw_locked(struct mali_ctx *ctx, struct pipe_resource *to, struct pipe_resource *from, enum pipe_format format) {
+static bool draw_locked(struct mali_ctx *ctx, struct pipe_resource *to, struct pipe_resource *from, enum pipe_format format, bool same_size) {
     struct pipe_context *const pipe = ctx->pipe;
     struct cso_context *const cso = ctx->cso;
-    const struct pipe_sampler_view wanted = {.target = PIPE_TEXTURE_2D, .format = format, .swizzle_r = PIPE_SWIZZLE_X, .swizzle_g = PIPE_SWIZZLE_Y, .swizzle_b = PIPE_SWIZZLE_Z,
+    const struct pipe_sampler_view wanted = {.target = PIPE_TEXTURE_2D, .format = util_format_linear(format) /* the panel gets what is stored, also through an sRGB view */, .swizzle_r = PIPE_SWIZZLE_X, .swizzle_g = PIPE_SWIZZLE_Y, .swizzle_b = PIPE_SWIZZLE_Z,
                                              .swizzle_a = PIPE_SWIZZLE_W};
     struct pipe_sampler_view *view = pipe->create_sampler_view(pipe, from, &wanted);
     if (!view) return false;
@@ -157,9 +159,11 @@ static bool draw_locked(struct mali_ctx *ctx, struct pipe_resource *to, struct p
     const struct pipe_depth_stencil_alpha_state dsa = {0};
     const struct pipe_viewport_state vp = {.scale = {PANEL_W / 2.0f, PANEL_H / 2.0f, 1.0f}, .translate = {PANEL_W / 2.0f, PANEL_H / 2.0f, 0.0f}};
     const struct cso_velems_state none = {0};
-    const struct pipe_sampler_state smooth = {.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
-                                              .min_img_filter = PIPE_TEX_FILTER_LINEAR, .mag_img_filter = PIPE_TEX_FILTER_LINEAR, .min_mip_filter = PIPE_TEX_MIPFILTER_NONE};
-    const struct pipe_sampler_state *samplers[1] = {&smooth};
+    /* Smoothing costs time with 16-bit colours, and changes nothing if each pixel has one of its own */
+    const unsigned filter = same_size ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+    const struct pipe_sampler_state sampler = {.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                              .min_img_filter = filter, .mag_img_filter = filter, .min_mip_filter = PIPE_TEX_MIPFILTER_NONE};
+    const struct pipe_sampler_state *samplers[1] = {&sampler};
 
     cso_set_framebuffer(cso, &fb);
     cso_set_sample_mask(cso, ~0u);
@@ -201,7 +205,7 @@ static int encode(void *arg) {
     struct pipe_resource *const to = shaders_locked(ctx) ? plane_locked(ctx, s->plane) : NULL;
     bool in_place = false;
     struct pipe_resource *from = to ? mali_wrap_texture_2d(ctx, &s->from, &in_place) : NULL;
-    const bool drawn = from && in_place && draw_locked(ctx, to, from, from->format);
+    const bool drawn = from && in_place && draw_locked(ctx, to, from, from->format, s->from.width == PANEL_H && s->from.height == PANEL_W);
     if (drawn) mali_queue_submit(ctx, &s->job, NULL);
     else mali_queue_cancel(ctx, &s->job);
     pipe_resource_reference(&from, NULL);

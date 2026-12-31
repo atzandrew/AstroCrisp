@@ -6,6 +6,7 @@ into G57 code. The results are in [docs/gpu-plan.md](../../docs/gpu-plan.md).
 
 "ok" means that the compiler, with its internal checks on, produced machine code. It does not show that the code
 draws the right picture. That needs the GPU.
+A file with the AIR of one kernel (`llvm-as` output, named after the function) can be given instead of a `.metallib`.
 
 ## Running it
 
@@ -19,8 +20,9 @@ mkdir -p build/mesa-src
 curl -fO --output-dir build https://archive.mesa3d.org/mesa-26.3.2.tar.xz
 echo "a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d  build/mesa-26.3.2.tar.xz" | sha256sum -c
 tar -xf build/mesa-26.3.2.tar.xz -C build/mesa-src --strip-components 1
-(cd build/mesa-src && for p in ../../../ProjectMalum/drivers/experimental/mali-g610/metal/mesa-patches/*.patch; do
+(cd build/mesa-src && for p in ../../../ProjectMalum/drivers/experimental/mali-g610/metal/mesa-patches/*.patch ../../gpu/shader-check/mesa-{cache,fetch,primitive-id,far-spills,clip}.patch; do
   GIT_CEILING_DIRECTORIES="$(dirname "$PWD")" git apply -p1 < "$p"; done)
+patch -p1 -d build/mesa-src < gpu/macos/mesa-samples.patch
 
 box() { podman run --rm --security-opt label=disable -v "$PWD:/a" -v "$PWD/build:/w" \
   -v "$PWD/../ProjectMalum:/malum:ro" -v "$PWD/gpu/shader-check:/src:ro" -w /w astrocrisp-gpu "$@"; }

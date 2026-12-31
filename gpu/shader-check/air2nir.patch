@@ -1,0 +1,1032 @@
+--- a/drivers/v3d71/air2v3d/runtime/air2nir.c
++++ b/drivers/v3d71/air2v3d/runtime/air2nir.c
+@@ -2,6 +2,7 @@
+  * See air2nir.h for scope. Uses only the LLVM-C API (Homebrew LLVM 23 reads
+  * AIR 2.9 bitcode as-is) and Mesa's nir_builder. */
+ #include "air2nir.h"
++#include "air_stitch.h"
+ 
+ #include <math.h>
+ #include <stdarg.h>
+@@ -38,12 +39,14 @@
+     AV_NULL_PTR,
+     AV_TEXTURE,
+     AV_SAMPLER,
++    AV_TEXTURES, /* an argument that is an array of textures or samplers: a pointer to them. 'res' is the first */
++    AV_SAMPLERS,
+ };
+ 
+ struct aval {
+     enum aval_kind kind;
+     nir_def *def; /* AV_VALUE */
+-#define MAX_AGG 24
++#define MAX_AGG 32
+ #define MAX_CLIP_DISTANCES 8 /* V3D ucp_enables, two varying slots */
+     nir_def *m[MAX_AGG];     /* AV_AGG members */
+     unsigned nm;
+@@ -586,7 +589,8 @@
+                 LLVMTypeRef et = LLVMStructGetTypeAtIndex(st, i);
+                 elem = LLVMIsAConstantAggregateZero(v) ? LLVMConstNull(et) : LLVMGetUndef(et);
+             }
+-            a->m[i] = getd(c, elem);
++            /* a struct in a struct has no value of its own (see insertvalue) */
++            if (LLVMGetTypeKind(LLVMTypeOf(elem)) != LLVMStructTypeKind) a->m[i] = getd(c, elem);
+             if (c->failed) return NULL;
+         }
+         return a;
+@@ -624,8 +628,13 @@
+        * buffer). An undef/poison pointer may be any pointer, so null too: that is
+        * what a texture argument a function constant switched off leaves in the
+        * specialised code (SceneKit's standard_frag samples 'undef' textures in
+-       * branches its constants never take). */
+-        if (LLVMGetTypeKind(LLVMTypeOf(v)) == LLVMPointerTypeKind && (LLVMIsNull(v) || LLVMIsUndef(v))) {
++       * branches its constants never take). A member of a null buffer is
++       * inttoptr(its offset) once LLVM has folded the address, and stays null as
++       * it does when the GEP is still there. */
++        if (LLVMGetTypeKind(LLVMTypeOf(v)) == LLVMPointerTypeKind &&
++            (LLVMIsNull(v) || LLVMIsUndef(v) ||
++             (LLVMIsAConstantExpr(v) && LLVMGetConstOpcode(v) == LLVMIntToPtr &&
++              LLVMIsAConstantInt(LLVMGetOperand(v, 0))))) {
+             struct aval *a = new_val(c, v, AV_NULL_PTR);
+             a->res = ~0u;
+             return a;
+@@ -858,6 +867,116 @@
+     *ti = c->tile_ti;
+ }
+ 
++/* An attribute format: 'n' channels of 'bits' each, or one 32-bit word that holds all (bits 0) */
++struct attribute_format {
++    uint8_t n, bits;
++    char type; /* u, i: integers; U, I: normalised; f; for a word: '2' 10-10-10-2, 'b' 11-11-10, 'e' shared exponent */
++    bool sign, bgra;
++};
++static bool attribute_format(unsigned mtl, struct attribute_format *f) {
++    *f = (struct attribute_format){0};
++    if (mtl >= 1 && mtl <= 24) { /* 2, 3 or 4 channels: bytes, normalised bytes, and the same with 16 bits */
++        const unsigned k = (mtl - 1) / 3;
++        *f = (struct attribute_format){.n = 2 + (mtl - 1) % 3, .bits = k < 4 ? 8 : 16, .type = "uiUI"[k % 4]};
++    } else if (mtl >= 25 && mtl <= 27) {
++        *f = (struct attribute_format){.n = mtl - 23, .bits = 16, .type = 'f'};
++    } else if (mtl >= 28 && mtl <= 39) {
++        *f = (struct attribute_format){.n = 1 + (mtl - 28) % 4, .bits = 32, .type = "fiu"[(mtl - 28) / 4]};
++    } else if (mtl == 40 || mtl == 41) {
++        *f = (struct attribute_format){.n = 4, .type = '2', .sign = mtl == 40};
++    } else if (mtl == 42) {
++        *f = (struct attribute_format){.n = 4, .bits = 8, .type = 'U', .bgra = true};
++    } else if (mtl >= 45 && mtl <= 52) {
++        *f = (struct attribute_format){.n = 1, .bits = mtl < 49 ? 8 : 16, .type = "uiUI"[(mtl - 45) % 4]};
++    } else if (mtl >= 53 && mtl <= 55) {
++        *f = (struct attribute_format){.n = mtl == 53 ? 1 : 3, .bits = mtl == 53 ? 16 : 0, .type = "fbe"[mtl - 53]};
++    } else
++        return false;
++    return true;
++}
++
++static nir_def *load_ptr(struct ctx *c, const struct aval *p, unsigned n, unsigned bits, unsigned align);
++/* A kernel's [[stage_in]] attribute 'loc' as a value of type 'ty'. Channels that the format does not have are 0, 0, 1. */
++static nir_def *stage_input(struct ctx *c, unsigned loc, LLVMTypeRef ty) {
++    nir_builder *b = &c->b;
++    const struct mf_air_stage_input *in = c->vary ? &c->vary->stage_input : NULL;
++    struct attribute_format f;
++    unsigned n, bits;
++    bool is_float;
++    if (!in || loc >= MF_AIR_MAX_STAGE_INPUTS || !attribute_format(in->attr[loc].format, &f) ||
++        in->attr[loc].buffer >= MF_AIR_MAX_STAGE_INPUTS || !type_shape(ty, &n, &bits, &is_float) || n > 4) {
++        fail(c, "stage input %u is not described by the pipeline, or not in a way that is supported", loc);
++        return NULL;
++    }
++    const unsigned buffer = in->attr[loc].buffer;
++    const unsigned step = in->layout[buffer].step, rate = in->layout[buffer].rate;
++    nir_def *index = nir_imm_int(b, 0);
++    if (step >= 5 && step <= 8) { /* the thread's x or y, or what the index buffer has there */
++        index = nir_channel(b, nir_load_global_invocation_id(b, 32), (step - 5) % 2);
++        if (step >= 7) {
++            if (in->index_buffer >= MF_AIR_MAX_STAGE_INPUTS) {
++                fail(c, "stage input %u: no index buffer", loc);
++                return NULL;
++            }
++            const unsigned ib = in->index_32 ? 32 : 16;
++            const struct aval at = {
++                .kind = AV_PTR_SSBO, .res = in->index_buffer, .offset = nir_imul_imm(b, index, ib / 8)};
++            index = nir_u2u32(b, load_ptr(c, &at, 1, ib, ib / 8));
++            c->info->buffer_mask |= 1u << in->index_buffer;
++        }
++        if (rate > 1) index = nir_udiv_imm(b, index, rate);
++    } else if (step != 0) {
++        fail(c, "stage input %u: step function %u is not one of a kernel's", loc, step);
++        return NULL;
++    }
++    c->info->buffer_mask |= 1u << buffer;
++    const struct aval at = {
++        .kind = AV_PTR_SSBO,
++        .res = buffer,
++        .offset = nir_iadd_imm(b, nir_imul_imm(b, index, in->layout[buffer].stride), in->attr[loc].offset)};
++    nir_def *v = load_ptr(c, &at, f.bits ? f.n : 1, f.bits ? f.bits : 32, f.bits ? f.bits / 8 : 4);
++    if (!v) return NULL;
++    bool to_float = true;
++    if (f.bits && strchr("UI", f.type)) {
++        const unsigned each[4] = {f.bits, f.bits, f.bits, f.bits};
++        v = f.type == 'U' ? nir_format_unorm_to_float(b, nir_u2u32(b, v), each)
++                          : nir_format_snorm_to_float(b, nir_i2i32(b, v), each);
++        if (f.bgra) v = nir_vec4(b, nir_channel(b, v, 2), nir_channel(b, v, 1), nir_channel(b, v, 0), nir_channel(b, v, 3));
++    } else if (f.type == '2') {
++        const unsigned each[4] = {10, 10, 10, 2};
++        v = f.sign ? nir_format_snorm_to_float(b, nir_format_unpack_sint(b, v, each, 4), each)
++                   : nir_format_unorm_to_float(b, nir_format_unpack_uint(b, v, each, 4), each);
++    } else if (f.type == 'b') {
++        v = nir_format_unpack_11f11f10f(b, v);
++    } else if (f.type == 'e') {
++        v = nir_format_unpack_r9g9b9e5(b, v);
++    } else if (f.type != 'f') {
++        to_float = false;
++    }
++    if (to_float != is_float) {
++        fail(c, "stage input %u: an integer format for a float, or the other way round", loc);
++        return NULL;
++    }
++    nir_def *out[4];
++    for (unsigned i = 0; i < n; i++) {
++        if (i < f.n) {
++            nir_def *x = nir_channel(b, v, i);
++            out[i] = is_float ? nir_f2fN(b, x, bits) : f.type == 'i' ? nir_i2iN(b, x, bits) : nir_u2uN(b, x, bits);
++        } else
++            out[i] = is_float ? nir_imm_floatN_t(b, i == 3, bits) : nir_imm_intN_t(b, i == 3, bits);
++    }
++    return nir_vec(b, out, n);
++}
++
++/* array<texture2d<float>, n>, array<sampler, n>: how many there are (never more than the slots). 0: not an array */
++static unsigned array_length(LLVMValueRef *ops, unsigned n, int location, unsigned slots) {
++    const int t = md_find(ops, n, "air.arg_type_name");
++    const char *type = t >= 0 && (unsigned)t + 1 < n ? md_str(ops[t + 1]) : NULL;
++    if (!type || strncmp(type, "array<", 6) || location < 0 || (unsigned)location + 2 >= n) return 0;
++    const int64_t first = md_int(ops[location + 1], 0), many = md_int(ops[location + 2], 1);
++    return first < 0 || first >= slots || many < 1 ? 0 : (unsigned)MIN2(many, (int64_t)slots - first);
++}
++
+ static void bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md) {
+     nir_builder *b = &c->b;
+     LLVMValueRef entries[64];
+@@ -902,6 +1021,14 @@
+                     new_val(c, arg, AV_NULL_PTR)->res = ~0u;
+                 } else if (type_shape(LLVMTypeOf(arg), &nc, &bits, &f)) {
+                     new_val(c, arg, AV_VALUE)->def = nir_undef(b, nc, bits == 1 ? 1 : bits);
++                } else if (LLVMGetTypeKind(LLVMTypeOf(arg)) == LLVMStructTypeKind &&
++                           LLVMCountStructElementTypes(LLVMTypeOf(arg)) <= MAX_AGG) {
++                    /* the data of an imageblock, for one: each member is undefined */
++                    struct aval *a = new_val(c, arg, AV_AGG);
++                    a->nm = LLVMCountStructElementTypes(LLVMTypeOf(arg));
++                    for (unsigned i = 0; i < a->nm; i++)
++                        if (type_shape(LLVMStructGetTypeAtIndex(LLVMTypeOf(arg), i), &nc, &bits, &f))
++                            a->m[i] = nir_undef(b, nc, bits);
+                 }
+             }
+             continue;
+@@ -937,18 +1064,24 @@
+             c->info->vertex_input_mask |= 1u << loc;
+             c->info->vertex_input_components[loc] = glsl_get_vector_elements(gt);
+             new_val(c, arg, AV_VALUE)->def = io_load(c, var, ty);
+-        } else if (!strcmp(kind, "air.indirect_buffer") && b->shader->info.stage != MESA_SHADER_COMPUTE &&
+-                   loc < 31) {
++        } else if (!strcmp(kind, "air.stage_in") && b->shader->info.stage == MESA_SHADER_COMPUTE) {
++            nir_def *v = stage_input(c, loc, ty);
++            if (!v) return;
++            new_val(c, arg, AV_VALUE)->def = v;
++        } else if (!strcmp(kind, "air.indirect_buffer") && loc < 31) {
+             const int si = md_find(ops, n, "air.struct_type_info");
+             if (si < 0 || (unsigned)si + 1 >= n) {
+                 fail(c, "argument buffer %u without a description of its members", loc);
+                 return;
+             }
+-            struct aval *a = new_val(c, arg, AV_PTR_UBO);
++            const int as = md_find(ops, n, "air.address_space");
++            const bool device = b->shader->info.stage == MESA_SHADER_COMPUTE && as >= 0 && md_int(ops[as + 1], 0) == 1;
++            struct aval *a = new_val(c, arg, device ? AV_PTR_SSBO : AV_PTR_UBO);
+             a->res = loc;
+             a->offset = nir_imm_int(b, 0);
+             a->argbuf = ops[si + 1];
+             c->info->buffer_mask |= 1u << loc;
++            if (!device) c->info->constant_mask |= 1u << loc;
+             c->info->buffer_size[loc] = 0;
+         } else if (!strcmp(kind, "air.buffer")) {
+             int as = md_find(ops, n, "air.address_space");
+@@ -1009,11 +1142,17 @@
+                     c->info->config_buffer = (uint8_t)(1 + loc);
+             }
+         } else if (!strcmp(kind, "air.texture")) {
+-            new_val(c, arg, AV_TEXTURE)->res = loc;
+-            c->info->texture_mask |= 1u << loc;
++            const unsigned many = array_length(ops, n, li, ARRAY_SIZE(c->info->texture_dim));
++            struct aval *a = new_val(c, arg, many ? AV_TEXTURES : AV_TEXTURE);
++            a->res = loc;
++            a->nm = many;
++            c->info->texture_mask |= u_bit_consecutive(loc, many ? many : 1);
+         } else if (!strcmp(kind, "air.sampler")) {
+-            new_val(c, arg, AV_SAMPLER)->res = loc;
+-            c->info->sampler_mask |= 1u << loc;
++            const unsigned many = array_length(ops, n, li, 16);
++            struct aval *a = new_val(c, arg, many ? AV_SAMPLERS : AV_SAMPLER);
++            a->res = loc;
++            a->nm = many;
++            c->info->sampler_mask |= u_bit_consecutive(loc, many ? many : 1);
+         } else if (!strcmp(kind, "air.fragment_input")) {
+             const char *vname = md_str(ops[2]);
+             const struct glsl_type *gt = glsl_varying_for(ty);
+@@ -1050,6 +1189,11 @@
+             }
+         } else if (!strcmp(kind, "air.sample_id") && c->b.shader->info.stage == MESA_SHADER_FRAGMENT) {
+             new_val(c, arg, AV_VALUE)->def = nir_load_sample_id(b);
++        } else if (!strcmp(kind, "air.primitive_id") && c->b.shader->info.stage == MESA_SHADER_FRAGMENT) {
++            unsigned tn, tbits;
++            bool tf;
++            nir_def *id = nir_load_primitive_id(b); /* starts again with each instance */
++            new_val(c, arg, AV_VALUE)->def = type_shape(ty, &tn, &tbits, &tf) && tbits == 16 ? nir_u2u16(b, id) : id;
+         } else if (!strcmp(kind, "air.sample_mask_in") && c->b.shader->info.stage == MESA_SHADER_FRAGMENT) {
+             /* the samples of the pixel the primitive covers (V3D: MSF) */
+             new_val(c, arg, AV_VALUE)->def = nir_load_sample_mask_in(b);
+@@ -1311,7 +1455,7 @@
+             nir_variable *clip = nir_variable_create(b->shader, nir_var_shader_out, array, kind);
+             clip->data.location = VARYING_SLOT_CLIP_DIST0;
+             clip->data.compact = true;
+-            b->shader->info.clip_distance_array_size = count;
++            b->shader->info.clip_distance_array_size = c->info->clip_distances = count;
+             o->var[o->n++] = clip;
+             continue;
+         }
+@@ -1341,11 +1485,13 @@
+         } else if (!strcmp(kind, "air.depth") && b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+             const int idx = md_find(ops, nops, "air.depth_qualifier");
+             const char *qualifier = idx >= 0 && idx + 1 < nops ? md_str(ops[idx + 1]) : NULL;
+-            if (LLVMGetTypeKind(ty) != LLVMFloatTypeKind || !qualifier || strcmp(qualifier, "air.any")) {
++            if (LLVMGetTypeKind(ty) != LLVMFloatTypeKind || !qualifier ||
++                (strcmp(qualifier, "air.any") && strcmp(qualifier, "air.less") && strcmp(qualifier, "air.greater"))) {
+                 fail(c, "unsupported fragment depth type or qualifier");
+                 return;
+             }
+             var->data.location = FRAG_RESULT_DEPTH;
++            /* less and greater are promises that would allow an early test; without them the result is the same */
+             b->shader->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
+         } else if (!strcmp(kind, "air.stencil") && b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+             /* V3D cannot write it: mfrp draws once for every bit (rp_lower_stencil) */
+@@ -2122,16 +2268,38 @@
+         const unsigned nops = md_ops(x, ops, 32);
+         const char *kind = nops > 1 ? md_str(ops[1]) : NULL;
+         const int li = md_find(ops, nops, "air.location_index");
+-        if (!kind || li < 0 || (unsigned)li + 1 >= nops || size != 8 || at % 8) return -1;
++        /* array<texture2d<float>, n> is one entry with n locations and the size of all of them */
++        const int64_t many = li >= 0 && (unsigned)li + 2 < nops ? md_int(ops[li + 2], 1) : 1;
++        if (!kind || li < 0 || (unsigned)li + 1 >= nops || size != 8 * (many > 1 && !len ? many : 1) || at % 8) return -1;
+         *what = kind;
+         return base_id + md_int(ops[li + 1], 0) + (int64_t)(at / 8);
+     }
+     return -1;
+ }
+ 
+-/* A pointer or texture read from an argument buffer in a vertex or fragment function: the buffer it points to
+- * or the texture gets a number of its own (struct mf_air_indirect). The place in the argument buffer must be
+- * known now. */
++/* A pointer, texture or sampler read from an argument buffer: the buffer it points to, the texture or the sampler
++ * gets a number of its own (struct mf_air_indirect). The place in the argument buffer must be known now. */
++static void argbuf_sampler(struct ctx *c, LLVMValueRef inst, unsigned buffer, uint16_t id) {
++    struct mf_air_info *info = c->info;
++    unsigned i = 0;
++    while (i < info->indirect_sampler_count &&
++           (info->indirect_sampler[i].buffer != buffer || info->indirect_sampler[i].id != id))
++        i++;
++    if (i == info->indirect_sampler_count) {
++        int slot = 15;
++        while (slot >= 0 && (info->sampler_mask & (1u << slot)))
++            slot--;
++        if (slot < 0 || i == MF_AIR_MAX_INDIRECT) {
++            fail(c, "too many samplers read through argument buffers");
++            return;
++        }
++        info->indirect_sampler[info->indirect_sampler_count++] =
++            (struct mf_air_indirect){.slot = (uint8_t)slot, .buffer = (uint8_t)buffer, .id = id};
++        info->sampler_mask |= 1u << slot;
++    }
++    new_val(c, inst, AV_SAMPLER)->res = info->indirect_sampler[i].slot;
++}
++
+ static void argbuf_texture(struct ctx *c, LLVMValueRef inst, unsigned buffer, uint16_t id) {
+     struct mf_air_info *info = c->info;
+     unsigned i = 0;
+@@ -2139,7 +2307,7 @@
+            (info->indirect_texture[i].buffer != buffer || info->indirect_texture[i].id != id))
+         i++;
+     if (i == info->indirect_texture_count) {
+-        int slot = 15;
++        int slot = ARRAY_SIZE(info->texture_dim) - 1;
+         while (slot >= 0 && (info->texture_mask & (1u << slot)))
+             slot--;
+         if (slot < 0 || i == MF_AIR_MAX_INDIRECT) {
+@@ -2153,18 +2321,14 @@
+     new_val(c, inst, AV_TEXTURE)->res = info->indirect_texture[i].slot;
+ }
+ 
+-static void argbuf_load(struct ctx *c, LLVMValueRef inst, const struct aval *p) {
+-    nir_builder *b = &c->b;
++/* The start of what a chain of getelementptr points into, and how far; NULL if that is not known before it runs */
++static LLVMValueRef constant_place(struct ctx *c, LLVMValueRef at, uint64_t *place) {
+     uint64_t off = 0;
+-    LLVMValueRef at = LLVMGetOperand(inst, 0);
+     for (; LLVMIsAGetElementPtrInst(at); at = LLVMGetOperand(at, 0)) {
+         LLVMTypeRef t = LLVMGetGEPSourceElementType(at);
+         for (unsigned i = 1; i < (unsigned)LLVMGetNumOperands(at); i++) {
+             LLVMValueRef idx = LLVMGetOperand(at, i);
+-            if (!LLVMIsAConstantInt(idx)) {
+-                fail(c, "an argument buffer entry chosen at run time is not supported");
+-                return;
+-            }
++            if (!LLVMIsAConstantInt(idx)) return NULL;
+             const uint64_t v = LLVMConstIntGetZExtValue(idx);
+             if (i == 1) {
+                 off += v * LLVMABISizeOfType(c->td, t);
+@@ -2177,21 +2341,48 @@
+             }
+         }
+     }
++    *place = off;
++    return at;
++}
++
++/* array<texture2d<float>, n> or array<sampler, n> as an argument: one of them */
++static void array_load(struct ctx *c, LLVMValueRef inst, const struct aval *p) {
++    const bool texture = p->kind == AV_TEXTURES;
++    uint64_t off;
++    if (!constant_place(c, LLVMGetOperand(inst, 0), &off)) {
++        fail(c, "a %s of an array chosen at run time is not supported", texture ? "texture" : "sampler");
++    } else if (LLVMGetTypeKind(LLVMTypeOf(inst)) != LLVMPointerTypeKind || off % 8 || off / 8 >= p->nm) {
++        fail(c, "a read outside of an array of %u %s", p->nm, texture ? "textures" : "samplers");
++    } else {
++        new_val(c, inst, texture ? AV_TEXTURE : AV_SAMPLER)->res = p->res + (unsigned)(off / 8);
++    }
++}
++
++static void argbuf_load(struct ctx *c, LLVMValueRef inst, const struct aval *p) {
++    nir_builder *b = &c->b;
++    uint64_t off;
++    const LLVMValueRef at = constant_place(c, LLVMGetOperand(inst, 0), &off);
++    if (!at) {
++        fail(c, "an argument buffer entry chosen at run time is not supported");
++        return;
++    }
+     const LLVMTypeRef ty = LLVMTypeOf(inst);
+     const unsigned space = LLVMGetTypeKind(ty) == LLVMPointerTypeKind ? LLVMGetPointerAddressSpace(ty) : 0;
+     const char *what = "";
+-    const int64_t id =
+-        LLVMIsAArgument(at) && (space == 1 || space == 2) ? argbuf_id(p->argbuf, off, 0, &what) : -1;
++    int64_t id = LLVMIsAArgument(at) && (space == 1 || space == 2) ? argbuf_id(p->argbuf, off, 0, &what) : -1;
++    /* What encodes the argument buffer puts every entry where the function's struct has it, so the entry is known
++     * by its place. Constants in it are then read like any other constants. */
++    if (id >= 0) id = off % 8 ? -1 : (int64_t)(off / 8);
+     if (id >= 0 && id <= UINT16_MAX && !strcmp(what, "air.texture")) {
+         argbuf_texture(c, inst, p->res, (uint16_t)id);
+         return;
+     }
+-    if (id >= 0 && !strcmp(what, "air.sampler")) {
+-        fail(c, "a sampler in an argument buffer is not supported (byte %llu)", (unsigned long long)off);
++    if (id >= 0 && id <= UINT16_MAX && !strcmp(what, "air.sampler")) {
++        argbuf_sampler(c, inst, p->res, (uint16_t)id);
+         return;
+     }
+     if (id < 0 || id > UINT16_MAX || strcmp(what, "air.buffer")) {
+-        fail(c, "only buffer pointers and textures can be read from an argument buffer (byte %llu)",
++        fail(c, "only pointers to buffers, textures and samplers can be read from an argument buffer (byte %llu)",
+              (unsigned long long)off);
+         return;
+     }
+@@ -2215,8 +2406,10 @@
+             (struct mf_air_indirect){.slot = (uint8_t)slot, .buffer = (uint8_t)p->res, .id = (uint16_t)id};
+         info->buffer_mask |= 1u << slot;
+         info->buffer_size[slot] = 0;
++        if (space == 2) info->constant_mask |= 1u << slot;
+     }
+-    struct aval *r = new_val(c, inst, AV_PTR_UBO);
++    struct aval *r =
++        new_val(c, inst, space == 1 && b->shader->info.stage == MESA_SHADER_COMPUTE ? AV_PTR_SSBO : AV_PTR_UBO);
+     r->res = info->indirect[i].slot;
+     r->offset = nir_imm_int(b, 0);
+ }
+@@ -2403,7 +2596,7 @@
+                                           LLVMConstRealGetDouble(bias_or_lod, &(LLVMBool){0}) == 0.0);
+     const bool is_explicit_lod =
+         is_lod_v && LLVMIsAConstantInt(is_lod_v) && LLVMConstIntGetZExtValue(is_lod_v) != 0;
+-    if (tex->res < 16) c->info->texture_dim[tex->res] = (uint8_t)dim;
++    if (tex->res < ARRAY_SIZE(c->info->texture_dim)) c->info->texture_dim[tex->res] = (uint8_t)dim;
+     if (coord->bit_size == 16) coord = nir_f2f32(b, coord);
+     unsigned ncoord = di.base_dims;
+     if (di.is_array) {
+@@ -2491,7 +2684,7 @@
+     LLVMValueRef offset = di.has_offset && idx + 1 < nargs ? LLVMGetOperand(call, idx + 1) : NULL;
+     const bool has_off = offset && !LLVMIsAConstantAggregateZero(offset) &&
+                          !(LLVMIsAConstantInt(offset) && LLVMConstIntGetZExtValue(offset) == 0);
+-    if (tex->res < 16) c->info->texture_dim[tex->res] = (uint8_t)dim;
++    if (tex->res < ARRAY_SIZE(c->info->texture_dim)) c->info->texture_dim[tex->res] = (uint8_t)dim;
+     if (coord->bit_size == 16) coord = nir_f2f32(b, coord);
+     if (dx->bit_size == 16) dx = nir_f2f32(b, dx);
+     if (dy->bit_size == 16) dy = nir_f2f32(b, dy);
+@@ -2559,7 +2752,7 @@
+     }
+     const bool zero_off = !offset || LLVMIsAConstantAggregateZero(offset) ||
+                           (LLVMIsAConstantInt(offset) && LLVMConstIntGetZExtValue(offset) == 0);
+-    if (tex->res < 16) c->info->texture_dim[tex->res] = (uint8_t)dim;
++    if (tex->res < ARRAY_SIZE(c->info->texture_dim)) c->info->texture_dim[tex->res] = (uint8_t)dim;
+     if (coord->bit_size == 16) coord = nir_f2f32(b, coord);
+     unsigned ncoord = di.base_dims;
+     if (di.is_array) {
+@@ -2629,7 +2822,7 @@
+         bool rf = true;
+         type_shape(ret_v, &rn, &rbits, &rf);
+         if (tex->res == ~0u) return nir_imm_zero(b, rn, rbits);
+-        if (tex->res < 16) c->info->texture_dim[tex->res] = (uint8_t)dim;
++        if (tex->res < ARRAY_SIZE(c->info->texture_dim)) c->info->texture_dim[tex->res] = (uint8_t)dim;
+         if (coord->bit_size != 32) coord = nir_u2u32(b, coord);
+         /* the sample of pixel 'coord' (the back end knows the samples' layout) */
+         nir_tex_instr *t = nir_tex_instr_create(b->shader, 2);
+@@ -2669,7 +2862,7 @@
+     bool rf = true;
+     type_shape(ret_v, &rn, &rbits, &rf);
+     if (tex->res == ~0u) return nir_imm_zero(b, rn, rbits);
+-    if (tex->res < 16) c->info->texture_dim[tex->res] = (uint8_t)dim;
++    if (tex->res < ARRAY_SIZE(c->info->texture_dim)) c->info->texture_dim[tex->res] = (uint8_t)dim;
+     if (coord->bit_size != 32) coord = nir_u2u32(b, coord);
+     unsigned ncoord = is_cube_face ? 2 : di.base_dims;
+     if (cube_index) layer = nir_iadd(b, nir_imul_imm(b, nir_u2u32(b, cube_index), 6), nir_u2u32(b, layer));
+@@ -2717,7 +2910,7 @@
+     bool rf = true;
+     type_shape(ret, &rn, &rbits, &rf);
+     if (tex->res == ~0u) return nir_imm_zero(b, rn, rbits);
+-    if (tex->res < 16) c->info->texture_dim[tex->res] = (uint8_t)MF_AIR_TEX_BUFFER;
++    if (tex->res < ARRAY_SIZE(c->info->texture_dim)) c->info->texture_dim[tex->res] = (uint8_t)MF_AIR_TEX_BUFFER;
+     x = nir_u2u32(b, x);
+     nir_tex_instr *t = nir_tex_instr_create(b->shader, 2);
+     t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+@@ -2760,7 +2953,7 @@
+     }
+     if (tex->res == ~0u) return;
+     nir_builder *b = &c->b;
+-    if (tex->res < 16) c->info->texture_dim[tex->res] = (uint8_t)dim;
++    if (tex->res < ARRAY_SIZE(c->info->texture_dim)) c->info->texture_dim[tex->res] = (uint8_t)dim;
+     if (coord->bit_size != 32) coord = nir_u2u32(b, coord);
+     if (cube_index) layer = nir_iadd(b, nir_imul_imm(b, nir_u2u32(b, cube_index), 6), nir_u2u32(b, layer));
+     if (di.is_array || is_cube_face) coord = append_coord_layer(b, coord, layer, false);
+@@ -2796,7 +2989,7 @@
+     }
+     nir_builder *b = &c->b;
+     if (tex->res == ~0u) return nir_imm_int(b, 0);
+-    if (tex->res < 16) c->info->texture_dim[tex->res] = (uint8_t)dim;
++    if (tex->res < ARRAY_SIZE(c->info->texture_dim)) c->info->texture_dim[tex->res] = (uint8_t)dim;
+     /* txs result components: 1D->1, 1D_array->2, 2D/cube->2, 2D_array/3D/cube_array->3 */
+     unsigned txs_base = (di.glsl_dim == GLSL_SAMPLER_DIM_CUBE) ? 2 : di.base_dims;
+     unsigned nres = txs_base + (di.is_array ? 1 : 0);
+@@ -3645,6 +3838,11 @@
+         set_def(c, inst, nir_elect(b, 1));
+         return true;
+     }
++    if (!strcmp(name, "air.quad_is_first")) { /* the first active lane of the thread's own quad */
++        nir_def *lane = nir_load_subgroup_invocation(b);
++        set_def(c, inst, nir_ieq(b, lane, nir_reduce(b, lane, .reduction_op = nir_op_umin, .cluster_size = 4)));
++        return true;
++    }
+     if (!strcmp(name, "air.simd_any")) {
+         nir_def *x = getd(c, LLVMGetOperand(inst, 0));
+         if (!c->failed) set_def(c, inst, nir_vote_any(b, 1, x));
+@@ -4310,7 +4508,7 @@
+                 fail(c, "get_num_samples on non-argument texture");
+                 return;
+             }
+-            if (tex->res < 16) c->info->texture_dim[tex->res] = (uint8_t)dim;
++            if (tex->res < ARRAY_SIZE(c->info->texture_dim)) c->info->texture_dim[tex->res] = (uint8_t)dim;
+             /* every multisample texture of this device has 4 samples - V3D's one multisample mode
+           * (supportsTextureSampleCount: 1 and 4 only); the null texture 0 */
+             set_def(c, inst, nir_imm_int(b, tex->res == ~0u ? 0 : 4));
+@@ -4330,7 +4528,7 @@
+                 set_def(c, inst, nir_imm_int(b, 0));
+                 return;
+             }
+-            if (tex->res < 16) c->info->texture_dim[tex->res] = (uint8_t)dim;
++            if (tex->res < ARRAY_SIZE(c->info->texture_dim)) c->info->texture_dim[tex->res] = (uint8_t)dim;
+             nir_tex_instr *t = nir_tex_instr_create(b->shader, 0);
+             t->sampler_dim = di.glsl_dim;
+             t->is_array = di.is_array;
+@@ -4453,6 +4651,26 @@
+         starts(name, "llvm.experimental.noalias.scope.decl"))
+         return;
+     if (emit_mem_intrinsic(c, inst, name)) return;
++    /* air.{load,store}.device_coherent.<type>: memory that other threadgroups see. A plain access, as for an atomic load
++     * or store: NIR neither merges nor moves those of a buffer that is written. */
++    if (starts(name, "air.load.device_coherent.") || starts(name, "air.store.device_coherent.")) {
++        const bool store = name[4] == 's';
++        struct aval *p = get(c, LLVMGetOperand(inst, store ? 1 : 0));
++        unsigned n, bits;
++        bool f;
++        LLVMTypeRef t = store ? LLVMTypeOf(LLVMGetOperand(inst, 0)) : LLVMTypeOf(inst);
++        if (c->failed) return;
++        if (!p || (p->kind != AV_PTR_SSBO) || !type_shape(t, &n, &bits, &f) || bits < 8) {
++            fail(c, "%s through an unsupported pointer or of an unsupported type", name);
++            return;
++        }
++        if (store) {
++            nir_def *v = getd(c, LLVMGetOperand(inst, 0));
++            if (v) store_lanes(c, p, v, n, call_arg_align(inst, 1));
++        } else
++            set_def(c, inst, load_ptr(c, p, n, bits, call_arg_align(inst, 0)));
++        return;
++    }
+     if (emit_atomic_call(c, inst, name, nargs)) return;
+     if ((starts(name, "air.sincos.") || starts(name, "air.fast_sincos.")) && nargs == 2) {
+         /* T sincos(T x, thread T *cosval): sin returned, cos stored through pointer */
+@@ -4529,6 +4747,12 @@
+         set_def(c, inst, d);
+         return;
+     }
++    if (starts(name, "air.unpack.unorm.rgb9e5.")) {
++        d = nir_format_unpack_r9g9b9e5(b, a[0]);
++        if (result_bits(LLVMTypeOf(inst)) == 16) d = nir_f2f16(b, d);
++        set_def(c, inst, d);
++        return;
++    }
+     if (starts(name, "air.unpack.unorm2x16.") || starts(name, "air.unpack.snorm2x16.")) {
+         nir_def *u = nir_u2u32(b, a[0]);
+         d = starts(name, "air.unpack.unorm2x16.") ? nir_unpack_unorm_2x16(b, u) : nir_unpack_snorm_2x16(b, u);
+@@ -4810,6 +5034,12 @@
+         d = nir_fdiv(b, nir_fsin(b, a[0]), nir_fcos(b, a[0]));
+     else if (starts(name, "air.tanh.") || starts(name, "air.sinh.") || starts(name, "air.cosh."))
+         d = hyperbolic(b, a[0], name[4] == 't' ? 't' : name[4] == 's' ? 's' : 'c');
++    else if (starts(name, "air.asinh.")) { /* ln(|x| + sqrt(x^2 + 1)), with x's sign */
++        nir_def *x = nir_fabs(b, a[0]);
++        d = nir_fmul(b, nir_fsign(b, a[0]),
++                     nir_flog(b, nir_fadd(b, x, nir_fsqrt(b, nir_fadd_imm(b, nir_fmul(b, x, x), 1.0)))));
++    } else if (starts(name, "air.acosh.")) /* ln(x + sqrt(x^2 - 1)) */
++        d = nir_flog(b, nir_fadd(b, a[0], nir_fsqrt(b, nir_fadd_imm(b, nir_fmul(b, a[0], a[0]), -1.0))));
+     else if (starts(name, "air.atanh."))
+         d = nir_fmul_imm(b, nir_flog2(b, nir_fdiv(b, nir_fadd_imm(b, a[0], 1.0), nir_fsub_imm(b, 1.0, a[0]))),
+                          0.5 * 0.6931471805599453);
+@@ -5441,6 +5671,10 @@
+             fail(c, "extractvalue index %u too large", i);
+             break;
+         }
++        if (!agg->m[i]) {
++            fail(c, "extractvalue of a member that has no value");
++            break;
++        }
+         set_def(c, inst, agg->m[i]);
+         break;
+     }
+@@ -5478,7 +5712,11 @@
+             }
+             memcpy(r->m, ba->m, sizeof(r->m));
+         }
+-        if (LLVMGetNumIndices(inst) == 1) r->m[LLVMGetIndices(inst)[0]] = OPD(1);
++        /* A struct as a member (an output that a function constant leaves out: make_outputs refuses it otherwise)
++         * stays NULL, too. */
++        if (LLVMGetNumIndices(inst) == 1)
++            r->m[LLVMGetIndices(inst)[0]] =
++                LLVMGetTypeKind(LLVMTypeOf(LLVMGetOperand(inst, 1))) == LLVMStructTypeKind ? NULL : OPD(1);
+         /* Multi-index insertvalue (e.g. padding array [2 x i8] at end of a
+        * vertex output struct): preserve all other fields; field remains NULL
+        * so any accidental extractvalue will fail cleanly. */
+@@ -5491,6 +5729,12 @@
+             r->res = ~0u;
+             break;
+         }
++        if (p && (p->kind == AV_TEXTURES || p->kind == AV_SAMPLERS)) {
++            struct aval *r = new_val(c, inst, p->kind); /* the place: array_load */
++            r->res = p->res;
++            r->nm = p->nm;
++            break;
++        }
+         if (!is_mem_ptr(p)) {
+             fail(c, "getelementptr on a pointer that is not a buffer");
+             break;
+@@ -5509,10 +5753,14 @@
+         struct aval *p = get(c, LLVMGetOperand(inst, 0));
+         unsigned n, bits;
+         bool f;
+-        if (p && p->argbuf) {
++        if (p && p->argbuf && LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMPointerTypeKind) {
+             argbuf_load(c, inst, p);
+             break;
+         }
++        if (p && (p->kind == AV_TEXTURES || p->kind == AV_SAMPLERS)) {
++            array_load(c, inst, p);
++            break;
++        }
+         if (p && p->kind == AV_NULL_PTR && type_shape(LLVMTypeOf(inst), &n, &bits, &f) && bits >= 8) {
+             set_def(c, inst, nir_imm_zero(b, nir_size(n), bits));
+             break;
+@@ -6051,17 +6299,21 @@
+         return false;
+     }
+     LLVMGetNamedMetadataOperands(c->mod, md, nodes);
++    unsigned indices[MF_AIR_MAX_FUNCTION_CONSTANTS];
+     for (unsigned i = 0; i < n; i++) {
+         LLVMValueRef ops[8];
+-        if (md_ops(nodes[i], ops, 8) < 4 || !LLVMIsAGlobalVariable(ops[0])) {
++        const int64_t idx = md_ops(nodes[i], ops, 8) >= 4 ? md_int(ops[3], -1) : -1;
++        if (idx < 0 || idx > UINT16_MAX || !LLVMIsAGlobalVariable(ops[0])) {
+             fail(c, "malformed !air.function_constants entry");
+             return false;
+         }
+-        const int64_t idx = md_int(ops[3], -1);
+-        if (idx < 0 || idx >= MF_AIR_MAX_FUNCTION_CONSTANTS) {
+-            fail(c, "function constant index %lld out of range", (long long)idx);
+-            return false;
+-        }
++        indices[i] = (unsigned)idx;
++    }
++    const bool by_place = mf_air_constants_by_place(indices, n);
++    for (unsigned i = 0; i < n; i++) {
++        LLVMValueRef ops[8];
++        md_ops(nodes[i], ops, 8);
++        const unsigned idx = by_place ? i : indices[i];
+         c->info->function_constants[idx / 64] |= 1ull << (idx % 64);
+         const bool defined = mf_air_constant_is_set(fc, (unsigned)idx);
+         static const uint8_t zero[MF_AIR_FC_BYTES];
+--- a/drivers/v3d71/air2v3d/runtime/air2nir.h
++++ b/drivers/v3d71/air2v3d/runtime/air2nir.h
+@@ -15,6 +15,7 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#include "air_stage_input.h"
+ #include "mfv3d.h"
+ 
+ struct nir_shader;
+@@ -89,6 +90,8 @@
+ };
+ 
+ struct mf_air_varyings {
++    /* in: for a kernel */
++    struct mf_air_stage_input stage_input;
+     /* in: the buffer numbers the vertex descriptor fetches from. What a vertex function reads through
+      * argument buffers gets other ones (struct mf_air_indirect). */
+     uint32_t vertex_buffers;
+@@ -101,11 +104,12 @@
+  * read once at a constant offset. */
+ #define MF_AIR_CONFIG_TYPE "CA::OGL::Metal::FragmentShaderConfig"
+ 
+-/* A buffer a vertex or fragment function reaches through an argument buffer: the pointer with
+- * [[id(id)]] in the argument buffer at [[buffer(buffer)]]. V3D binds buffers by number, so the
++/* A buffer a function reaches through an argument buffer: the pointer that is the 'id'th group of eight bytes of
++ * the argument buffer at [[buffer(buffer)]]. V3D binds buffers by number, so the
+  * translated function reads it as buffer 'slot', a number the function does not use itself; whoever
+- * draws binds there what the argument buffer points to. Textures the same way, with texture numbers. */
+-#define MF_AIR_MAX_INDIRECT 16
++ * draws or dispatches binds there what the argument buffer points to. Textures and samplers the same way, with
++ * texture and sampler numbers. */
++#define MF_AIR_MAX_INDIRECT 32
+ struct mf_air_indirect {
+     uint8_t slot, buffer;
+     uint16_t id;
+@@ -131,7 +135,7 @@
+     uint32_t phis;         /* LLVM phis lowered through temporaries */
+     uint64_t function_constants[MF_AIR_MAX_FUNCTION_CONSTANTS / 64]; /* indices the module declares */
+     uint32_t fb_fetch_mask;          /* [[color(n)]] inputs: render targets read via the TLB */
+-    uint8_t texture_dim[16];         /* per texture slot: MF_AIR_TEX_* */
++    uint8_t texture_dim[32];         /* per texture slot: MF_AIR_TEX_* */
+     uint32_t imageblock_pixel_bytes; /* compute explicit imageblock bytes per pixel (0 = none) */
+     uint32_t imageblock_shared_base; /* shared-memory byte offset where the imageblock starts */
+     uint32_t imageblock_min_w;       /* max constant imageblock slice width seen in AIR (0 = wg) */
+@@ -145,15 +149,18 @@
+     bool writes_layer, reads_layer;
+     /* vertex: writes [[point_size]]; fragment: reads [[point_coord]] (2t) */
+     bool writes_point_size, reads_point_coord;
++    uint8_t clip_distances; /* that the vertex function writes */
+     /* fragment: 1 + the [[buffer(n)]] of QuartzCore's shader configuration (MF_AIR_CONFIG_TYPE),
+      * 0: none. Its size is buffer_size[n]. */
+     uint8_t config_buffer;
+     bool writes_stencil;     /* fragment: has a [[stencil]] output (FRAG_RESULT_STENCIL) */
+     uint32_t vs_output_mask; /* vertex function without a result: the device buffers it may write */
+-    uint8_t indirect_count;  /* argument buffer entries read (vertex, fragment) */
++    uint8_t indirect_count;  /* argument buffer entries read */
+     struct mf_air_indirect indirect[MF_AIR_MAX_INDIRECT];
+     uint8_t indirect_texture_count;
+     struct mf_air_indirect indirect_texture[MF_AIR_MAX_INDIRECT];
++    uint8_t indirect_sampler_count;
++    struct mf_air_indirect indirect_sampler[MF_AIR_MAX_INDIRECT];
+ };
+ 
+ /* Translate function 'name' of one AIR bitcode module. Returns NULL and a
+--- a/drivers/v3d71/air2v3d/runtime/air_reflect.c
++++ b/drivers/v3d71/air2v3d/runtime/air_reflect.c
+@@ -92,6 +92,7 @@
+         for (; i + 1 < n && md_str(ops[i]); i += 2) {
+             if (md_is(ops[i], "air.struct_type_info")) fields = ops[i + 1];
+         }
++        if (i == n) break;
+         const char *tname = i + 5 <= n ? md_str(ops[i + 3]) : NULL,
+                    *mname = tname ? md_str(ops[i + 4]) : NULL;
+         if (!mname) return; /* a layout this does not know: a struct without fields */
+@@ -99,7 +100,19 @@
+         struct mf_air_member *m = &members[count++];
+         m->name = copy(r, mname, strlen(mname));
+         m->offset = (uint32_t)md_int(ops[i], 0);
++        m->size = size;
+         i += 5;
++        if (i + 1 < n && md_is(ops[i], "air.indirect_argument")) {
++            LLVMValueRef argument[MAX_OPS];
++            const unsigned k = LLVMIsAMDNode(ops[i + 1]) ? md_ops(ops[i + 1], argument) : 0;
++            m->first = k ? 0 : (uint32_t)md_int(ops[i + 1], 0);
++            for (unsigned j = 1; j + 2 < k; j++)
++                if (md_is(argument[j], "air.location_index")) {
++                    m->first = (uint32_t)md_int(argument[j + 1], 0);
++                    m->count = (uint32_t)md_int(argument[j + 2], 1);
++                    break;
++                }
++        }
+         if (length) {
+             struct mf_air_type *element = take(r, sizeof(*element));
+             if (!element) return;
+@@ -244,6 +257,37 @@
+     return NULL;
+ }
+ 
++/* 'next' becomes the number after the last one */
++static uint32_t arguments(const struct mf_air_type *type, uint32_t first, uint32_t offset, struct mf_air_argument *out,
++                          uint32_t have, uint32_t max, uint32_t *next) {
++    for (uint32_t i = 0; i < type->member_count; i++) {
++        const struct mf_air_member *m = &type->members[i];
++        const struct mf_air_type *t = &m->type;
++        if (m->count) {
++            const uint32_t stride = t->data_type == DT_ARRAY && t->length == m->count ? t->stride : 8;
++            if (have < max) out[have] = (struct mf_air_argument){first + m->first, m->count, offset + m->offset, stride, m->size};
++            have++;
++            if (*next < first + m->first + m->count) *next = first + m->first + m->count;
++            continue;
++        }
++        const struct mf_air_type *of = t->data_type == DT_ARRAY ? t->element : t->data_type == DT_STRUCT ? t : NULL;
++        uint32_t at = first + m->first;
++        for (uint32_t k = 0; of && k < (t->data_type == DT_ARRAY ? t->length : 1); k++) {
++            uint32_t end = at;
++            have = arguments(of, at, offset + m->offset + k * t->stride, out, have, max, &end);
++            if (end == at) break; /* it has no entries */
++            at = end;
++        }
++        if (*next < at) *next = at;
++    }
++    return have;
++}
++
++uint32_t mf_air_arguments(const struct mf_air_type *type, struct mf_air_argument *out, uint32_t max) {
++    uint32_t next = 0;
++    return type->data_type == DT_STRUCT ? arguments(type, 0, 0, out, 0, max, &next) : 0;
++}
++
+ void mf_air_reflection_free(struct mf_air_reflection *reflection) {
+     struct reflection *r = (struct reflection *)reflection;
+     if (!r) return;
+--- a/drivers/v3d71/air2v3d/runtime/air_reflect.h
++++ b/drivers/v3d71/air2v3d/runtime/air_reflect.h
+@@ -2,8 +2,8 @@
+  *
+  * Metal reports them in MTLRenderPipelineReflection and MTLComputePipelineReflection, with the
+  * fields of every struct. SceneKit binds its buffers by them. tests/metal/reflection_host_test.m
+- * compares them with Apple's. Three things differ: the fields of argument buffers and the image
+- * blocks are left out, and what only Apple's code generator finds unused counts as used. */
++ * compares them with Apple's. Three things differ: the image blocks and what is special about the
++ * fields of argument buffers are left out, and what only Apple's code generator finds unused counts as used. */
+ #ifndef AIR_REFLECT_H
+ #define AIR_REFLECT_H
+ 
+@@ -30,7 +30,15 @@
+ struct mf_air_member {
+     const char *name;
+     uint32_t offset;
++    uint32_t size; /* of an array: of one element */
+     struct mf_air_type type;
++    /* In an argument buffer. A struct has only 'first', which is added to the numbers in it. */
++    uint32_t first, count; /* [[id(first)]], and how many numbers it takes */
++};
++
++/* Where the entries [[id(first)]] to [[id(first + count - 1)]] of an argument buffer are: one of 'size' bytes every 'stride' bytes */
++struct mf_air_argument {
++    uint32_t first, count, offset, stride, size;
+ };
+ 
+ enum mf_air_binding_kind { MF_AIR_BUFFER, MF_AIR_THREADGROUP_MEMORY, MF_AIR_TEXTURE, MF_AIR_SAMPLER };
+@@ -56,6 +64,8 @@
+ /* NULL with a reason in err if the AIR cannot be read. mf_air_reflection_free() frees everything. */
+ struct mf_air_reflection *mf_air_reflect(const void *bitcode, size_t size, const char *function, char *err,
+                                          size_t err_size);
++/* The entries of the argument buffer of this type, at most 'max' of them. Returns how many there are. */
++uint32_t mf_air_arguments(const struct mf_air_type *type, struct mf_air_argument *out, uint32_t max);
+ void mf_air_reflection_free(struct mf_air_reflection *reflection);
+ 
+ #ifdef __cplusplus
+--- a/drivers/v3d71/air2v3d/runtime/air_stage_input.h
++++ b/drivers/v3d71/air2v3d/runtime/air_stage_input.h
+@@ -0,0 +1,20 @@
++#ifndef AIR_STAGE_INPUT_H
++#define AIR_STAGE_INPUT_H
++
++#include <stdint.h>
++
++/* How a kernel's [[stage_in]] inputs lie in buffers (MTLStageInputOutputDescriptor). Kernels have no vertex fetch in
++ * hardware, so the translated function reads the buffers itself. */
++#define MF_AIR_MAX_STAGE_INPUTS 31
++struct mf_air_stage_input {
++    struct {
++        uint32_t format; /* MTLAttributeFormat, 0 = none */
++        uint32_t buffer, offset;
++    } attr[MF_AIR_MAX_STAGE_INPUTS];
++    struct {
++        uint32_t stride, step /* MTLStepFunction */, rate;
++    } layout[MF_AIR_MAX_STAGE_INPUTS];
++    uint32_t index_buffer, index_32; /* for the indexed step functions: indices of 32 bits, or of 16 */
++};
++
++#endif
+--- a/drivers/v3d71/air2v3d/runtime/air_stitch.c
++++ b/drivers/v3d71/air2v3d/runtime/air_stitch.c
+@@ -600,6 +600,12 @@
+         snprintf(err, err_size, "function constants: %d declared (128 handled)", n);
+         rc = -1;
+     }
++    unsigned slots[128];
++    for (int j = 0; !rc && j < n; j++)
++        slots[j] = d[j].index;
++    if (!rc && mf_air_constants_by_place(slots, (unsigned)n))
++        for (int j = 0; j < n; j++)
++            slots[j] = (unsigned)j;
+     for (int i = 0; !rc && i < count; i++) {
+         const struct mf_air_fc_value *v = &values[i];
+         const struct mf_air_fc_decl *k = NULL;
+@@ -608,19 +614,19 @@
+                                       : v->index >= 0 && (unsigned)v->index == d[j].index)
+                 k = &d[j];
+         if (!k) continue; /* not a constant of this function: Metal ignores it */
+-        if (k->data_type != v->data_type || v->size != k->size || k->size > 16 || !v->bytes ||
+-            k->index >= 128) {
++        if (k->data_type != v->data_type || v->size != k->size || k->size > 16 || !v->bytes) {
+             snprintf(err, err_size, "function constant %s is MTLDataType %u (%u bytes), given %u (%u bytes)",
+                      k->name, k->data_type, k->size, v->data_type, v->size);
+             rc = -1;
+             break;
+         }
+-        set[k->index / 64] |= 1ull << (k->index % 64);
+-        memset(bytes[k->index], 0, 16);
+-        memcpy(bytes[k->index], v->bytes, k->size <= 16 ? k->size : 16);
++        const unsigned slot = slots[k - d];
++        set[slot / 64] |= 1ull << (slot % 64);
++        memset(bytes[slot], 0, 16);
++        memcpy(bytes[slot], v->bytes, k->size);
+     }
+     for (int j = 0; !rc && j < n; j++) {
+-        if (d[j].required && d[j].index < 128 && !((set[d[j].index / 64] >> (d[j].index % 64)) & 1)) {
++        if (d[j].required && !((set[slots[j] / 64] >> (slots[j] % 64)) & 1)) {
+             snprintf(err, err_size, "required function constant %s has no value", d[j].name);
+             rc = -1;
+         }
+--- a/drivers/v3d71/air2v3d/runtime/air_stitch.h
++++ b/drivers/v3d71/air2v3d/runtime/air_stitch.h
+@@ -55,11 +55,19 @@
+     unsigned size;      /* bytes at 'bytes' */
+     const void *bytes;
+ };
++/* Where the constants of a module are in set and bytes: at their indices if all of these are below 128, which is what
++ * a caller that knows a function's indices uses. Metal allows indices up to 65535; a module with a higher one has its
++ * constants by their place in !air.function_constants instead. 'indices': of all 'count' of them. */
++static inline int mf_air_constants_by_place(const unsigned *indices, unsigned count) {
++    for (unsigned i = 0; i < count; i++)
++        if (indices[i] >= 128) return 1;
++    return 0;
++}
+ /* The values of a MTLFunctionConstantValues for the function constants a module declares, as
+  * Metal specialises a function: each value goes to the index the AIR declares for its name (or
+  * its index); values for constants the module does not declare are ignored; a value whose type
+  * differs from the declaration, or a required constant without a value, is an error. Fills
+- * set[2] (bit i: index i has a value) and bytes[i] (raw, zero padded). count 0: nothing is set
++ * set[2] (bit i: the constant there has a value) and bytes[i] (raw, zero padded). count 0: nothing is set
+  * (an unspecialised function). Returns 0, or -1 with a reason. */
+ int mf_air_resolve_constants(const void *bitcode, size_t size, const struct mf_air_fc_value *values,
+                              int count, uint64_t set[2], unsigned char bytes[128][16], char *err,
+--- a/drivers/v3d71/air2v3d/runtime/mfcs/compute_pipelines.inc
++++ b/drivers/v3d71/air2v3d/runtime/mfcs/compute_pipelines.inc
+@@ -468,6 +468,19 @@
+     return p ? p->info.tile_rt_mask : 0;
+ }
+ 
++int mfcs_pipeline_indirect(const struct mfcs_pipeline *p, unsigned what, unsigned i, unsigned *slot, unsigned *buffer,
++                           unsigned *id) {
++    if (!p || what > 2) return 0;
++    const struct mf_air_info *info = &p->info;
++    const struct mf_air_indirect *const all[] = {info->indirect, info->indirect_texture, info->indirect_sampler};
++    const unsigned count[] = {info->indirect_count, info->indirect_texture_count, info->indirect_sampler_count};
++    if (i >= count[what]) return 0;
++    *slot = all[what][i].slot;
++    *buffer = all[what][i].buffer;
++    *id = all[what][i].id;
++    return 1;
++}
++
+ uint32_t mfcs_pipeline_tex_write_mask(const struct mfcs_pipeline *p) {
+     return p ? p->tex_write_mask : 0;
+ }
+--- a/drivers/v3d71/air2v3d/runtime/mfcs/render_variants.inc
++++ b/drivers/v3d71/air2v3d/runtime/mfcs/render_variants.inc
+@@ -22,6 +22,12 @@
+     return info && rp_indirect(info->indirect_texture, info->indirect_texture_count, i, slot, buffer, id);
+ }
+ 
++int mfrp_pipeline_indirect_sampler(const struct mfrp_pipeline *p, unsigned stage, unsigned i, unsigned *slot,
++                                   unsigned *buffer, unsigned *id) {
++    const struct mf_air_info *info = p ? (stage ? &p->fs.info : &p->vs.info) : NULL;
++    return info && rp_indirect(info->indirect_sampler, info->indirect_sampler_count, i, slot, buffer, id);
++}
++
+ /* fragment [[buffer(n)]] -> UBO RP_UBO_FS_BUF + n */
+ static void rp_remap_fs_buffers(nir_shader *s) {
+     nir_foreach_function_impl(impl, s) {
+--- a/drivers/v3d71/air2v3d/runtime/mfcs.h
++++ b/drivers/v3d71/air2v3d/runtime/mfcs.h
+@@ -28,7 +28,7 @@
+ struct mf_air_constants;
+ 
+ #define MFCS_MAX_BUFFERS 31    /* Metal [[buffer(n)]] */
+-#define MFCS_MAX_TEXTURES 16   /* Metal [[texture(n)]] */
++#define MFCS_MAX_TEXTURES 32   /* Metal [[texture(n)]]: every GPU family has 31 at least; the masks have 32 bits */
+ #define MFCS_MAX_SAMPLERS 16   /* Metal [[sampler(n)]] */
+ #define MFCS_MAX_LEVELS 15     /* mip levels of a texture (16384 x 16384) */
+ #define MFCS_MAX_TG_BUFFERS 31 /* Metal [[threadgroup(n)]] buffer arguments */
+@@ -86,7 +86,8 @@
+     * follow each other: image k of level l starts k * level_pitch[l] * (level height) bytes after
+     * the level (level 0: offset / pitch / height) - as if the level were one image k times as tall.
+     * MFCS_TEX_2D_MS: a 4x multisample texture in V3D's sample layout (struct mf_rt_target in
+-    * mfv3d.h): width / height are its pixels', its rows (pitch) twice as wide and twice as many. */
++    * mfv3d.h): width / height are its pixels', its rows (pitch) twice as wide and twice as many. On Mali:
++    * an image for each sample, one after the other, rows as wide as the pixels. */
+     uint8_t kind;
+     uint32_t layers;
+     /* mip levels 1..levels-1 (0 or 1: level 0 only), raster in the same BO: byte offset of
+@@ -190,6 +191,10 @@
+ uint32_t mfcs_pipeline_tile_rt_mask(const struct mfcs_pipeline *p);
+ #define MFCS_TILE_RT_SLOT(n) (15u - (n)) /* = air2nir.h MF_AIR_TILE_RT_SLOT */
+ uint32_t mfcs_pipeline_tex_write_mask(const struct mfcs_pipeline *p);
++/* The i'th buffer (what 0), texture (1) or sampler (2) the kernel reaches through an argument buffer, as for
++ * mfrp_pipeline_indirect. Whoever dispatches binds it. */
++int mfcs_pipeline_indirect(const struct mfcs_pipeline *p, unsigned what, unsigned i, unsigned *slot, unsigned *buffer,
++                           unsigned *id);
+ /* The kernel reads at most this many bytes of buffer(slot), from the binding's offset on, and writes none.
+  * 0: it doesn't use the buffer. UINT64_MAX: it may read all of it, or write it. */
+ uint64_t mfcs_pipeline_buffer_reads(const struct mfcs_pipeline *p, unsigned slot);
+@@ -261,6 +266,17 @@
+                                                   const struct mf_air_constants *constants,
+                                                   const struct mfrp_linked_function *linked,
+                                                   unsigned linked_count, char *err, size_t err_size);
++/* The same, with the layout of the kernel's [[stage_in]] inputs (air_stage_input.h; NULL: it has none). Mali only. */
++struct mf_air_stage_input;
++struct mfcs_pipeline *mfcs_pipeline_create_with_input(const void *bitcode, size_t size, const char *name,
++                                                      const struct mf_air_constants *constants,
++                                                      const struct mfrp_linked_function *linked,
++                                                      unsigned linked_count,
++                                                      const struct mf_air_stage_input *input, char *err,
++                                                      size_t err_size);
++
++/* If the GPU can sample a texture of this MTLPixelFormat. Mali only, after mfcs_init. */
++int mfcs_format_sampled(uint32_t format);
+ 
+ /* Function constant values by index (bit i of set: index i has a value; bytes[i]: its
+  * little-endian bytes as MTLFunctionConstantValues holds them, vectors packed, zero padded) -
+@@ -349,11 +365,11 @@
+     uint32_t pixel_format; /* MTLPixelFormat, 0 = no attachment */
+     /* memory (handle 0 = none); in a 4x pass (mfrp_pass_desc.samples) a multisample texture in
+     * V3D's sample layout (MFCS_TEX_2D_MS): width / height the pixels', pitch of rows twice as wide,
+-    * twice as many rows */
++    * twice as many rows. On Mali: an image for each sample, one after the other, pitch of rows as wide as the pixels */
+     uint32_t handle, va, offset, width, height, pitch;
+     uint8_t load;  /* MTLLoadAction: 0 don't care, 1 load, 2 clear */
+     uint8_t store; /* 0 = don't care, else the contents are kept (4x: the samples) */
+-    /* colour attachments of a 4x pass: the resolve texture (resolve_handle 0 = none; same pixel
++    /* colour attachments (on Mali also the depth attachment) of a 4x pass: the resolve texture (resolve_handle 0 = none; same pixel
+     * format, the pass's pixel size) and whether the pass stores the resolve
+     * (MultisampleResolve / StoreAndMultisampleResolve) */
+     uint32_t resolve_handle, resolve_va, resolve_offset, resolve_pitch;
+@@ -484,13 +500,16 @@
+  * slot of the configuration and its size (then mfrp_draw_state.config is wanted), or -1. */
+ int mfrp_pipeline_config(const struct mfrp_pipeline *p, uint32_t *size);
+ /* The i'th buffer the vertex (0) or fragment (1) function reaches through an argument buffer: the
+- * pointer with [[id(id)]] in the argument buffer bound at 'buffer', to be bound at 'slot' for the draw
++ * pointer in the 'id'th group of eight bytes of the argument buffer bound at 'buffer', to be bound at 'slot' for the draw
+  * (then mfrp_draw_state.indirect_bound: a draw without it is refused). 0: there are no more. */
+ int mfrp_pipeline_indirect(const struct mfrp_pipeline *p, unsigned stage, unsigned i, unsigned *slot,
+                            unsigned *buffer, unsigned *id);
+ /* The same for its textures: 'slot' is a texture number. */
+ int mfrp_pipeline_indirect_texture(const struct mfrp_pipeline *p, unsigned stage, unsigned i, unsigned *slot,
+                                    unsigned *buffer, unsigned *id);
++/* And for its samplers */
++int mfrp_pipeline_indirect_sampler(const struct mfrp_pipeline *p, unsigned stage, unsigned i, unsigned *slot,
++                                   unsigned *buffer, unsigned *id);
+ /* Whether the variant a draw with this state needs is compiled: 1 yes (mfrp_draw will not
+  * compile or wait), 0 not yet (its compile is queued on the compile threads now if nobody had
+  * started it), -1 it cannot be (err says why). For callers that must not block on a cold
+@@ -527,6 +546,8 @@
+                               char *err, size_t err_size);
+ /* Set the final action of an attachment reserved with MTLStoreActionUnknown. */
+ int mfrp_pass_set_zs_store(struct mfrp_pass *pass, uint8_t stencil, uint8_t store);
++/* Whether a 4x pass stores the depth of each pixel's first sample in the depth attachment's resolve texture. Mali only. */
++void mfrp_pass_set_depth_resolve(struct mfrp_pass *pass, uint8_t resolve);
+ /* A render pass barrier (textureBarrier, memoryBarrier... after the fragment or tile stage):
+  * what the pass's draws so far wrote is in memory before its next draws read it. V3D renders a
+  * job's draws tile by tile from the tile buffer, so the job ends there (every colour target

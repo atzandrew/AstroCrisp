@@ -1,0 +1,34 @@
+The shader cache's folder goes to Mesa directly (../macos/mesa-cache.patch), so WindowServer has a cache, too.
+--- a/mali_gallium_ctx.c	2026-12-31 02:54:21.026406811 -0800
++++ b/mali_gallium_ctx.c	2026-12-31 02:54:21.040310320 -0800
+@@ -21,6 +21,7 @@
+ #include "panfrost/drm/panfrost_drm_public.h"
+ #include "rk3588_mali_uapi.h"
+ #include "util/box.h"
++#include "util/disk_cache.h"
+ #include "util/driconf.h"
+ #include "util/format/u_format.h"
+ #include "util/u_inlines.h"
+@@ -113,7 +114,8 @@
+ }
+ 
+ static bool shader_cache_folder(char *path, size_t size) {
+-    if (getenv("MESA_SHADER_CACHE_DIR") || getenv("MESA_SHADER_CACHE_DISABLE")) return false;
++    /* The user may choose another folder or none, but not for a process that has changed its user since */
++    if (!issetugid() && (getenv("MESA_SHADER_CACHE_DIR") || getenv("MESA_SHADER_CACHE_DISABLE"))) return false;
+     char base[PATH_MAX], id[256];
+     CFBundleRef bundle = CFBundleGetMainBundle();
+     CFStringRef name = bundle ? CFBundleGetIdentifier(bundle) : NULL;
+@@ -146,11 +148,8 @@
+         return 0;
+     }
+     char folder[PATH_MAX];
+-    const bool own_folder =
+-        shader_cache_folder(folder, sizeof(folder)) && !setenv("MESA_SHADER_CACHE_DIR", folder, 0);
++    if (shader_cache_folder(folder, sizeof(folder))) disk_cache_use_directory(folder);
+     int ok = init_gallium_locked(&g_mali, fd, conn);
+-    if (own_folder)
+-        unsetenv("MESA_SHADER_CACHE_DIR"); /* read once; a child of this program has a folder of its own */
+     if (!ok) close(fd);
+     mali_ctx_unlock(&g_mali);
+     return ok;

@@ -43,14 +43,19 @@ unsigned malum_drm_chain_finished(const struct malum_drm_chain *chain, unsigned 
 #define VA_END ((4ull << 30) - (16ull << 20))
 #define SHADER_SHIFT 24
 
+/* The tiler's memory is no buffer of Malum's, but a heap that the kernel makes larger when a job needs it. A program has one. Its
+ * handle comes after those of the buffers. */
+#define HEAP_HANDLE MAX_HANDLES
+#define HEAP_PIECE (2u << 20) /* as in Linux */
+
 struct buffer {
     uint64_t va, size, point;
     uint32_t group; /* whose job the point is */
 };
 static pthread_mutex_t g_state = PTHREAD_MUTEX_INITIALIZER;
-static struct buffer g_buffers[MAX_HANDLES];
+static struct buffer g_buffers[MAX_HANDLES + 1u];
 static struct util_vma_heap g_heap;
-static uint32_t g_timeline, g_group; /* 0: not yet */
+static uint32_t g_timeline, g_group, g_tiler_heap; /* 0: not yet */
 static uint64_t g_point;
 
 static int prepare_locked(int fd) {
@@ -113,9 +118,35 @@ static int give_address_locked(int fd, uint32_t handle, uint64_t size, bool shad
     return 0;
 }
 
+static int create_heap(int fd, struct drm_panfrost_create_bo *a) {
+    struct drm_panthor_tiler_heap_create heap = {.vm_id = 1, .initial_chunk_count = 1, .chunk_size = HEAP_PIECE, .max_chunks = a->size / HEAP_PIECE, .target_in_flight = 1};
+    if (a->size % HEAP_PIECE || !(a->flags & PANFROST_BO_NOEXEC)) return -EINVAL;
+    pthread_mutex_lock(&g_state);
+    int ret = g_tiler_heap ? -EBUSY : 0;
+    if (!ret && panthor_ioctl(fd, DRM_IOCTL_PANTHOR_TILER_HEAP_CREATE, &heap)) ret = -errno;
+    if (!ret) {
+        g_tiler_heap = heap.handle;
+        g_buffers[HEAP_HANDLE] = (struct buffer){.va = heap.first_heap_chunk_gpu_va, .size = a->size};
+        a->handle = HEAP_HANDLE, a->offset = heap.first_heap_chunk_gpu_va;
+    }
+    pthread_mutex_unlock(&g_state);
+    return ret;
+}
+
+static int close_heap(int fd) {
+    pthread_mutex_lock(&g_state);
+    struct drm_panthor_tiler_heap_destroy heap = {.handle = g_tiler_heap};
+    int ret = g_tiler_heap ? wait_point(fd, g_buffers[HEAP_HANDLE].point, INT64_MAX) : -EINVAL;
+    if (!ret && panthor_ioctl(fd, DRM_IOCTL_PANTHOR_TILER_HEAP_DESTROY, &heap)) ret = -errno;
+    if (!ret) g_tiler_heap = 0u, g_buffers[HEAP_HANDLE] = (struct buffer){0};
+    pthread_mutex_unlock(&g_state);
+    return ret;
+}
+
 int drmCloseBufferHandle(int fd, uint32_t handle) {
     if (!is_drm_fd(fd)) return malum_drm_set_ret(-EBADF);
-    if (!handle || handle >= MAX_HANDLES) return malum_drm_set_ret(-EINVAL);
+    if (!handle || handle > HEAP_HANDLE) return malum_drm_set_ret(-EINVAL);
+    if (handle == HEAP_HANDLE) return malum_drm_set_ret(close_heap(fd));
     pthread_mutex_lock(&g_state);
     struct buffer *b = &g_buffers[handle];
     int ret = 0;
@@ -132,10 +163,9 @@ int drmCloseBufferHandle(int fd, uint32_t handle) {
 
 static int create_buffer(int fd, struct drm_panfrost_create_bo *a) {
     if (!a->size || a->pad || (a->flags & ~(PANFROST_BO_NOEXEC | PANFROST_BO_HEAP | PANFROST_BO_WB_MMAP))) return -EINVAL;
-    /* The tiler's memory would grow on Linux, in the interrupt for a missing page. Here all of it is there at once. */
+    if (a->flags & PANFROST_BO_HEAP) return create_heap(fd, a);
     struct drm_panthor_bo_create create = {.size = a->size};
     if (a->flags & PANFROST_BO_WB_MMAP) create.flags |= DRM_PANTHOR_BO_WB_MMAP;
-    if (a->flags & PANFROST_BO_HEAP) create.flags |= DRM_PANTHOR_BO_NO_MMAP;
     if (panthor_ioctl(fd, DRM_IOCTL_PANTHOR_BO_CREATE, &create)) return -errno;
     pthread_mutex_lock(&g_state);
     const int ret = give_address_locked(fd, create.handle, create.size, !(a->flags & PANFROST_BO_NOEXEC));
@@ -163,7 +193,7 @@ static int submit(int fd, const struct drm_panfrost_submit *a) {
     /* The jobs of one group run in their order. For a buffer that another one's job uses, wait for that. */
     uint64_t other = 0u;
     for (uint32_t i = 0; !ret && i < a->bo_handle_count; i++) {
-        if (!used[i] || used[i] >= MAX_HANDLES || !g_buffers[used[i]].va) ret = -EINVAL;
+        if (!used[i] || used[i] > HEAP_HANDLE || !g_buffers[used[i]].va) ret = -EINVAL;
         else if (g_buffers[used[i]].group != group && g_buffers[used[i]].point > other) other = g_buffers[used[i]].point;
     }
     if (other) syncs[n++] = (struct drm_panthor_sync_op){.flags = DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ, .handle = g_timeline, .timeline_value = other};
@@ -270,7 +300,7 @@ static int panfrost(int fd, unsigned long request, void *arg) {
     }
     case DRM_IOCTL_PANFROST_WAIT_BO: {
         const struct drm_panfrost_wait_bo *a = arg;
-        if (!a->handle || a->handle >= MAX_HANDLES || a->pad) return -EINVAL;
+        if (!a->handle || a->handle > HEAP_HANDLE || a->pad) return -EINVAL;
         pthread_mutex_lock(&g_state);
         const uint64_t point = g_buffers[a->handle].point;
         pthread_mutex_unlock(&g_state);

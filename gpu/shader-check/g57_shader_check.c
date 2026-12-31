@@ -121,7 +121,9 @@ static void compile(int fd, const uint8_t *bitcode, size_t size, const char *nam
     util_dynarray_init(&code, NULL);
     pan_shader_compile(nir, &inputs, &code, &out);
     char detail[200];
-    snprintf(detail, sizeof(detail), "%u bytes, %u registers, %u bytes of stack", code.size, out.work_reg_count, out.tls_size);
+    uint32_t hash = 2166136261u; /* FNV-1a, to see whether a change of the translator changes this code */
+    for (uint32_t i = 0; i < code.size; i++) hash = (hash ^ ((const uint8_t *)code.data)[i]) * 16777619u;
+    snprintf(detail, sizeof(detail), "%u bytes, %u registers, %u bytes of stack, code %08x", code.size, out.work_reg_count, out.tls_size, hash);
     say(fd, code.size ? "ok" : "empty", detail);
 }
 
@@ -182,6 +184,15 @@ static int library(const char *path) {
             size = length;
             break;
         }
+    }
+    if (size > 4 && (!memcmp(data, "BC\xc0\xde", 4) || !memcmp(data, "\xde\xc0\x17\x0b", 4))) { /* one function's AIR, in a file with its name */
+        char name[1024];
+        const char *file = strrchr(path, '/');
+        snprintf(name, sizeof(name), "%s", file ? file + 1 : path);
+        if (strrchr(name, '.')) *strrchr(name, '.') = 0;
+        const bool good = check(data, size, name, 2);
+        free(whole);
+        return good ? 0 : 1;
     }
     if (size < 88 || memcmp(data, "MTLB", 4)) { fprintf(stderr, "%s: not a metallib\n", path); return 2; }
     const uint64_t table = u64(data + 0x18), code = u64(data + 0x48), code_size = u64(data + 0x50);
