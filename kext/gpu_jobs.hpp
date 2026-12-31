@@ -82,7 +82,9 @@ template <class Region, class Os> class Jobs {
      * for jobs held, on the thread that waits for the job. */
     More more(uintptr_t owner, uint32_t n, uint32_t space) noexcept {
         malum::g610::Fault fault{};
-        if (r_.rd32(0x1000) & 0x10001u << n || r_.rd32(0x20) & malum::g610::faults || r_.rd32(0x2000) & 0x10000u << space) return More::No;
+        const uint32_t ended = r_.rd32(0x1000);
+        if (ended & 0x10000u << n || r_.rd32(0x20) & malum::g610::faults || r_.rd32(0x2000) & 0x10000u << space) return More::No;
+        if (ended & 1u << n) return More::There; /* done just now, and the fault is an old one: look() says so the next time */
         if (!registers().fault(space, fault) || (fault.status & 0xf8u) != 0xc0u) return More::No;
         const More got = os_.grow(owner, fault.va);
         if (got == More::No) return got;
@@ -137,6 +139,13 @@ template <class Region, class Os> class Jobs {
                 used = os_.now() - from - waited;
             } while (got == More::New && used < limit_us);
             r_.wr32(0x1004, 0x10001u << n);
+        }
+        /* What is left of a fault that has its page by now. Else the next program in this space would seem to have it */
+        if (result == Result::Ok && r_.rd32(0x2000) & 0x10001u << space) {
+            os_.lock_spaces();
+            r_.wr32(0x2004, 0x10001u << space);
+            spaces_[space].stale = true; /* and the GPU looks at the tables again before the next job */
+            os_.unlock_spaces();
         }
         if (space && result != Result::Ok) {
             last = {r_.rd32(slot(n, 0x24)), r_.rd32(0x2000), 0u, head, r_.rd32(slot(n, 0x8)) | uint64_t{r_.rd32(slot(n, 0xc))} << 32, 0u};

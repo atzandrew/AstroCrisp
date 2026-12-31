@@ -18,6 +18,7 @@ boards, which pair A76 and A55 cores as the Astro does. Those ports are our temp
 |---|---|
 | [docs/first-boot-plan.md](docs/first-boot-plan.md) | How to get from nothing to a macOS shell, in stages |
 | [docs/bringup.md](docs/bringup.md) | Every part of the device: what works, what is still to do |
+| [docs/gpu-driver-design.md](docs/gpu-driver-design.md) | The design of a native Metal and kernel driver for the GPU |
 | [docs/gpu-plan.md](docs/gpu-plan.md) | Graphics: what can be reused, the steps, results so far |
 | [docs/hardware.md](docs/hardware.md) | Addresses, memory map and firmware behaviour, with sources |
 | [boot/](boot/README.md) | The loader, the EL2 stub, and the script that makes the boot image |
@@ -28,6 +29,8 @@ boards, which pair A76 and A55 cores as the Astro does. Those ports are our temp
 | [gpu/device-test](gpu/device-test/README.md) | Draws with Apple's shaders on the Astro's GPU under Debian and checks the pixels |
 | [gpu/macos](gpu/macos/README.md) | The same in macOS, and a moving picture on the panel; built on Linux |
 | [gpu/shader-test](gpu/shader-test/README.md) | Compares shaders on the GPU with the same on a processor |
+| [gpu/job-check](gpu/job-check/README.md) | Refuses GPU jobs that can't work, with the reason, before the GPU gets them |
+| [gpu/replay](gpu/replay/README.md) | Records the GPU jobs of macOS programs and does them again under Debian |
 | [gpu/metal-test](gpu/metal-test/README.md) | Tests Metal in macOS |
 | [gpu/profile](gpu/profile) | Shows what the GPU's time goes into |
 | [AGENTS.md](AGENTS.md) | Rules for working in this repo |

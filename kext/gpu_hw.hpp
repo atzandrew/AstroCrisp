@@ -18,6 +18,8 @@ enum class More { No, There, New };
 
 inline constexpr uint32_t kProduct = 0x9093u, kCores = 0x50005u; /* four cores; Linux has the same mask */
 inline constexpr uint32_t kResetDone = 1u << 8;
+/* Errata TTRX-2968 and TTRX-3162: Linux sets this for the G57. A reset clears it */
+inline constexpr uint32_t kShaderConfig = 0xf04u, kVarAlgorithm = 1u << 29;
 inline constexpr uint32_t kComputeSlot = 1u, kStart = 1u, kHardStop = 3u;
 inline constexpr uint32_t kDone = 1u; /* a job's exception status */
 
@@ -39,10 +41,14 @@ template <class Region, class Delay> Result start(Region &r, Features &f, Delay 
     if (f.id >> 16 != kProduct || f.shaders != kCores || r.rd32(0x120) != 1u) return Result::WrongGpu;
     malum::g610::mask_all(r);
     r.wr32(0x24, kResetDone);
-    r.wr32(0x30, 1u); /* soft reset */
-    if (!wait(r, 0x20, kResetDone, delay_us)) return Result::NoReset;
+    r.wr32(0x30, 1u); /* soft reset: lets what is on the bus end */
+    if (!wait(r, 0x20, kResetDone, delay_us)) {
+        r.wr32(0x30, 2u); /* hard reset, for a GPU that cannot do that any more */
+        if (!wait(r, 0x20, kResetDone, delay_us)) return Result::NoReset;
+    }
     malum::g610::mask_all(r);
     r.wr32(0xf00, 15u << 16); /* vertices of a group, as Linux has it for this GPU */
+    r.wr32(kShaderConfig, kVarAlgorithm);
     for (uint32_t base : malum::g610::irq_base)
         r.wr32(base + malum::g610::clear, ~0u);
     r.wr32(0x304, 31u); /* no coherency with the CPU's caches */
@@ -108,7 +114,7 @@ template <class Region> Result look(Region &r, uint32_t n, uint32_t space) noexc
 template <class Region, class Delay> bool look_again(Region &r, uint32_t space, Delay delay_us) noexcept {
     const uint32_t as = 0x2400u + space * 64u;
     const auto idle = [&] {
-        for (unsigned i = 0u; i < 1000u; ++i) {
+        for (unsigned i = 0u; i < 100000u; ++i) { /* it may take long while the GPU is busy */
             if (!(r.rd32(as + 0x28) & 1u)) return true;
             delay_us(1);
         }

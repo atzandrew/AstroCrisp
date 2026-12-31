@@ -17,7 +17,7 @@
 #include "panfrost_bo.h"
 
 #define FIRST 1000u
-static struct { int fd; uint64_t size; } bos[256];
+static struct { int fd; uint64_t size; void *memory; } bos[1024];
 static uint32_t count;
 static int owner = -1;
 
@@ -47,8 +47,14 @@ uint32_t bo_new(uint64_t size, void **memory) {
     if (p == MAP_FAILED) return 0;
     memset(p, 0, create.size);
     *memory = p;
-    bos[count].fd = prime.fd, bos[count].size = create.size;
+    bos[count].fd = prime.fd, bos[count].size = create.size, bos[count].memory = p;
     return FIRST + count++;
+}
+
+void *bo_memory(uint32_t handle, uint64_t *size) {
+    if (handle < FIRST || handle - FIRST >= count) return NULL;
+    *size = bos[handle - FIRST].size;
+    return bos[handle - FIRST].memory;
 }
 
 int malum_drm_open(void) { return open_gpu(); }

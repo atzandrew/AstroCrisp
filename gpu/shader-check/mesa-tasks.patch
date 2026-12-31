@@ -1,0 +1,54 @@
+Patch to Mesa 26.3.2 (MIT), for Panfrost on Valhall v9: a compute dispatch of depth 1 was one task, and so ran on one of the four cores.
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -304,6 +304,40 @@
+ }
+ #endif
+ 
++#if PAN_ARCH >= 9
++/* The job manager cuts a dispatch into tasks of task_increment workgroups
++ * along task_axis, and gives the tasks to the shader cores. A single task runs
++ * on a single core, so the cut has to be along an axis that has something to
++ * cut. One task fills the threads of a core, but no core gets more than its
++ * share of the workgroups. */
++static void
++jm_split_tasks(const struct panfrost_device *dev,
++               const struct panfrost_compiled_shader *cs,
++               const struct pipe_grid_info *info, const unsigned num_wg[3],
++               enum mali_task_axis *axis, unsigned *increment)
++{
++   const struct pan_kmod_dev_props *props = &dev->kmod.dev->props;
++   const uint64_t total = (uint64_t)num_wg[0] * num_wg[1] * num_wg[2];
++   const unsigned threads = info->block[0] * info->block[1] * info->block[2];
++   const unsigned cores = MAX2(util_bitcount64(props->shader_present), 1);
++   unsigned a = MALI_TASK_AXIS_X, n = 1;
++
++   if (total && threads) {
++      const unsigned fit =
++         pan_compute_max_thread_count(props, cs->info.work_reg_count) / threads;
++      n = MAX2(MIN2(fit, DIV_ROUND_UP(total, cores)), 1);
++      while (a < MALI_TASK_AXIS_Z && n > num_wg[a]) {
++         n = MAX2(n / num_wg[a], 1);
++         a++;
++      }
++      /* 0 would hang the GPU */
++      assert(n >= 1 && n <= num_wg[a]);
++   }
++   *axis = a;
++   *increment = n;
++}
++#endif
++
+ void
+ GENX(jm_launch_grid)(struct panfrost_batch *batch,
+                      const struct pipe_grid_info *info)
+@@ -373,6 +407,9 @@
+ 
+       cfg.task_increment = 1;
+       cfg.task_axis = MALI_TASK_AXIS_Z;
++      if (!info->indirect) /* else nobody knows the size yet */
++         jm_split_tasks(pan_device(ctx->base.screen), cs, info, num_wg,
++                        &cfg.task_axis, &cfg.task_increment);
+    }
+ #endif
+ 

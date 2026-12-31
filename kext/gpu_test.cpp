@@ -13,9 +13,12 @@ alignas(4096) static uint8_t g_ram[104 * 4096];
 
 struct Model {
     std::map<uint32_t, uint32_t> reg{{0x0, 0x90930000u}, {0x14, 0x2830u}, {0x18, 0xffu}, {0x100, kCores}, {0x120, 1u}};
-    bool hang = false, no_reset = false, stall = false, powered = true, listens = true, sticks = false, half = false;
+    bool hang = false, no_reset = false, no_soft = false, stall = false, powered = true, listens = true, sticks = false, half = false;
+    uint32_t resets[2] = {}; /* soft, hard */
     uint32_t dark = 0; /* accesses without power: on the Astro, the end */
     uint32_t waits = ~0u; /* the slot whose job waits for a page */
+    uint32_t unseen = 0;  /* so many looks do not see yet that a job has ended */
+    bool leftover = false; /* a fault stays although its job goes on */
     uint32_t stale = 0;   /* so many times it does not see a page that is there */
     uint64_t *at(uint64_t pa) { return pa >= kBase && pa < kBase + sizeof g_ram ? reinterpret_cast<uint64_t *>(g_ram + (pa - kBase)) : nullptr; }
     uint64_t *walk(uint32_t as, uint64_t va, bool write) {
@@ -29,7 +32,7 @@ struct Model {
         }
         return at(table + (va & 4095));
     }
-    uint32_t rd32(uint32_t r) { dark += !powered; return reg[r]; }
+    uint32_t rd32(uint32_t r) { dark += !powered; if (r == 0x1000 && unseen) return --unseen, 0u; return reg[r]; }
     /* Without power everything is forgotten, but not what it is */
     bool power(bool on) {
         if (!on && (reg[0x140] || reg[0x150] || reg[0x160] || listens)) std::abort();
@@ -46,7 +49,8 @@ struct Model {
         reg[r] = v;
         for (uint32_t as = 0; as < 8; ++as) /* a flush of the tables makes the access again */
             if (r == 0x2418 + as * 64 && v == 4u && waits < 3u && (reg[slot(waits, 0x58)] & 15u) == as) { const uint32_t n = waits; waits = ~0u; execute(n); }
-        if (r == 0x30 && v == 1u) { reg[0x140] = reg[0x150] = reg[0x160] = reg[0x1000] = reg[0x2000] = 0u; for (uint32_t as = 0; as < 8; ++as) reg[0x2400 + as * 64] = 0u; if (!no_reset) reg[0x20] |= kResetDone; }
+        if (r == 0x30) resets[v == 2u]++;
+        if (r == 0x30 && (v == 2u || (v == 1u && !no_soft))) { reg[0xf00] = reg[0xf04] = 0u; reg[0x140] = reg[0x150] = reg[0x160] = reg[0x1000] = reg[0x2000] = 0u; for (uint32_t as = 0; as < 8; ++as) reg[0x2400 + as * 64] = 0u; if (!no_reset) reg[0x20] |= kResetDone; }
         if (r == 0x1a0) reg[0x160] |= v;
         if ((r == 0x180 || r == 0x190) && reg[0x160]) reg[r - 0x40] |= v; /* only with the L2 on */
         for (uint32_t n = 0; n < 3; ++n)
@@ -67,6 +71,7 @@ struct Model {
             reg[0x2000] |= 1u << as, reg[0x241c + as * 64] = 0x3c3u, reg[0x2420 + as * 64] = job ? job[8] : uint32_t(head), reg[0x2424 + as * 64] = job ? job[9] : uint32_t(head >> 32), waits = n;
             return;
         }
+        if (leftover) reg[0x2000] |= 1u << as;
         reg[0x1000] |= to ? 1u << n : 1u << (n + 16);
     }
 };
@@ -112,7 +117,11 @@ int main() {
     const auto delay = [](unsigned) {};
     Model m;
     Features f{};
-    check(astro::gpu::start(m, f, delay) == Result::Ok, "starts");
+    check(astro::gpu::start(m, f, delay) == Result::Ok && m.resets[0] == 1 && !m.resets[1], "starts, with a soft reset only");
+    check(m.reg[kShaderConfig] == kVarAlgorithm, "and with the setting for its errata");
+    m.no_soft = true;
+    check(astro::gpu::start(m, f, delay) == Result::Ok && m.resets[1] == 1 && m.reg[kShaderConfig] == kVarAlgorithm, "a soft reset without an answer: a hard one, and the same settings");
+    m.no_soft = false;
     static malum::g610::Tables tables(reinterpret_cast<uint64_t *>(g_ram), kBase, 16, 40);
     check(tables.map(0x100000, kBase + 32 * 4096, 4096, true, false, true) && tables.map(0x200000, kBase + 33 * 4096, 4096, false, false, true), "maps");
     malum::g610::AddressSpaces spaces(m, f, delay);
@@ -152,6 +161,11 @@ int main() {
     m.stall = true;
     check(send(3, 0x300000, 1) == Result::Failed && jobs.restarts == 1, "a job that waits for a missing page is ended");
     check(send(4, 0x100100, 7) == Result::Ok && wrote(4, 7) && send(3, 0x100100, 8) == Result::Ok && wrote(3, 8), "after that, jobs run again, also of the same program");
+    const uint32_t calm = jobs.restarts;
+    m.leftover = true, m.unseen = 1;
+    check(send(4, 0x100100, 21) == Result::Ok && wrote(4, 21) && jobs.restarts == calm, "a job that ends right after a look, with an old fault left: it is done, and no restart");
+    m.leftover = false;
+    check(!m.reg[0x2000], "and the fault does not stay for the next one");
     /* The tiler's memory. A program of its own tables, which need more pages */
     static uint8_t *const big = g_ram + 34 * 4096;
     malum::g610::Tables more(reinterpret_cast<uint64_t *>(big), kBase + 34 * 4096, 10, 40);

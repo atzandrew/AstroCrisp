@@ -9,6 +9,7 @@ independent implementation.
   C++ from Metal's documentation. It shares no code with the translator. Its answers are the `.want` files.
 - `run_cases.c` runs the cases through Malum's translator and Mesa: on the GPU (built by `../device-test/build.sh`), or on
   this computer's CPU with Mesa's llvmpipe (`on_cpu.c`, `build_on_cpu.sh`).
+- `shapes.c` tries a kernel with 1,920 shapes of grids and groups, in 2 s: how the threads are divided among the cores.
 - `compare.py WANT GOT` compares the two, with a tolerance that depends on the format.
   Kernels run twice in the reference, the second time with the threads in reverse order and other values in memory that
   nobody has written: what differs then has no right answer, is left out, and is counted.

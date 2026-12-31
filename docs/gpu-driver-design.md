@@ -1,0 +1,386 @@
+# A native GPU driver: design
+
+**Status: agreed in outline, 2026-12-31. Of the steps below only step 0 is written; it runs on the Astro, with the desktop.** What runs today is described in [gpu-plan.md](gpu-plan.md) and
+[gpu/metal](../gpu/metal/README.md).
+
+This is the second version. Five studies of the G57 went into it (kernel side, command building, bindings, compiler, memory). They read Mesa, Linux, Arm's
+kernel driver and our own earlier measurements; none of them ran anything on the GPU. So the text keeps three things apart:
+
+- *measured*: a number from this GPU, mostly under Linux or Android at 748 MHz. macOS runs at 564 MHz, so the ratios carry over and the milliseconds do not;
+- plain statements: read in a source, not tried by us;
+- ***to prove***: an expectation. The step that settles it is named.
+
+## Goal
+
+A Metal driver made for the Mali-G57 (Valhall v9, revision r0p0, four cores, job manager), as a GPU maker would build it: Metal's objects become the GPU's
+jobs directly, and one kernel driver of our own runs them.
+
+```
+Now:   Metal > the Pi's plug-in > Gallium > calls of panfrost > calls of panthor > Malum's G610 service > job slots
+Then:  Metal > our plug-in > our kernel driver > job slots
+```
+
+Not goals: other GPUs, a Vulkan or OpenGL driver, and passing for an Apple GPU.
+
+### Decided
+
+1. **One answer for every program**, and only what is true, also if WebGL goes away for a while and the window server's blur gets slower.
+2. **Step 0 goes into today's driver now.** It stays in the new one.
+3. **The old plug-in gets no new features** once step 1 has passed. Only faults are repaired there.
+
+### Why not go on with what there is
+
+- The plug-in was written for the Pi's GPU. About 35 of its functions are stand-ins on the Mali (`backend.c`), and it carries a compositor for the Pi.
+- `panfrost_calls.c` makes a job manager look like firmware queues. The job's slot travels in a field named `latest_flush`.
+- A connection can send one stream at a time, and the call lasts until the GPU is done. Priorities reach the kernel and are ignored there.
+- All drawing of a program goes through one Gallium context with a lock, while Metal lets several threads encode at once.
+- Argument buffers are read by the CPU at encoding time. Metal means the GPU to read them.
+
+## What is kept, ported and new
+
+| Part | Source |
+|---|---|
+| Registers, start, stop, faults, page tables, power, clocks, heat | Kept: `kext/gpu_hw.hpp`, `gpu_tables.hpp`, `gpu_power.hpp`, `astro_gpu_power.cpp`, `astro_thermal.cpp` |
+| Address space registers | Our own copy for the G57; `gpu_hw.hpp` includes Malum's for the G610 today |
+| Kernel service, buffers, queues, fences | New |
+| Shaders: AIR to NIR | `air2nir.c` as a fork: a new model for pointers, about 1,000 to 1,300 of its 6,900 lines. The rest stays |
+| Shaders: where bindings lie | New: `mali_bindings.c` |
+| Shaders: NIR to Mali code | Kept: the compiler of **Mesa 26.3.2** with our patches for v9 |
+| Descriptor formats, texture layouts, format tables | Kept: Mesa's `src/panfrost/genxml` and `lib` |
+| Command building: draws, tiler, render passes, queries | New for Metal. Mesa's PanVK (`vulkan/jm`) is the reference, with our own fixes for v9 |
+| Metal's objects and encoders | New |
+| Tests, profiler, build for Linux | Kept: `gpu/metal-test`, `device-test`, `shader-test`, `profile` |
+
+Mesa's compiler is a library in the driver. Gallium, the Vulkan runtime and `libdrm`'s calls are not used in the end. Mesa's files are MIT, and each file's
+licence is checked before anything is copied from it. Linux's `panfrost` and Arm's kernel driver are GPL: facts only, no code.
+
+**Which Mesa.** Our compiler fixes for v9 exist only in our PanVK tree, which is another version with another interface. The base is 26.3.2, a release with fixes
+that the other lacks. Ported onto it, in this order: FP32 subnormals flushed, weak early kill, 64-bit shifts by a constant, stores in vertex functions, tight
+varyings, handle pairs in FAU. The shifts matter more than before, since shaders now compute with real addresses. Switches read from the environment are
+decided and removed: one left set would put wrong code into the cache.
+
+## Kernel driver
+
+### Rules
+
+1. The interface is the G57's own. No firmware, no streams, no fields with a second meaning.
+2. A program can only reach its own memory. The kernel does not read job descriptors: they hold GPU addresses, and those go through the program's page tables.
+3. No call waits for the GPU, except the one whose purpose is to wait.
+4. Rights come from what a connection is allowed to do, decided once when it opens, and not from names in the middle of the code.
+
+### Calls
+
+| Group | Calls |
+|---|---|
+| Device | `get_info`: registers that describe the GPU, limits, version of the interface |
+| Memory | `create`, `import_surface`, `free`, `map`, `unmap`, `sync` (CPU caches), `set_purgeable` |
+| Queues | `create` with a priority, `destroy` |
+| Work | `submit`, `wait` |
+| Timelines | `create`, `share`, `open`, `signal` |
+| Display | `wait_swap`, `begin_picture`, `end_picture`, only for the window server |
+| Measuring | `counters`: the GPU's own counters, only for root, since they show what other programs do |
+
+The plug-in chooses the GPU addresses, as with PanVK. How memory is mapped for the GPU:
+
+| Memory | GPU may |
+|---|---|
+| Shader code | read, execute |
+| Descriptor tables, FAU, attribute tables | read. With plain addresses a wrong pointer in a shader could overwrite them otherwise |
+| Job chains, tiler memory, stacks | read, write. The GPU writes its progress into the job headers, so a chain is good for one run unless it is reset |
+| Address 0 and a wide range above it | nothing, so that a null pointer with an offset faults |
+
+A **submission** is a list of these, in order:
+
+- **passes**: the chain of vertices and tiler, the fragment job, and the number of the tiler heap they use. They are one unit, see below;
+- **compute chains**;
+- for each, the earlier ones it has to wait for;
+
+and for the whole submission:
+
+- timeline points to wait for and to signal;
+- the IOSurfaces it reads and writes;
+- two lists of memory ranges for the CPU's caches: what the GPU reads, and what it writes.
+
+`submit` checks it, puts it into the queue and returns. A **timeline** is a number that only grows. Its value lies in a page that the program can read,
+so a finished job costs no call. Who has to sleep uses `wait`, and Metal's completion handlers are called by an IOKit message to a port. Timelines carry
+`MTLEvent`, `MTLSharedEvent` and the order between queues.
+
+### Surfaces shared between programs
+
+The kernel keeps the last writer and the readers of each IOSurface, as timeline points. A submission that reads a surface waits for its writer, also if
+that is another program. So the window server never shows half a picture, and no program has to wait on a CPU for another one.
+
+### Job slots
+
+Slot 0 takes fragment jobs, slot 1 vertices, tiler and compute. Slot 2 is for a second group of cores, which the G57 here does not have.
+
+- **A tiler heap belongs to a pass from the start of its vertex chain to the end of its fragment job.** Two vertex chains in a row with one heap destroy the first
+  one's bins. The kernel enforces that a heap is in one pass at a time.
+- Each slot has registers for the *next* chain. Filling them while one runs saves the gap between two jobs. On slot 0 that is always possible, on slot 1 only for
+  compute or a pass with another heap.
+- Two chains on a slot need three things: the *chain flag*, opposite for each job, so that a stop cannot hit the job after the one that was meant; reading
+  `JS_STATE` after each clear, since one interrupt may stand for two jobs; and taking the next chain back when the first has failed.
+- An address space is taken from a program only when none of its jobs is on a slot or in the next registers: a use count for each space.
+
+### Scheduling
+
+- One scheduler thread. The job interrupt wakes it, and it starts what is ready.
+- Three priorities: the window server, normal, background. The highest goes first; a waiting job rises with time, so that none starves.
+- **Interrupting a long job.** The soft stop lets a chain be continued later. It is how Arm's own driver gives way to a higher priority on this GPU, and none of the
+  known faults of soft stop is listed for it. It can take up to four tasks of a long compute job until it stops. *To prove* (step 3): stopped and continued
+  10,000 times each in fragment, vertex and compute jobs, with the same pictures.
+- **Pixels beside vertices.** Slots 0 and 1 can run together, and Arm's driver allows it. *Measured* gain: 15 % in one replay, about 0 to 3 % in most programs, and
+  some became slower; our traces of the desktop allow 12 to 14 % at best. It hung the GPU twice under Linux. That was two events with an unknown cause, possibly
+  a lost page fault in Linux's driver and not the hardware. It needs a second heap and a second stack area for each program. The submission format has the heap's
+  number from the first day; the rest is a change of the scheduler, made last.
+
+### Memory
+
+- Page tables and tiler memory grow when needed, as now (`gpu_tables.hpp`, `astro_heap.cpp`). Unused tiler memory is given back when no chain uses the heap.
+- Limits for each program and for all together stay. A program that reaches its limit gets an error from Metal, and the others go on.
+- Freed memory and table entries are reused only after the newest submission at that time has finished. With argument buffers the driver cannot know which
+  submission read them. `free` does not wait: the kernel holds the memory until then.
+- New pages need only their range of the address tables flushed. Today every change flushes everything.
+- **Thread stacks** are counted by the highest core number, and ours are 0, 2, 16 and 18: 19 areas and not 4. At 1,024 threads that is 304 KB for each 16 bytes of
+  stack. *To prove* (step 1): addresses for all 19, memory only for the four that exist, which would save 79 %.
+- **Threadgroup memory** is counted the same way: 32 KB for a group of one thread would ask for 608 MB. The driver sets a limit and lets fewer groups run at once.
+- `setPurgeableState` does something: a volatile buffer leaves the GPU's tables, then macOS may take it. Today the answer is always "kept".
+
+### CPU caches
+
+The GPU does not see the CPU's caches. Shared buffers are cached for the CPU, so the kernel does this for each submission:
+
+| The GPU | Before the job | After it |
+|---|---|---|
+| reads the range | clean | |
+| **writes** the range | **clean**: an old line written back later would destroy the result | **invalidate, before the timeline is raised**. Otherwise a program sees "done" and reads old bytes |
+
+- Buffers with `MTLCPUCacheModeWriteCombined` need neither. The driver's own descriptors and chains are such memory, and are never read back.
+- Pieces of one allocation start and end at 64 bytes, a line of the cache; what a program gets from a heap at 128.
+- A known limit: if the CPU and the GPU write different bytes of the *same line* of a shared buffer at the same time, one of the two is lost. Only write-combined
+  memory avoids that, and it is slow to read. Shared stays cached.
+- *Measured* in today's driver: cleaning takes 0.3 to 0.4 % as long as the GPU's work, so it is not worth tricks. The GPU's own flushes at the start and end of a job:
+  all variants within 1 %.
+
+### Faults
+
+| Event | What happens |
+|---|---|
+| Page fault in the tiler's range | Memory is added, the tables are cleaned, the fault bit is cleared, then the range is locked and flushed, in this order. Also if the page is there already: a second fault could be lost otherwise |
+| The tiler's range is full | Its own error, "too much geometry in one pass" |
+| Any other page fault | The program's jobs are stopped and its address space is closed. The command buffer ends with an error, the address goes to the log. **The GPU is not restarted**, so others notice nothing |
+| A bus fault (status `0x48`) | As above, and the GPU starts again before the next job (TTRX-3076) |
+| A job that takes too long | Soft stop, then hard stop, then the GPU starts again; its queue ends with an error |
+| An innocent job during a restart | Soft stop. What stopped is continued afterwards, since its progress is in its headers. Only a job that does not stop fails |
+| Soft reset without an answer | Hard reset |
+| Hard reset without an answer | Power off and on, then no GPU any more, said once in the log |
+
+### Known faults of the hardware (r0p0)
+
+| Erratum | What it wants | State |
+|---|---|---|
+| TTRX-2968, 3162 | `0xf04` bit 29 after each reset | Done, step 0 |
+| TTRX-3076 | A reset after a bus fault | Holds today, as every failure restarts the GPU. Has to stay when that changes |
+| TTRX-3485 | A dummy job after each power-on: a fragment job over 128 tiles that writes nothing. Arm's driver does not start without it | Missing. We build our own from Mesa's formats; Arm's file is not shipped, as no licence for it was found |
+| TTRX-921 | The L2 cleaned before the cores go off | Hidden today by the flush at the end of each job |
+| GPU2017-1336 | The L2 is not switched off at full clock. Arm never switches it off by itself: caches cleaned, then the whole domain | Missing. `astro_gpurest=1` breaks it |
+
+### Power
+
+The driver owns the GPU's domains and clock, as now. Off after 50 ms without work becomes the default **only when the last three errata above are handled**, and it has
+run together with the USB driver. Until then `astro_gpurest=1` stays off. The supply's voltage is set by Linux before macOS starts, and limits the clock to
+564 MHz. Changing it means writing to the PMIC, which needs its own decision.
+
+## Metal plug-in
+
+### Shape
+
+One bundle, written in Objective-C for Metal's objects and C for the rest. Three parts that know only the one below:
+
+1. **Objects and encoders:** Metal's protocols, checks, errors, lifetimes.
+2. **Command building:** draws, passes, dispatches, copies, into memory of the command buffer. No Objective-C, no macOS: it also runs under Debian.
+3. **Kernel access:** the calls above. Under Debian this part is `panfrost`'s own interface instead.
+
+The second part is what makes tests under Debian possible, where a fault costs seconds and not a restart of macOS.
+
+### From Metal to jobs
+
+| Metal | G57 |
+|---|---|
+| `MTLCommandQueue` | A kernel queue |
+| `MTLCommandBuffer` | One submission, or several if it is long. Its memory comes from a pool and goes back at its end |
+| Encoder | Its own memory for commands, so several threads encode without a common lock |
+| Render pass | One chain for vertices and tiler, one fragment job for each layer. A pass without draws still has its fragment job, for clears |
+| Draws | Do not wait for each other in the chain, as in Arm's driver. Gallium lets each wait for the one before |
+| Clear, "don't care", store | Settings of the fragment job. Nothing is loaded that is cleared or overwritten |
+| Load | A small shader at the start of each tile. Colour only where there is geometry, depth always |
+| Resolve of 4 samples | Fixed for formats that blend, except float ones. A shader for the others, and for depth with minimum or maximum |
+| Memoryless textures | Only in the tile buffer, unless the pass has to be split |
+| Reading the target in a shader | `LD_TILE`. The target is then loaded, whatever the pass says |
+| Compute encoder | One chain. A serial encoder lets each dispatch wait for the one before; a concurrent one only at barriers |
+| A dispatch | Cut into tasks along an axis that has something to cut. Otherwise it runs on one core of four |
+| Indirect draws and dispatches | The hardware has none. One small compute job at the head of the chain fills in the counts of all of them |
+| Copies | Compute or draws; the CPU only for memory that the GPU cannot use |
+| `MTLFence`, tracked resources | Dependencies between chains |
+| Occlusion queries | Counters that jobs write, without splitting the pass |
+
+There is no way to draw on the CPU. What the GPU cannot do is refused with an error that says so.
+
+**Tiler memory.** 512 MiB of addresses for each heap, filled as needed. Nothing in this GPU helps when it runs out within a pass, so the encoder keeps an estimate and
+splits the pass only above that: store everything, load everything, go on. *Measured*: splitting without need cost up to 35 % of the fragment time.
+
+**Settings that Arm's driver uses and Mesa's Gallium does not** (*measured* in PanVK): weak early kill for shaders that also write depth (a shadow scene from 66 to
+43 ms), reordering of opaque triangles, tight varyings (6 to 18 % less time for vertices). They are in from the start.
+
+### Bindings
+
+This is the largest change to existing code, and the choice that is hardest to change later.
+
+- **Buffers** are plain 64-bit GPU addresses, and `gpuAddress` is the real one. Each thread can have its own address, so nothing special is needed for pointers.
+- **Textures and samplers** have their descriptors in two tables that belong to the device. `gpuResourceID` **is the hardware's handle** (`table << 24 | index`), used by
+  the shader without any conversion. 0 is nil, and the first 32 entries of the texture table stay empty.
+- **What a function has bound to slots** lies in the registers that the hardware loads at the start (FAU, 512 bytes): addresses of buffers, and sampler and texture
+  handles as a pair in one register. So a changed texture costs a draw 8 bytes, and no descriptor is copied. What does not fit goes to a block in memory whose
+  address is in FAU.
+- **Argument buffers** hold what Metal says they hold: addresses and handles, also nested, and also copied or written by the GPU. The shader reads them itself, with
+  indices that are only known on the GPU.
+- **A texture that shaders write** has several entries: one to sample, and one for each mip level to write.
+- `useResource`, `useHeap` and residency sets say what a pass touches. That feeds hazards, surfaces and cache cleaning. It is not a condition for access.
+
+The tables of the hardware, the same in all stages: 0 textures, 1 samplers, 2 vertex attributes, 3 vertex buffers.
+
+**Threads with different textures.** The first version of this text concluded from PanVK that the hardware can do this. That was wrong: PanVK says that it is *not*
+native, and adds a loop that serves the threads of a SIMD group handle by handle. We add the same loop. Metal's code carries no mark where it is needed, so every
+handle that is not a constant or in FAU gets it, and the compiler removes it where all threads have the same one. Whether the hardware could do without is
+*to prove* (step 1); that would only be a gain in speed.
+
+**No checks.** A plain address has no limits. A wrong one ends the command buffer with an error, or changes the program's own data, as on other GPUs. Nil in a slot reads
+as 0 today, and Apple's shaders rely on that, so the driver puts an address there that reads as 0: the hardware's own for this (bit 63), if it does (*to prove*,
+step 1), or else a page of zeros. Nil *inside* an argument buffer faults when it is followed.
+
+**Constants.** Most of the window server's shaders wait for loads: 105 of 147 fragment functions in QuartzCore, by Mesa's model. Gallium moves constants of small
+buffers into FAU before the shader starts, and with plain addresses that is lost. But a pipeline is compiled before anybody knows whether a slot will get `setBytes` or
+a buffer, and a buffer may still change until the GPU runs, so the CPU must not read it while encoding. In PanVK the gain was within the noise (*measured*,
+Heaven). So: plain loads first, joined where they are neighbours. The translator records which words *could* be moved, and one of the window server's shaders is
+measured with and without it (step 2). If it pays, a small GPU job copies the words.
+
+### Shaders
+
+- Compiled in the program, on two threads, at a lower priority than drawing. An asynchronous pipeline call does not hold its caller. *Measured* on the build
+  computer: four threads gave the same code as one for all 273 functions; the typical function takes 1.5 ms, the slowest 104 ms.
+- **Drawing never compiles.** Depth state, culling, blending that the hardware does, and all bindings stay out of the key, so every variant is known when the pipeline is
+  made. The one exception is a kernel for an unusually large group.
+- A cache on disk for each program. The key is the function, its constants, the other stage's inputs or outputs, the state that changes code, and the driver's build. A hit
+  does not start LLVM.
+- **Vertex and fragment functions are always linked**, since Metal has both when the pipeline is made: outputs that nobody reads go, and the rest is packed. An input
+  that the vertex function does not write is zero.
+- Blending that the hardware lacks is compiled into the fragment shader. With 4 samples Mesa's way reads only the first one, so there it needs a blend shader, or a run
+  for each sample.
+- Large thread groups: the G57 runs at most 512 threads in a group, and perhaps 256 for kernels with many registers (*to prove*: the registers that say so are read
+  in step 1). `combine_threads.c` stays, and `maxTotalThreadsPerThreadgroup` tells the truth for each pipeline.
+- `meet_at_barriers.c` stays. A loop with a barrier that some threads skip is refused until it is handled, since it could hang the GPU.
+
+### Textures
+
+Tiled for the GPU's own, linear for surfaces that other parts read. A linear surface whose rows are not a multiple of 64 bytes is refused or copied.
+
+- Arm's compression (AFBC) comes last and only for textures that never leave the GPU. It saves bandwidth and not memory, the G57 has none for half floats, and little gain was
+  *measured* on this desktop.
+- The hardware can leave out writing tiles that did not change. The place for its checksums is planned, and it comes after step 5.
+- Apple's lossless compression is never offered, as the G57 cannot read it. BC1 to BC3 are in the chip, BC4 to BC7 are not.
+
+### What the device says about itself
+
+The same answers for every program, and only what is true. The name is Mali-G57, and SIMD groups have 16 threads.
+
+| Today | With one answer for all | Cost |
+|---|---|---|
+| The window server is told Apple1 to Apple4 | **At most Apple3.** Apple4 asks for tile shaders, imageblocks and raster order groups, which the G57 lacks. Whether we meet all of Apple3 is *to prove* (step 4) | It picks another renderer. Perhaps more passes for blur; *to prove* (step 5) |
+| WebKit's WebGL is told Mac2 | No Mac2: it wants BC4 to BC7 | No WebGL, a feature that is there now |
+
+Not offered at first, and said so: tessellation, mesh shaders, ray tracing, drawing as lines, and choosing a layer in the vertex function. The last exists in the hardware, but
+lost triangles in PanVK for a reason not found.
+
+### The panel
+
+The window server's plug-in turns each picture onto the panel with the GPU, as now. The difference: `end_picture` names a timeline point, and the kernel
+shows the picture when that is reached. No thread waits for the GPU in between. The copy by the CPU remains only for the time before a plug-in is there.
+
+*Measured*: the turn takes about 2 of the 6.9 ms of a picture. Two ways to save it are left for later, as each is a decision of its own: turning only what changed, with
+the checksums above as the map of changes, or a driver for the display engine's own rotation.
+
+## Living beside the old driver
+
+Only one driver can have the GPU. `astro_gpu=1` stays the old one and `astro_gpu=2` starts the new one, each with its own bundle and both in the trust cache.
+So a start with the old driver is always one boot argument away while the new one grows. After the switch the old one is deleted, not kept as a reserve.
+
+## Steps
+
+Each has to be passed before the next begins.
+
+| | Work | Passed when |
+|---|---|---|
+| 0 | In today's driver: the errata bit, the hard reset, and three faults (a finished job taken for a failed one, a fault bit left behind for the next job, 1 ms of patience where Linux and Arm have about 100) | The tests of today still pass on the Astro. *State:* the GPU tests do, from a RAM disk (1,000 jobs, 15 drawings, a job that must fail), and the desktop runs on it without a GPU fault (minutes, not days) |
+| 1 | Under Debian: the new pointers and bindings, a compute job, and a rectangle with a texture from an argument buffer read by the GPU | Right to the pixel, on Linux's `panfrost`, and the questions below are answered |
+| 2 | Under Debian: the window server's shaders, then blending, depth, 4 samples, queries, 65,536 draws, a pass without draws | The 15 cases of the device test, each channel within 1 of 255. Each shader's result compared with a run on the CPU. CPU time for a draw below Gallium's |
+| 3 | Kernel driver: memory, queues, timelines, priorities, faults, errata | The model tests, then on the Astro: many programs at once, a job that never ends, a program killed in the middle of a job, 10,000 soft stops of each kind |
+| 4 | Metal: compute, then drawing | All of `gpu/metal-test`, with `claims` changed to the honest answers |
+| 5 | Programs, then the window server | Desktop, Safari and System Settings without refused passes; a moved window at least as fast as today (6.9 ms of the GPU a picture); a long run without a restart of the GPU |
+| 6 | The old plug-in, `panfrost_calls.c`, `backend.c`, `pr107/` and the changed copies of Malum's service go | Nothing refers to them |
+
+If step 2 is not faster on the CPU than Gallium, stop and look again before going on: that is the main gain expected. The first traces point that way (GPU busy
+24 to 36 % of the time in Control Center and Mission Control, with 23 to 32 ms of the window server's CPU a frame), but they were trial runs and no baseline.
+
+### How each step is tested
+
+Under Debian first, then with the RAM disk, then on the desktop. Since 2026-12-31 the Debian part has three tools that don't depend on the driver:
+
+- **[Job check](../gpu/job-check/README.md):** refuses a job that can't work before the GPU gets it. With the increment of 0 back in the driver
+  it refuses 107 of 204 recorded jobs by name, instead of a GPU that hangs.
+- **[Replay](../gpu/replay/README.md):** 299 different jobs of the desktop (window server, Dock, Control Center), a compute program and `metal_test`,
+  recorded in macOS. All give the same bytes under Debian, in about a minute. The new driver has to do the same; where it rounds in another
+  way, the difference has to be explained.
+- **Shapes** (`gpu/shader-test/shapes.c`): 1,920 grids. Each new feature gets odd and tiny sizes like that from the start.
+
+### Questions for step 1
+
+| Question | If the answer is no |
+|---|---|
+| Does a handle work from a constant, from FAU, and from a nested argument buffer, up to index 2^20? | The model of the bindings is wrong: stop |
+| Does the loop give each thread its texture? Would the hardware without it? | The loop is not optional in any case |
+| Does the null handle read as 0, and one past the table's end? | Checks in the shader |
+| Does the address with bit 63 read as 0 and swallow writes? | A page of zeros |
+| Is a changed table entry seen by the next job? | A stronger flush at the start |
+| Is a plain load as fast as one through a descriptor? | Constant buffers get descriptors again, behind the same interface |
+| Does a dependency within a chain make one core's writes visible to the others? | A cache flush job between them |
+| Can a compute job fill in a draw that waits for it? | Another design for indirect draws |
+| May the stacks have holes for the cores that do not exist? | 19 areas of real memory |
+
+## Found in today's driver on the way
+
+| Fault | State |
+|---|---|
+| A dispatch with a depth of 1 runs on one core of four. Three blur kernels with 64 x 64 groups take a quarter of the time when it is split, 60 to 90 ms against 15 to 23 (*measured* under Debian, 564 MHz) | `gpu/shader-check/mesa-tasks.patch`, in the plug-in: a compute job of 1,048,576 checked values takes 36 ms instead of 141 on the desktop. A `task_increment` of 0 hangs the job until the time limit (*measured*: the patch's first version made one for some shapes). Checked since with 1,920 shapes of the grid |
+| FP32 subnormals are not flushed. In PanVK that gave black blocks in one program; not seen on macOS | Open |
+| One of LLVM's passes takes up to 1.9 s for some small functions of QuartzCore with some constants. Another order takes 0.3 s for all 240. Whether macOS uses such constants is not known | Open |
+| Weak early kill is missing | Open; a gain in speed and not a fault |
+
+## Risks
+
+- **Metal is wide.** The old plug-in has about 20,000 lines. Much of it is for the Pi or draws on the CPU, but a lot is hard-won knowledge of what macOS asks.
+  It is read as documentation, function by function.
+- **The new pointers in `air2nir` are the largest single piece of step 1**, and `combine_threads.c` and `meet_at_barriers.c` have not been checked against them.
+- **Errors that nobody has made before.** PanVK has seen many programs and our command building none. The same scene in PanVK under Debian is the
+  comparison when a picture is wrong.
+- **A crash in the compiler ends the program**, since it runs inside it. The checker, built with all of Mesa's checks, has to see every kind of shader first.
+- **Undocumented parts.** Metal's plug-in interface is private, and so it stays with macOS build `26B131`, as everything here. Apple's own kernel classes for GPUs
+  (`IOGPUFamily`) are not used. Today's plug-in works without them, but whether some program wants them has not been searched.
+- **Memory.** Every program with a device has a compiler, a heap and tables. Step 5 compares that with today's.
+
+## Decisions still open
+
+None of them holds up step 1.
+
+1. **BC4 to BC7**, and with them Mac2 and WebGL: the driver could unpack them with a compute job into textures up to four times as large. Proposed: not at first, then look again
+   after step 5.
+2. **The turn onto the panel** (see above). Proposed: after step 5, with measurements.
