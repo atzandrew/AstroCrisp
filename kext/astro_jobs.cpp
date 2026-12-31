@@ -36,6 +36,34 @@ struct Os {
 constinit Device g_device; /* constinit: nobody runs constructors here */
 constinit Os g_os{};
 constinit astro::gpu::Jobs<MmioRegion, Os> g_jobs(g_device.regs, g_device.features, g_os);
+/* What the GPU did in the last ten seconds or more, a line for each of the first times and only while it is busy */
+struct Tally {
+    uint32_t jobs[2], us[2], longest[2], syncs, sync_us;
+    uint64_t sync_bytes;
+};
+constinit Tally g_tally{};
+uint64_t g_tally_from = 0u;
+
+template <class T> void add(T &to, T n) noexcept {
+    (void)__atomic_fetch_add(&to, n, __ATOMIC_RELAXED);
+}
+
+void tally(uint32_t slot, uint32_t us, uint64_t now) noexcept {
+    static uint32_t lines;
+    const uint32_t n = slot ? 1u : 0u;
+    add(g_tally.jobs[n], 1u);
+    add(g_tally.us[n], us);
+    if (us > g_tally.longest[n]) g_tally.longest[n] = us;
+    uint64_t from = __atomic_load_n(&g_tally_from, __ATOMIC_RELAXED);
+    if ((from && now - from < 10000000u) || lines >= 100u || !__atomic_compare_exchange_n(&g_tally_from, &from, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    const Tally t = g_tally;
+    g_tally = {};
+    if (!from || t.jobs[0] + t.jobs[1] < 200u) return;
+    ++lines;
+    klog("[ASTRO-GPU] in %llu ms: %u pixel jobs %u ms, longest %u us; %u others %u ms, longest %u us; %u cache flushes of %llu MB %u ms\n",
+         (now - from) / 1000u, t.jobs[0], t.us[0] / 1000u, t.longest[0], t.jobs[1], t.us[1] / 1000u, t.longest[1], t.syncs, t.sync_bytes >> 20, t.sync_us / 1000u);
+}
+
 uint32_t g_no_firmware[2048]; /* the service asks it for a version and numbers of queues */
 
 } // namespace
@@ -48,6 +76,7 @@ rk3588_mali::JobResult run(const rk3588_mali::Space &space, const rk3588_mali::J
     const uint64_t begin = now_usec();
     const auto result = g_jobs.run(space.owner, space.root_pa, payload.latest_flush, payload.call_va, timeout_us);
     elapsed_us = uint32_t(now_usec() - begin);
+    tally(payload.latest_flush, elapsed_us, begin + elapsed_us);
     if (result == astro::gpu::Result::Ok) return JobResult::Done;
     if (result == astro::gpu::Result::Busy) {
         klog("[ASTRO-GPU] job %llx on slot %u refused after %u us\n", payload.call_va, payload.latest_flush, elapsed_us);
@@ -57,6 +86,11 @@ rk3588_mali::JobResult run(const rk3588_mali::Space &space, const rk3588_mali::J
     klog("[ASTRO-GPU] job %llx on slot %u %s after %u us: status %x at %llx, spaces %x, fault %x at %llx\n", l.head, payload.latest_flush,
          result == astro::gpu::Result::Failed ? "failed" : "took too long", elapsed_us, l.job, l.tail, l.status, l.address_space, l.va);
     return result == astro::gpu::Result::Failed ? JobResult::Faulted : JobResult::TimedOut;
+}
+void count_flush(uint64_t bytes, uint64_t begin) noexcept { /* astro_vm.cpp */
+    add(g_tally.syncs, 1u);
+    add(g_tally.sync_bytes, bytes);
+    add(g_tally.sync_us, uint32_t(now_usec() - begin));
 }
 DeviceDone evict(uintptr_t owner) noexcept {
     return DeviceDone::when(g_jobs.leave(owner));

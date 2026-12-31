@@ -161,8 +161,10 @@ SERVICE = {
     "../mali-g610/g610_service.cpp": ("astro_service.cpp", (('"Arm Mali-G610"', '"Arm Mali-G57"', 1),)),
     # The GPU draws into the panel's two pictures. They become buffers like any other, for WindowServer only, and stay mapped
     "../mali-g610/g610_vm.cpp": ("astro_vm.cpp", (
-        ('#include "platform_helpers.hpp"\n', '#include "platform_helpers.hpp"\n#include "g610_client.hpp"\n#include "../../boot/picture.h"\n\nnamespace malum::rk3588_hdmi {\nuint8_t *picture_memory(uint64_t n, uint64_t &pa) noexcept;\n}\n', 1),
+        ('#include "platform_helpers.hpp"\n', '#include "platform_helpers.hpp"\n#include "g610_client.hpp"\n#include "../../boot/picture.h"\n\nnamespace malum::rk3588_hdmi {\nuint8_t *picture_memory(uint64_t n, uint64_t &pa) noexcept;\n}\nnamespace malum::g610 {\nvoid count_flush(uint64_t bytes, uint64_t begin) noexcept;\n}\n', 1),
         ("IOReturn create_buffer(", CREATE_PICTURE, 1),
+        ("        cpu_cache_clean(b->cpu + offset, n);", "        { const uint64_t from = now_usec(); cpu_cache_clean(b->cpu + offset, n); g610::count_flush(n, from); }", 1),
+        ("        cpu_cache_clean_inv(b->cpu + offset, n);", "        { const uint64_t from = now_usec(); cpu_cache_clean_inv(b->cpu + offset, n); g610::count_flush(n, from); }", 1),
         ("    if (!arg || (flags & ~MALUM_MALI_BO_VALID_FLAGS)) return kIOReturnBadArgument;\n", "    if (!imported && flags == kPictureFlags) return create_picture(owner, arg, out);\n    if (!arg || (flags & ~MALUM_MALI_BO_VALID_FLAGS)) return kIOReturnBadArgument;\n", 1),
         ("if (back.bytes <= (8u << 20) && v.tree.map(back_va, back.phys, back.bytes, true, false, true)) {\n            v.publish();\n            g610::changed(owner);\n", "if (back.bytes) {\n", 1),
         ("""        v.tree.remove(back_va, v.back.bytes);
