@@ -33,7 +33,12 @@ static struct {
     uint64_t changed, drawn, sent;
     uint64_t picture; /* from macOS, or 0 for the text */
     uint32_t waits, asleep;
+    uint32_t level, dim; /* the place in levels[], and whether the panel still has to hear of it */
 } screen;
+
+/* The panel's brightness, up to its 1023. stage2.sh starts with the middle one */
+static const uint16_t levels[] = {40, 80, 114, 180, 256, 360, 512, 720, 1023};
+#define FIRST_LEVEL 6u
 
 #ifdef DISPLAY
 #define DISP(at) (*(volatile uint32_t *)(uintptr_t)(at))
@@ -74,6 +79,18 @@ static uint32_t display_start(void) {
     return 1;
 }
 
+/* As Linux's panel driver does it: DCS 51h with the low and the high byte, a long packet */
+static uint32_t display_brightness(uint32_t level) {
+    if (DISP(DSI_STATUS) & DSI_BUSY) return 0;
+    DISP(DSI_CMDQ + 4u) = 0x51u | (level & 0x3FFu) << 8;
+    DISP(DSI_CMDQ) = 3u << 16 | 0x3902u;
+    DISP(DSI_CMDQ_SIZE) = (DISP(DSI_CMDQ_SIZE) & ~0xFFu) | 2u;
+    DISP(DSI_STATUS) = ~DSI_CMD_DONE;
+    DISP(DSI_START) = 0;
+    DISP(DSI_START) = 1;
+    return 1;
+}
+
 /* One picture. It takes about 16 ms and nobody waits for it. */
 static uint32_t display_send(uint64_t now, uint64_t hz) {
     if (DISP(DSI_STATUS) & DSI_BUSY) {
@@ -95,6 +112,7 @@ static uint32_t display_send(uint64_t now, uint64_t hz) {
 }
 #else
 static uint32_t display_start(void) { return 1; }
+static uint32_t display_brightness(uint32_t level) { (void)level; return 1; }
 static uint32_t display_send(uint64_t now, uint64_t hz) { (void)now, (void)hz; return 1; }
 #endif
 
@@ -111,6 +129,7 @@ static void screen_cell(uint32_t row, uint32_t column, uint8_t c) {
 static void screen_start(uint64_t now) {
     for (uint32_t row = 0; row < ROWS; row++)
         for (uint32_t i = 0; i < COLUMNS; i++) screen.text[row][i] = screen.shown[row][i] = ' ';
+    screen.level = FIRST_LEVEL;
     screen.on = display_start();
     if (!screen.on) return;
     for (uintptr_t at = FB_PA; at < FB_PA + PANEL_H * PITCH; at += 8u) *(volatile uint64_t *)at = (uint64_t)PAPER << 32 | PAPER;
@@ -154,9 +173,20 @@ static void screen_putc(uint8_t c, uint64_t now) {
     if (c != '\n') screen_putc(c, now);
 }
 
+#ifdef KEYBOARD
+static void screen_brighter(int32_t steps) {
+    for (; steps > 0 && screen.level + 1u < sizeof levels / sizeof levels[0]; steps--) screen.level++, screen.dim = 1;
+    for (; steps < 0 && screen.level; steps++) screen.level--, screen.dim = 1;
+}
+#endif
+
 /* To be called often. Draws what is new, for a millisecond in five at most, and sends 20 pictures per second at most */
 static void screen_poll(uint64_t now, uint64_t hz) {
     if (!screen.on) return;
+    if (screen.dim && display_brightness(levels[screen.level])) {
+        screen.dim = 0;
+        return; /* the link is busy with it */
+    }
     if (now - screen.drawn >= hz / 200u) {
         for (uint32_t row = 0; row < ROWS; row++) {
             if (!screen.dirty[row]) continue;

@@ -96,7 +96,12 @@ the first macOS boots leave the PMIC alone, so this is a record only.
 **Not needed for now (2026-12-30).** Our Linux never switches the GPU off, also when idle: supply 0.5625 V, clock 358 MHz, MFG0 to
 MFG6 on. `boot/stage2.sh` also keeps the driver awake until kexec, and macOS takes the GPU over like that. The driver reads the
 power controller's status (`0x1000616c` and `0x10006170`, bits 2 to 8) before it touches the GPU. It changes no voltage, clock or
-domain, so the GPU stays at 358 MHz, the lowest of Linux's steps. The highest is 748 MHz.
+domain, so the GPU keeps the speed that Linux gave it. That was 358 MHz, the lowest of Linux's steps; the highest is 748 MHz.
+
+**564 MHz since 2026-12-30.** `boot/stage2.sh` has Linux's driver set it, with its voltage of 0.625 V, right before kexec. In Debian, with the GPU
+and five cores busy at macOS's speeds, the hottest sensor stayed at 56 degrees for four minutes, and 39 of 39 pictures were right to the
+bit. In macOS a window that is moved went from 19 pictures a second to about 30, at 2340 x 1080. A picture takes about 11 ms of the GPU's time
+now, and 28 before. The rest is waiting: macOS begins the next picture only when the last one is on the panel.
 
 Interrupts, from Linux's device tree: SPI 365 (job), 364 (MMU), 363 (GPU), all level, active high.
 

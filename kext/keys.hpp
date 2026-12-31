@@ -3,7 +3,7 @@
  *
  * macOS thinks it is a US keyboard and picks the characters. Where Planet has printed something else on a key, the report has the key
  * and the modifiers that a US keyboard needs for it. macOS lives on Command, which Planet's keyboard does not have: Alt is Command here,
- * and Fn+Alt is Option. */
+ * and Fn+Alt is Option. Fn+B and Fn+N are the panel's brightness, which the EL2 stub sees to: macOS does not hear of them. */
 #pragma once
 #include <stdint.h>
 
@@ -24,6 +24,7 @@ struct Keys {
         for (uint32_t at = 0u; at < 8u * kColumns; ++at) {
             const char c = label(at);
             if (!(went_down >> at & 1u) || !c || c == kAlt || c == kFn || c == kShiftKey || c == kCtrlKey) continue;
+            if (fn && !alt_ && (c == 'b' || c == 'n')) continue;
             const Press p = press(c, fn, shift);
             for (uint32_t i = 0u; i < kMost; ++i) {
                 if (used_[i].usage) continue;

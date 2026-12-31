@@ -19,8 +19,15 @@ if [ -e "$here/keep_display.ko" ]; then
     insmod "$here/keep_display.ko" || echo "the display will be off"
     echo 0 > /sys/class/graphics/fb0/blank || true
 fi
-# The GPU stays awake, with its power and clock on, for macOS's driver (kext/astro_gpu.cpp)
+# Half of the panel's brightness, where the EL2 stub starts to count (boot/screen.h). The login screen has 11 %, and there the panel is coarser
+for b in /sys/class/backlight/*/brightness; do echo 512 > "$b" || true; done
+# The GPU stays awake, with its power and clock on, for macOS's driver (kext/astro_gpu.cpp). Nothing slows it down there, so it does not get its
+# highest speed. With this one and five busy cores the Astro stays below 60 degrees
+gpu=/sys/class/devfreq/13000000.gpu
+echo 564000000 > $gpu/max_freq && echo 564000000 > $gpu/min_freq || echo "the GPU's speed is left as it is"
 echo on > /sys/bus/platform/devices/13000000.gpu/power/control || echo "no GPU"
+sleep 0.2
+echo "GPU: $(cat $gpu/cur_freq) Hz"
 # macOS keeps the speeds that the cores have now, with the voltages that Linux sets for them. Nothing there slows them down when they
 # get hot, so the four fast ones do not get their highest.
 speed() { # policy, kHz
