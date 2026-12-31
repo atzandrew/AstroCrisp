@@ -20,8 +20,11 @@ boards, which pair A76 and A55 cores as the Astro does. Those ports are our temp
 | [docs/bringup.md](docs/bringup.md) | Every part of the device: what works, what is still to do |
 | [docs/gpu-driver-design.md](docs/gpu-driver-design.md) | The design of a native Metal and kernel driver for the GPU |
 | [docs/gpu-plan.md](docs/gpu-plan.md) | Graphics: what can be reused, the steps, results so far |
+| [docs/storage-plan.md](docs/storage-plan.md) | The own storage: how writing is kept to macOS's partitions, what is tested, the steps on the board |
+| [docs/boot-plan.md](docs/boot-plan.md) | Choosing between Debian and macOS at power-on: the ways and a recommendation |
 | [docs/hardware.md](docs/hardware.md) | Addresses, memory map and firmware behaviour, with sources |
 | [boot/](boot/README.md) | The loader, the EL2 stub, and the script that makes the boot image |
+| [bootmenu/](bootmenu/README.md) | A menu for Debian, macOS and a rescue shell, for `boot_a` |
 | [kext/](kext) | Our drivers inside macOS's kernel, with their host tests. `build.py` puts them in, with Malum's build script |
 | [macos/](macos/README.md) | Small test programs for macOS, built on Linux |
 | [linux/](linux) | Small modules for Debian on the Astro, for the moment before macOS starts: they leave the panel and the storage on and stop DMA (GPL-2.0) |
