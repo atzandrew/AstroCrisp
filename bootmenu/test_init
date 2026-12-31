@@ -1,0 +1,11 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: MIT
+# For test.py, before the menu's init: QEMU has no watchdog, and the test wants to see the kernel's messages and the console's text
+B=/bin/busybox
+$B mkdir -p /dev /proc
+$B mount -t devtmpfs devtmpfs /dev
+$B ln -s /dev/null /dev/watchdog0
+( $B cat /dev/kmsg > /dev/ttyAMA0 ) &
+( last=; while $B sleep 1; do now=$($B fold -w 80 < /dev/vcs1 | $B sed 's/ *$//;/^$/d'); [ "$now" = "$last" ] || { last=$now; echo "SCREEN"; echo "$now" | $B sed 's/^/| /'; } > /dev/ttyAMA0; done ) 2>/dev/null &
+( $B tail -F /tmp/macos.log > /dev/ttyAMA0 ) 2>/dev/null &
+exec /init

@@ -44,6 +44,8 @@ extern "C" int malum_pi5_before_find_bsd_root(char *name, unsigned int name_size
     (void)astro::start_sound();
     (void)astro::start_thermal();
     (void)malum::nvram::register_controller(); /* mobileactivationd ends without it; in memory only */
+    uint32_t from_ufs = 0u;
+    if (kpi_PE_parse_boot_argn("astro_ufs_root", &from_ufs, sizeof(from_ufs)) && from_ufs == 1u) (void)astro::start_ufs();
     const int error = kpi_IOFindBSDRoot(name, name_size, device, flags);
     malum::netdisk::root_device_resolved();
     (void)astro::start_ufs(); /* after the root: its disk gets a number behind those of the startup disk */
@@ -65,5 +67,6 @@ extern "C" void malum_halt_hook(uint32_t restart) {
     __asm__ volatile("mrs %0, daif" : "=r"(daif));
     if (daif & 0x80u) return; /* after a panic: a lock may never be free */
     malum::netdisk::quiesce();
+    astro::save_ufs();
     if (!restart) astro::pmic::switch_off();
 }

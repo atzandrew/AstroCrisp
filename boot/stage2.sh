@@ -1,6 +1,7 @@
 #!/bin/sh
 # On the Astro, as root: stage2.sh IMAGE [DISK]. Starts the image, with its RAM disk, by kexec, after a check that the cores can be switched off.
 # The board leaves Debian at once and should be back by itself within about two minutes.
+# With MENU=1 it is ../bootmenu/macos.sh that calls: Debian does not run, its disk is read-only, and the menu feeds the watchdog.
 set -eu
 here=$(dirname "$(readlink -f "$0")")
 
@@ -16,7 +17,7 @@ echo "  online: $(cat /sys/devices/system/cpu/online)"
 # Nothing may go on writing to memory that is macOS's soon (linux/stop_dma.c)
 insmod "$here/stop_dma.ko" || { echo "without it Linux's devices could write to macOS's memory: stopping here"; python3 "$here/kexec_load.py" --unload; exit 1; }
 # Only until the reset: keep the watchdog on for as long as systemd shuts things down.
-busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager KExecWatchdogUSec t 30000000
+[ -n "${MENU:-}" ] || busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager KExecWatchdogUSec t 30000000
 # The panel stays on for the EL2 stub's console (linux/keep_display.c)
 if [ -e "$here/keep_display.ko" ]; then
     insmod "$here/keep_display.ko" || echo "the display will be off"
@@ -43,9 +44,10 @@ speed policy0 2000000
 speed policy4 1548000
 # The storage stays on for macOS's driver, only for this one start and only if somebody asked for it with the file KEEP_UFS (linux/keep_ufs.c)
 if [ -e "$here/KEEP_UFS" ]; then
-    rm "$here/KEEP_UFS"
+    [ -n "${MENU:-}" ] || rm "$here/KEEP_UFS"
     insmod "$here/keep_ufs.ko" && echo "the storage stays on, if all is written" || echo "the storage will be off"
 fi
 sync
 echo "kexec now"
+[ -z "${MENU:-}" ] || exec python3 "$here/kexec_load.py" --go
 systemctl kexec

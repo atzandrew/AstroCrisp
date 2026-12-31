@@ -1,0 +1,39 @@
+# Boot menu
+
+A small Linux in `boot_a` that asks for Debian, macOS or a rescue shell, before any file system is mounted. Why this way: [boot-plan.md](../docs/boot-plan.md).
+
+**Works in QEMU. Not tried on the Astro, and nothing is flashed.**
+
+| Choice | What happens |
+|---|---|
+| Debian (also without a key, after 5 seconds) | astro-linux618's own init takes over, as without the menu |
+| macOS | Debian's partition is mounted read-only, macOS's files there are checked, Debian's udev and modules set the hardware up, then kexec |
+| Rescue shell | The same init, told to stay: shell over USB at 10.15.21.1 |
+
+Up/down or the volume keys, then Enter or the power key; or `1` to `3`, or `d`, `m`, `r`. The volume and power keys work with the slider closed.
+
+If macOS's files are missing or damaged, the menu comes back and says so, and Debian starts after 30 seconds. If something fails after Linux's drivers
+have the hardware, the reason stays on the screen until the watchdog restarts the Astro, which ends in the menu again. The watchdog runs all the time,
+and only a menu that still works feeds it.
+
+| File | What it does |
+|---|---|
+| `init`, `menu.c`, `macos.sh` | The RAM disk's first program, the menu, the way to macOS |
+| `build.py` | Makes the RAM disk, and an image for `boot_a` from one of astro-linux618's: same kernel, device tree and command line |
+| `install.sh` | On Debian: puts macOS's files into `/var/lib/astrocrisp` |
+| `try.py` | On Debian: loads the menu for kexec, to try it without flashing |
+| `test.py`, `test_init` | Seven cases in QEMU, with the Astro's kernel and a real Debian for the Astro |
+
+```sh
+python3 bootmenu/build.py --base ../astro-linux618/out/boot-NAME.img     # the one that is in boot_a now
+python3 boot/pack.py --machine qemu
+python3 bootmenu/test.py DEBIAN-ROOTFS.img                                # under two minutes; or name single cases
+```
+
+## What QEMU cannot show
+
+The panel, the volume and power keys, the watchdog, the storage's own controller, and whether macOS finds the display, GPU, Wi-Fi and touch as it does
+when it starts out of a running Debian. In QEMU, `stage2.sh` runs without `stop_dma.ko`, which only loads on the Astro.
+
+macOS's files are on Debian's partition for now, and Debian's programs set the hardware up. So this needs a Debian that is whole. Both end when macOS has
+its own partition and its drivers start the hardware themselves.

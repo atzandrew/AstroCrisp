@@ -1,0 +1,29 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: MIT
+# For test.py: the rescue system, and in it what the kernel's command line says in run=
+B=/bin/busybox
+$B mkdir -p /dev /proc
+$B mount -t devtmpfs devtmpfs /dev
+$B mount -t proc proc /proc
+$B ln -s /dev/null /dev/watchdog0
+( $B cat /dev/kmsg > /dev/ttyAMA0 ) &
+todo=$($B sed -n 's/.*run=\([^ ]*\).*/\1/p' /proc/cmdline)
+(
+	export PATH=/bin
+	until $B dmesg | $B grep -q 'staying in the rescue initramfs'; do $B sleep 1; done
+	cd / && tar xf /repart.tar
+	data=/dev/$(basename "$(dirname "$(grep -lx PARTNAME=userdata /sys/class/block/sd*/uevent)")")
+	for what in $(echo $todo | tr , ' '); do
+		case $what in
+		fill) # files behind the first 60 GiB, which a file without content takes meanwhile, so that making it smaller has to move them
+			mkdir -p /m; mount -t ext4 $data /m; chroot /m /usr/bin/fallocate -l 64424509440 /room || echo "RESULT no room"; dd if=/dev/urandom of=/base bs=1M count=4 2>/dev/null
+			for i in $(seq 48); do mkdir /m/fill$i; for k in 1 2 3; do { echo $i $k; cat /base /base /base; } > /m/fill$i/$k; done; done
+			(cd /m; find fill* usr/bin etc -type f | xargs sha256sum) > /sums; rm /m/room; cp /sums /m/sums; umount /m; echo "RESULT fill $(wc -l < /sums)" ;;
+		look) mkdir -p /m; mount -t ext4 -o ro $data /m && (cd /m; sha256sum -c sums > /looked 2>&1; echo "RESULT look $? $(grep -c ': OK' /looked) good, $(grep -vc ': OK' /looked) bad, $(df -h /m | tail -n 1 | tr -s ' ')"); umount /m ;;
+		pause) touch /repart-pause ;;
+		*) sh /repart/repartition.sh $what; echo "RESULT $what $?" ;;
+		esac
+	done
+	sync; echo "RESULT all"
+) > /dev/ttyAMA0 2>&1 &
+exec /init.debian

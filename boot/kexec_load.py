@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """On the Astro, as root: loads an image and its RAM disk for kexec, or takes them out again. It does not start anything:
-`systemctl kexec` does.
+`systemctl kexec` does, or --go where there is no systemd (../bootmenu).
 
 The kernel's own system call, as Debian there has no kexec-tools. Both files go straight to their places. Refuses an image
-that would be in the way of something, or whose memory for macOS is not free on this start of Linux.   Usage: kexec_load.py IMAGE [DISK] | kexec_load.py --unload"""
+that would be in the way of something, or whose memory for macOS is not free on this start of Linux.   Usage: kexec_load.py IMAGE [DISK] | kexec_load.py --unload | kexec_load.py --go"""
 import ctypes
 import mmap
 import os
@@ -108,6 +108,11 @@ def main() -> None:
         load(0, [])
         print("kexec_loaded:", loaded())
         return
+    if sys.argv[1] == "--go":
+        if loaded() != "1":
+            raise SystemExit("nothing is loaded")
+        libc.reboot(0x45584543)  # LINUX_REBOOT_CMD_KEXEC
+        raise SystemExit(f"kexec: {os.strerror(ctypes.get_errno())}")
     with open(sys.argv[1], "rb") as image:
         head = image.read(0x20000)
     size = struct.unpack_from("<Q", head, 0x10)[0]
@@ -129,6 +134,10 @@ def main() -> None:
     pieces = pieces_of(head)
     if pieces:
         log = subprocess.run(["journalctl", "-k", "-b", "-o", "cat", "--no-pager"], capture_output=True, text=True, errors="replace").stdout
+        if "OF: reserved mem:" not in log:  # no journal, in the boot menu
+            log = subprocess.run(["dmesg"], capture_output=True, text=True, errors="replace").stdout
+            if "Linux version" not in log:
+                raise SystemExit("the kernel's log does not go back to its start, so the firmware's areas are not known")
         check_pieces(pieces, read("/proc/iomem"), read("/sys/kernel/debug/memblock/reserved"), log)
     else:
         print("an older image without a list of its memory: not compared with Linux's map")

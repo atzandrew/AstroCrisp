@@ -46,6 +46,8 @@ On the Astro, next to `kexec_load.py`: `stage2.sh astrocrisp-astro.img restore.d
 `run_qemu.py` shows the physical address of a panic, or where the core is when the output stops. `--trace 'arm_gt_*'`
 adds QEMU's own events to the `.errors` file. `build/boot/qemu.png` is what the panel would show.
 
+`run_qemu.py --storage FILE` gives macOS a UFS disk; writing to it and starting from it: [the storage plan](../docs/storage-plan.md).
+
 ## Recovery
 
 `pack.py --recovery` takes the system of macOS's Recovery instead: 1.9 GB, with the real window server. It needs two files:

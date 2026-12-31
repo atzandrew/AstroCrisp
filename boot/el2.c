@@ -347,6 +347,19 @@ static uint64_t firmware(uint64_t function) {
     return x0;
 }
 
+#ifdef STORAGE_CALL
+static uint64_t firmware3(uint64_t function, uint64_t a, uint64_t b, uint64_t c) {
+    register uint64_t x0 __asm__("x0") = function;
+    register uint64_t x1 __asm__("x1") = a;
+    register uint64_t x2 __asm__("x2") = b;
+    register uint64_t x3 __asm__("x3") = c;
+    register uint64_t x4 __asm__("x4") = 0, x5 __asm__("x5") = 0, x6 __asm__("x6") = 0, x7 __asm__("x7") = 0;
+    __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7) : : "x8", "x9", "x10", "x11",
+                     "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+    return x0;
+}
+#endif
+
 uint64_t g_vectors; /* for cores.S */
 static struct start g_start[CORES_MAX];
 
@@ -429,6 +442,12 @@ static uint64_t answer(const uint64_t *x, uint64_t pc) {
         return firmware(PSCI_SYSTEM_RESET);
     case WHICH_HYPERVISOR:
         return NOT_SUPPORTED;
+#ifdef STORAGE_CALL
+    case STORAGE_CALL: /* kext/astro_ufs.cpp: the storage's reset pin (2: 0 or 1), and its reference clock on (8: 1, before or after). Nothing else */
+        if (!(x[1] == 2u && x[2] <= 1u) && !(x[1] == 8u && x[2] == 1u && x[3] <= 1u)) return NOT_SUPPORTED;
+        line("the storage's", x[1] == 2u ? "reset pin" : "clock", x[2], "x3", x[3], 0, 0);
+        return firmware3(STORAGE_CALL, x[1], x[2], x[3]);
+#endif
     default:
         /* Apple's calls about pointer authentication keys. The kernel stops if the answer is not 0. */
         if ((function & 0xffff0000ULL) == 0xc1000000ULL) return 0;

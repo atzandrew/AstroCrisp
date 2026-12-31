@@ -93,6 +93,7 @@ class Machine:
     gpu: tuple[int, int, int, int] | None = None  # registers, interrupts
     parts: tuple[tuple[str, int, tuple[int, ...], int], ...] = ()  # others: name, registers, interrupts, 1 for level and 0 for edge
     wlan: tuple[int, int] | None = None  # the same
+    ufs_write: tuple[uuid.UUID, ...] = ()  # the unique numbers of the partitions that macOS may write to
     ufs: tuple[int, int, int] | None = None  # the storage: registers, those of its clocks (0: none), interrupt
     core_shift: int = 0  # where a core's number is in MPIDR
     cores: tuple[int, ...] = (0,)  # those that macOS gets; the first one is the one that boots
@@ -347,6 +348,8 @@ def device_tree(stock: bytes, machine: Machine, trust_bytes: int, ramdisk_bytes:
         dt.put(ufs, "registers", struct.pack("<QQ", *machine.ufs[:2]))  # for kext/astro_ufs.cpp
         dt.put(ufs, "interrupt-parent", dt.nodes[f"{io}/gic"]["AAPL,phandle"].value)
         dt.put(ufs, "interrupts", struct.pack("<II", machine.ufs[2], 1))
+        if machine.ufs_write:
+            dt.put(ufs, "macos-partitions", b"".join(u.bytes_le for u in machine.ufs_write))
     return dt.serialize()
 
 
@@ -386,7 +389,7 @@ def build_el2(machine: Machine, entry: int, script: tuple[str, ...], feed_second
     el2, symbols = build("el2", [CHIP / "rk3588_el2.S", HERE / "cores.S", HERE / "el2.c"], work, machine, "-static", "-Wl,-T", str(CHIP / "rk3588_el2.ld"),
                          f"-Wl,--defsym=el2_pa={EL2_PA:#x}", f"-DKERNEL_ENTRY_PA={entry:#x}", f"-DBOOT_ARGS_PA={BA_PA:#x}", f"-DCLOCK_PA={CLOCK_PA:#x}ULL",
                          f"-DKC_PA={KC_PA:#x}ULL", f"-DMEM_END={MEM_END:#x}ULL", f"-DCORE_SHIFT={machine.core_shift}", f"-DCORES_MAX={CORES_MAX}",
-                         f"-DFEED_SECONDS={feed_seconds}", f"-DSCRIPT={quoted}", *([f"-DUSB_PA={machine.usb:#x}ULL", f"-DUSB_INTERRUPT={USB_INTERRUPT}u"] if machine.usb else []), *([f"-DUSB_CYCLES={machine.usb_cycles}u", "-DUSB_TRACE"] if machine.usb_cycles else []), *(["-DDISPLAY", "-DKEYBOARD"] if machine.display else []), *(["-DQUIET"] if machine.quiet else []))
+                         f"-DFEED_SECONDS={feed_seconds}", f"-DSCRIPT={quoted}", *([f"-DUSB_PA={machine.usb:#x}ULL", f"-DUSB_INTERRUPT={USB_INTERRUPT}u"] if machine.usb else []), *([f"-DUSB_CYCLES={machine.usb_cycles}u", "-DUSB_TRACE"] if machine.usb_cycles else []), *(["-DDISPLAY", "-DKEYBOARD"] if machine.display else []), *(["-DSTORAGE_CALL=0xc2000276ULL"] if machine.ufs and machine.ufs[1] else []), *(["-DQUIET"] if machine.quiet else []))
     if symbols["__bss_end"] > EL2_PA + EL2_BYTES:
         raise PackError("the EL2 stub is too large")
     return el2 + bytes(EL2_BYTES - len(el2)), quoted
@@ -543,6 +546,9 @@ def main() -> int:
     ap.add_argument("--quiet", action="store_true", help="after the script, leave out the lines that Recovery's services print by the hundred")
     ap.add_argument("--recovery", action="store_true", help="Apple's Recovery system instead of the smaller one that installs macOS")
     ap.add_argument("--installed", type=Path, metavar="IMAGE", help="an installed macOS from image/build_image.py, over the network disk (Malum's pi5_netdisk_server.py); no RAM disk")
+    ap.add_argument("--ufs-write", metavar="UUID[,UUID]", type=lambda s: tuple(uuid.UUID(n) for n in s.split(",")), default=(),
+                    help="macOS may write to its own storage, but only in these partitions (docs/storage-plan.md); without it, it can only read")
+    ap.add_argument("--from-ufs", action="store_true", help="with --installed and --ufs-write: macOS starts from the built-in storage and not over the network")
     ap.add_argument("--multi-user", action="store_true", help="boot all the way and not to the shell")
     ap.add_argument("--other-program", action="store_true", help="with --installed: --program need not be the plug-in that is on its disk")
     ap.add_argument("--program", type=Path, help="one that macos/build.py has made, for the second partition of the RAM disk")
@@ -554,7 +560,13 @@ def main() -> int:
     ap.add_argument("--out", type=Path)
     ap.add_argument("--disk", type=Path, help="where the RAM disk goes (default: build/boot/restore.disk or recovery.disk)")
     args = ap.parse_args()
-    machine = replace(MACHINES[args.machine], usb_cycles=args.usb_cycles, quiet=args.quiet, cores=args.cores)
+    machine = replace(MACHINES[args.machine], usb_cycles=args.usb_cycles, quiet=args.quiet, cores=args.cores, ufs_write=args.ufs_write)
+    if len(args.ufs_write) > 2 or len(set(args.ufs_write)) != len(args.ufs_write):
+        ap.error("--ufs-write: one or two different partitions")
+    if args.from_ufs and not (args.installed and args.ufs_write):
+        ap.error("--from-ufs needs --installed and --ufs-write")
+    if args.ufs_write:
+        args.extra_args += " astro_ufs=2"
     if args.cores[0] != 0 or len(set(args.cores)) != len(args.cores) or not all(0 <= n < CORES_MAX for n in args.cores):
         ap.error(f"--cores: 0 first, then others below {CORES_MAX}, each once")
     board = args.machine == "astro" and args.installed is not None and not args.vm
@@ -576,7 +588,7 @@ def main() -> int:
                     if args.program and not args.other_program:
                         check_program(args.installed, args.program)
                     disk_bytes, args.multi_user, root = 0, True, volume_group(args.installed)
-                    args.extra_args += " malum_netdisk=2"
+                    args.extra_args += " astro_ufs_root=1" if args.from_ufs else " malum_netdisk=2"
                     if board:  # without a watchdog and a PMIC macOS restarts, if it isn't a virtual machine
                         args.extra_args += " astro_watchdog=1 astro_pmu=1"
                     trusted = merge_trust([MALUM / f"build/macos27-rootfs/{f}.trustcache" for f in INSTALLED], args.program)

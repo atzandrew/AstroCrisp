@@ -1,0 +1,54 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: MIT
+# The first program of the RAM disk in boot_a: a menu for Debian, macOS and the rescue shell (README.md).
+# Debian and the rescue shell are astro-linux618's own init, unchanged but for one condition (build.py), as /init.debian.
+# Whatever goes wrong here ends in Debian, or in a restart by the watchdog.
+/bin/busybox --install -s /bin
+export PATH=/bin
+mkdir -p /proc /sys /dev /tmp
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+say() { echo "bootmenu: $*" > /dev/kmsg; }
+
+# From here on the board restarts by itself, unless the menu or macos.sh is well and says so on descriptor 3
+WDT=/dev/watchdog0
+if [ -c $WDT ]; then exec 3>$WDT; else exec 3>/dev/null; say "no watchdog"; fi
+printf . >&3
+
+debian() {
+	say "to Debian's init${1:+ ($1)}"
+	kill "$(cat /tmp/astro-console.pid 2>/dev/null)" 2>/dev/null
+	rm -f /tmp/astro-console.pid
+	dmesg -n 7
+	exec 3>&- # without the letter V: the watchdog goes on
+	exec /init.debian
+}
+
+# Black first, as the boot loader leaves its last picture on the OLED panel; then the console, which goes dark after a minute without a key
+/bin/astro-disp black > /tmp/menu-panel.txt 2>&1 && { /bin/astro-console 60 & }
+dmesg -n 1 # the kernel's messages would run through the menu
+
+seconds=5
+note=
+while true; do
+	rm -f /tmp/choice
+	/bin/menu $seconds "$note"
+	choice=$(cat /tmp/choice 2>/dev/null)
+	say "chosen: ${choice:-nothing}"
+	case "$choice" in
+	macos)
+		/bin/macos.sh
+		result=$?
+		note=$(tail -n 1 /tmp/macos.txt 2>/dev/null | cut -c 1-300)
+		say "macOS did not start ($result): $note"
+		if [ $result != 1 ]; then # Linux's drivers have the panel now, and Debian's init would drive it in the boot loader's way
+			printf '\n  %s\n  The Astro restarts in half a minute.\n' "$note" > /dev/tty0
+			dmesg > /dev/pmsg0 2>/dev/null
+			while true; do sleep 60; done # and no food for the watchdog
+		fi
+		seconds=30 ;;
+	rescue) touch /rescue; debian rescue ;;
+	*) debian "$choice" ;;
+	esac
+done
