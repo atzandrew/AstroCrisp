@@ -103,6 +103,12 @@ and five cores busy at macOS's speeds, the hottest sensor stayed at 56 degrees f
 bit. In macOS a window that is moved went from 19 pictures a second to about 30, at 2340 x 1080. A picture takes about 11 ms of the GPU's time
 now, and 28 before. The rest is waiting: macOS begins the next picture only when the last one is on the panel.
 
+**The panel's light rims, 2026-12-30.** Dark shapes on grey have a light rim above and below them, about 30 % brighter and three pixels wide in a
+photo, and hardly any at their sides. So something sharpens along the panel's rows, probably its driver chip (SH8802B, no public manual). The curve
+for the greys (`boot/screen.h`) makes it much weaker. Softening the picture in the last draw against the rest was tried and dropped: what
+hid the rim of a large square (four neighbours on each side, 5 % each) made text look bold, a softening light enough for text could
+not be told from none, and the strong one took 5 ms of the GPU's time for each picture.
+
 Interrupts, from Linux's device tree: SPI 365 (job), 364 (MMU), 363 (GPU), all level, active high.
 
 ## Later
