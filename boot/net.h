@@ -10,6 +10,7 @@
 #define NET_SLOT_BYTES 2048u
 #define NET_FRAME_MAX 1514u
 #define NET_MAGIC 0x54454E41u /* "ANET": the stub has it */
+#define NET_GPD_AT 0x400u /* the USB controller's descriptors for the slots: only the stub uses them */
 #define NET_BYTES (0x1000u + 2u * NET_SLOTS * NET_SLOT_BYTES)
 
 struct net_ring {

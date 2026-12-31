@@ -16,6 +16,7 @@ static void model_write(uint32_t at, uint32_t v, uint32_t bytes);
 static uint8_t rings[NET_BYTES] __attribute__((aligned(16)));
 #define USB_NET ((struct net_area *)rings)
 #define USB_NET_AT ((uintptr_t)rings)
+#define USB_DMA(at) ((uint32_t)((uintptr_t)(at) - (uintptr_t)rings + 0x10000u))
 #include "usb.h"
 
 #define HZ 1000000u
@@ -24,8 +25,8 @@ static uint8_t rings[NET_BYTES] __attribute__((aligned(16)));
 static uint32_t plain[0x1000];
 static uint8_t ep0_out[64], ep0_in[64], bulk_out[512], bulk_in[2][600];
 static uint32_t ep0_out_at, ep0_out_size, ep0_in_size, bulk_out_at, bulk_out_size, bulk_in_size, bulk_in_packets, stalled, ended;
-static uint8_t net_out[512], net_in[600], notice[32];
-static uint32_t net_out_at, net_out_size, net_in_size, notice_size;
+static uint8_t notice[32];
+static uint32_t notice_size;
 enum { NET_TX = TXCSR0 + 0x20, NET_RX = RXCSR0 + 0x20, NOTICE_TX = TXCSR0 + 0x30 };
 
 static uint32_t take(const uint8_t *from, uint32_t *at, uint32_t size) {
@@ -34,14 +35,25 @@ static uint32_t take(const uint8_t *from, uint32_t *at, uint32_t size) {
     return v;
 }
 
+/* The queues: 0 to the computer, 1 from it */
+static const uint32_t queue_csr[2] = {TXQCSR + 0x20, RXQCSR + 0x20};
+static uint32_t queue_at[2], new_format = 1;
+static void *from_dma(uint32_t at, uint32_t bytes) { CHECK(at >= 0x10000u && at - 0x10000u + bytes <= sizeof(rings)); return rings + (at - 0x10000u); }
+static struct gpd *queue_gpd(int rx) { CHECK(!(queue_at[rx] & 15u)); return from_dma(queue_at[rx], 16); }
+static void queue_done(int rx) { /* on to the next one, where the controller stops if it does not own it */
+    struct gpd *g = queue_gpd(rx);
+    g->flags &= ~GPD_OWNED;
+    queue_at[rx] = g->next;
+    if (!(queue_gpd(rx)->flags & GPD_OWNED)) plain[queue_csr[rx] / 4] = 0;
+}
+
 static int late; /* a SETUP comes right after the driver has read EPISR, with the flag that the transfer before it has ended */
 static uint32_t model_read(uint32_t at) {
     CHECK(!(at & 3) && at < sizeof(plain));
     if (late && at == EP0CSR) late = 0, plain[EPISR / 4] |= SETUPEND, plain[EP0CSR / 4] |= EP0_SETUPPKTRDY;
     if (at == FIFO0) return take(ep0_out, &ep0_out_at, ep0_out_size);
     if (at == FIFO0 + 0x10) return take(bulk_out, &bulk_out_at, bulk_out_size);
-    if (at == FIFO0 + 0x30) return take(net_out, &net_out_at, net_out_size);
-    if (at == NET_RX + 0xC) return net_out_size << 16;
+    CHECK(at != FIFO0 + 0x30);
     if (at == RXCOUNT0) return ep0_out_size;
     if (at == RXCSR0 + 0xC) return bulk_out_size << 16;
     return plain[at / 4];
@@ -51,9 +63,17 @@ static void model_write(uint32_t at, uint32_t v, uint32_t bytes) {
     uint32_t *r = &plain[at / 4];
     if (at == FIFO0) { CHECK(ep0_in_size + bytes <= 64); memcpy(ep0_in + ep0_in_size, &v, bytes); ep0_in_size += bytes; return; }
     if (at == FIFO0 + 0x10) { CHECK(bulk_in_size + bytes <= 512); memcpy(bulk_in[bulk_in_packets & 1] + bulk_in_size, &v, bytes); bulk_in_size += bytes; return; }
-    if (at == FIFO0 + 0x30) { CHECK(net_in_size + bytes <= 512); memcpy(net_in + net_in_size, &v, bytes); net_in_size += bytes; return; }
+    CHECK(at != FIFO0 + 0x30);
     if (at == FIFO0 + 0x40) { CHECK(notice_size + bytes <= 16); memcpy(notice + notice_size, &v, bytes); notice_size += bytes; return; }
     CHECK(bytes == 4);
+    for (int rx = 0; rx < 2; rx++)
+        if (at == queue_csr[rx]) {
+            if (v & Q_STOP) { *r = 0; return; }
+            if (v & Q_START) { CHECK(!*r && plain[(rx ? NET_RX : NET_TX) / 4] & DMAREQEN); queue_at[rx] = plain[at / 4 + 1]; }
+            else CHECK(v == Q_RESUME && queue_at[rx]);
+            *r = queue_gpd(rx)->flags & GPD_OWNED ? Q_ACTIVE : 0;
+            return;
+        }
     if (at == NET_RX) { *r = ((*r & RX_RXPKTRDY) & ~v) | (v & ~RX_RXPKTRDY); return; }
     if (at == EPISR || at == COMMON_INTR || at == LINK_INTR) { *r &= ~v; return; }
     if (at == EP0CSR) {
@@ -124,37 +144,47 @@ static uint8_t pattern(uint32_t i) {
     return (uint8_t)(i * 7u + (i >> 8));
 }
 
-/* macOS sends a frame, and the computer puts its packets together */
-static void net_send(uint32_t bytes, uint32_t size) {
+/* macOS sends a frame, and the computer takes it */
+static void net_put(uint32_t bytes) {
     struct net_area *const net = USB_NET;
     uint8_t *slot = (uint8_t *)NET_SLOT(USB_NET_AT, 1, net->to_host.put);
-    uint32_t got = 0;
+    CHECK(net->to_host.put - net->to_host.get < NET_SLOTS);
     memcpy(slot, &bytes, 4);
-    for (uint32_t i = 0; i < bytes; i++) slot[8 + i] = pattern(i);
+    for (uint32_t i = 0; i < bytes; i++) slot[8 + i] = pattern(i + bytes);
     net->to_host.put++;
-    for (int packets = 0;; packets++) {
-        CHECK(packets < 40);
-        for (int i = 0; i < 4 && !(plain[NET_TX / 4] & TX_TXPKTRDY); i++) pump();
-        CHECK(plain[NET_TX / 4] & TX_TXPKTRDY);
-        for (uint32_t i = 0; i < net_in_size; i++, got++) CHECK(net_in[i] == pattern(got));
-        const uint32_t n = net_in_size;
-        net_in_size = 0;
-        plain[NET_TX / 4] &= ~TX_TXPKTRDY;
-        if (n < size) break;
-    }
-    CHECK(got == bytes);
+}
+static void net_arrives(uint32_t bytes, uint32_t size) {
+    CHECK(plain[queue_csr[0] / 4] == Q_ACTIVE);
+    const struct gpd *g = queue_gpd(0);
+    CHECK(g->flags & GPD_OWNED && (g->length & 0xFFFF) == bytes);
+    CHECK(!!(new_format ? g->flags & GPD_ZLP : g->length & 1u << 29) == !(bytes % size));
+    const uint8_t *data = from_dma(g->buffer, bytes);
+    for (uint32_t i = 0; i < bytes; i++) CHECK(data[i] == pattern(i + bytes));
+    queue_done(0);
+}
+static void net_send(uint32_t bytes, uint32_t size) {
+    net_put(bytes), pump(), net_arrives(bytes, size), pump();
 }
 
-static void net_type(uint32_t bytes, uint32_t size) { /* the computer sends a frame, with an empty packet if it has to */
-    for (uint32_t at = 0;; at += size) {
-        const uint32_t n = bytes - at < size ? bytes - at : size;
-        for (uint32_t i = 0; i < n; i++) net_out[i] = pattern(at + i);
-        net_out_at = 0, net_out_size = n;
-        plain[NET_RX / 4] |= RX_RXPKTRDY;
-        for (int i = 0; i < 4 && plain[NET_RX / 4] & RX_RXPKTRDY; i++) pump();
-        if (plain[NET_RX / 4] & RX_RXPKTRDY) return; /* the ring is full: it waits */
-        if (n < size) return;
+static int net_type_now(uint32_t bytes, uint32_t size) { /* the computer sends a frame; 0: there is no buffer */
+    for (uint32_t at = 0, last = 0; !last;) {
+        if (plain[queue_csr[1] / 4] != Q_ACTIVE) { CHECK(!at); return 0; }
+        struct gpd *g = queue_gpd(1);
+        CHECK(g->flags & GPD_OWNED);
+        const uint32_t room = new_format ? g->flags >> 12 : g->flags >> 16;
+        CHECK(room >= 1514 && room % size == 0);
+        const uint32_t n = bytes - at < room ? bytes - at : room;
+        uint8_t *to = from_dma(g->buffer, room);
+        for (uint32_t i = 0; i < n; i++) to[i] = pattern(at + i);
+        g->length = (g->length & (new_format ? 0xFFF00000u : 0xFFFF0000u)) | n;
+        at += n, last = n < room;
+        queue_done(1);
     }
+    return 1;
+}
+static void net_type(uint32_t bytes, uint32_t size) {
+    CHECK(net_type_now(bytes, size));
+    pump();
 }
 
 static void net_take(uint32_t bytes) {
@@ -183,15 +213,32 @@ static void ethernet(uint32_t size) {
     CHECK(notice_size == 0 && net->from_host.put == net->from_host.get && net->to_host.put == net->to_host.get);
     /* Too long or too short: gone, and the next one is good */
     const uint32_t dropped = net->from_host.dropped;
-    net_type(1515, size), net_type(4000, size), net_type(9, size), net_type(300, size), net_take(300);
-    CHECK(net->from_host.dropped == dropped + 3 && net->from_host.put == net->from_host.get);
+    static const uint32_t bad[] = {1515, 1536, 4000, 9};
+    for (uint32_t i = 0; i < 4; i++) {
+        net_type(bad[i], size);
+        CHECK(net->from_host.put != net->from_host.get);
+        for (; net->from_host.get != net->from_host.put; net->from_host.get++) CHECK(!*(uint32_t *)NET_SLOT(USB_NET_AT, 0, net->from_host.get));
+        pump();
+    }
+    net_type(300, size), net_take(300);
+    CHECK(net->from_host.dropped == dropped + 4 && net->from_host.put == net->from_host.get);
+    pump();
     /* A full ring stops the computer, and nothing is lost */
     for (uint32_t i = 0; i < NET_SLOTS; i++) net_type(100 + i, size);
-    net_type(40, size);
-    CHECK(plain[NET_RX / 4] & RX_RXPKTRDY);
+    CHECK(!net_type_now(40, size));
+    pump();
+    CHECK(!net_type_now(40, size));
     for (uint32_t i = 0; i < NET_SLOTS; i++) net_take(100 + i);
     pump();
-    net_take(40);
+    net_type(40, size), net_take(40), pump();
+    for (uint32_t i = 0; i < NET_SLOTS; i++) net_put(100 + i);
+    pump(), pump();
+    CHECK(net->to_host.put - net->to_host.get == NET_SLOTS);
+    for (uint32_t i = 0; i < NET_SLOTS; i++) net_arrives(100 + i, size);
+    CHECK(!plain[queue_csr[0] / 4]);
+    pump();
+    CHECK(net->to_host.put == net->to_host.get);
+    net_send(77, size);
     /* Both at once with the console */
     usb_putc('x');
     char text[600];
@@ -199,7 +246,7 @@ static void ethernet(uint32_t size) {
     CHECK(receive(text) == 1 && text[0] == 'x');
     net_take(200);
     CHECK(control(2, 3, 0, 0x83, 0, 0) && control(0x82, 0, 0, 0x83, 2, 0) && answer[0] == 1 && control(2, 1, 0, 0x83, 0, 0));
-    CHECK(control(1, 11, 0, 3, 0, 0) && !net->link && !control(0x82, 0, 0, 0x83, 2, 0));
+    CHECK(control(1, 11, 0, 3, 0, 0) && !plain[queue_csr[0] / 4] && !plain[queue_csr[1] / 4] && !net->link && !control(0x82, 0, 0, 0x83, 2, 0));
     net->to_host.put++, pump();
     CHECK(net->to_host.get == net->to_host.put); /* off: frames are lost and not kept */
     CHECK(control(1, 11, 1, 3, 0, 0) && net->link);
@@ -212,8 +259,11 @@ static void bus_reset(uint32_t speed) {
     plain[DEVICE_CONF / 4] |= speed;
 }
 
-int main(void) {
+int main(int argc, char **argv) { /* with an argument: the descriptors from before version 0x1003 */
     char text[2048];
+    (void)argv;
+    new_format = argc < 2;
+    plain[TRUNK_VERS / 4] = new_format ? 0x10030000u : 0x10020000u;
     plain[POWER / 4] = 0x64E1;
     usb_start(model_now, HZ);
     CHECK(!(plain[POWER / 4] & SOFT_CONN));

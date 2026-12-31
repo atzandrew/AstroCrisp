@@ -17,7 +17,7 @@ namespace {
 constexpr uint32_t kHeader = 14u, kRoom = 2048u, kMbitPerSecond = 100u;
 constexpr errno_t kErrorInvalid = 22, kErrorNetDown = 50, kErrorNoBuffers = 55;
 constexpr uint8_t kMac[6] = {0x02, 0x41, 0x43, 0x00, 0x00, 0x02};
-static_assert(kRoom >= NET_FRAME_MAX + 2u + 4u);
+static_assert(kRoom >= NET_FRAME_MAX + 2u + 8u);
 
 uintptr_t g_area = 0u; /* Device memory: aligned accesses only */
 IOLock *g_lock = nullptr;
@@ -62,8 +62,8 @@ errno_t output(ifnet_t ifp, mbuf_t m) noexcept {
     return error;
 }
 
-/* Only the worker calls this. */
-void receive() noexcept {
+/* Only the worker calls this. Whether there was something. */
+bool receive() noexcept {
     net_ring &ring = area()->from_host;
     mbuf_t head = nullptr, tail = nullptr;
     ifnet_stat_increment_param stats{};
@@ -80,9 +80,9 @@ void receive() noexcept {
         } else {
             /* 2 bytes in, so that the IP header behind the 14 bytes is at a multiple of 4 */
             auto *data = static_cast<uint8_t *>(kpi_mbuf_data(m)) + 2u;
-            for (uint32_t at = 0; at < length; at += 4u) {
-                const uint32_t word = *reinterpret_cast<volatile uint32_t *>(slot + 8u + at);
-                __builtin_memcpy(data + at, &word, 4u);
+            for (uint32_t at = 0; at < length; at += 8u) { /* the slot and the packet have room for the last 8 */
+                const uint64_t word = *reinterpret_cast<volatile uint64_t *>(slot + 8u + at);
+                __builtin_memcpy(data + at, &word, 8u);
             }
             kpi_mbuf_pkthdr_setheader(m, data);
             kpi_mbuf_setdata(m, data + kHeader, length - kHeader);
@@ -104,6 +104,7 @@ void receive() noexcept {
         kpi_ifnet_input_extended(g_ifp, head, tail, &stats);
     else if (stats.errors_in || stats.dropped)
         kpi_ifnet_stat_increment(g_ifp, &stats);
+    return head || stats.errors_in || stats.dropped;
 }
 
 errno_t ioctl(ifnet_t ifp, unsigned long command, void *data) noexcept {
@@ -195,20 +196,33 @@ void worker(void *) {
         kpi_IOSleep(1u);
     int enable = 0;
     if (kpi_PE_parse_boot_argn("astro_ip", &enable, sizeof(enable)) && enable == 1) set_address();
-    /* So that other work does not keep frames waiting */
+    /* So that other work does not keep frames waiting. There is no interrupt, so a sleep of 1 ms would hold up every answer: while frames
+     * move, this does not sleep. With one core it has to, or nothing else would run. */
+    uint32_t cores = 1u;
+    size_t size = sizeof(cores);
+    const auto sysctl = reinterpret_cast<int (*)(const char *, void *, size_t *, void *, size_t)>(ASTRO_KERNEL_SYSCTLBYNAME);
+    if (sysctl("hw.ncpu", &cores, &size, nullptr, 0u)) cores = 1u;
+    const uint64_t busy_us = cores > 2u ? 2000u : 0u;
+    klog("[ASTRO-NET] %u cores: polls %s\n", cores, busy_us ? "without a pause while frames move" : "once per ms");
     if (const int error = make_current_thread_realtime(1000u, 500u)) klog("[ASTRO-NET] not real-time: %d\n", error);
     bool link = false;
+    uint32_t sent = area()->to_host.get;
+    uint64_t last = 0u;
     for (;;) {
         kpi_IOLockLock(g_lock);
         poll_stub();
         kpi_IOLockUnlock(g_lock);
         const bool now = area()->link != 0u;
         if (now != link) report_link(link = now);
+        bool moved = false;
         if (__atomic_load_n(&g_up, __ATOMIC_ACQUIRE))
-            receive();
+            moved = receive();
         else
             area()->from_host.get = area()->from_host.put;
-        kpi_IOSleep(1u);
+        if (area()->to_host.get != sent) sent = area()->to_host.get, moved = true;
+        const uint64_t t = now_usec();
+        if (moved) last = t;
+        if (t - last >= busy_us) kpi_IOSleep(1u);
     }
 }
 

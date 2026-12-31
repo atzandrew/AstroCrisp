@@ -138,7 +138,7 @@ def main() -> None:
     BUILD.mkdir(parents=True, exist_ok=True)
     copy_service()
     symbols, _ = gen_vma2_kpi.load_symbols(WORK / "vma2_arm64.img")
-    lines = [f"#define ASTRO_{name.upper()} {symbols['_' + name]:#x}ULL" for name in ("sock_socket", "sock_ioctl", "sock_close")]
+    lines = [f"#define ASTRO_{name.upper()} {symbols['_' + name]:#x}ULL" for name in ("sock_socket", "sock_ioctl", "sock_close", "kernel_sysctlbyname")]
     lines += [f"#define ASTRO_NET_PA {pack.NET_PA:#x}ULL", f"#define ASTRO_NET_BYTES {pack.NET_BYTES:#x}u", f"#define PICTURES_PA {pack.PICTURES_PA:#x}ULL"]
     (BUILD / "astro_addresses.h").write_text("/* made by build.py */\n#pragma once\n" + "\n".join(lines) + "\n")
     board = board_file.Board(folder=HERE, name="Astro Slide 5G", sources=SOURCES,

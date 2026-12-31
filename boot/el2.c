@@ -486,6 +486,14 @@ static void reset_gic(void) {
     for (uint32_t i = 1; i < banks; i++) reset_bank(GICD_PA + 4u * i);
 }
 
+/* Without this, each instruction here comes from RAM. It works with the MMU off, and this code never changes after the loader has put it
+ * into RAM. */
+static void instructions_from_cache(void) {
+    __asm__ volatile("ic iallu\n\tdsb nsh\n\tisb");
+    WRITE(sctlr_el2, READ(sctlr_el2) | 1u << 12);
+    __asm__ volatile("isb");
+}
+
 /* What EL1 may do, and what it finds. For each core on itself. */
 static void core_setup(uint64_t n) {
     WRITE(hcr_el2, HCR_RW | HCR_TIDCP | HCR_TSC);
@@ -512,6 +520,7 @@ static void core_setup(uint64_t n) {
 }
 
 struct start el2_core_main(uint64_t n) {
+    instructions_from_cache();
     core_setup(n);
     take();
     line("another core;", "n", n, "midr", READ(midr_el1), "cntfrq", READ(cntfrq_el0));
@@ -520,6 +529,7 @@ struct start el2_core_main(uint64_t n) {
 }
 
 void el2_main(void) {
+    instructions_from_cache();
     g_started = g_fed_at = ticks();
     g_feed_until = g_started + READ(cntfrq_el0) * FEED_SECONDS;
     watchdog_feed();

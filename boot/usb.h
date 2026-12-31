@@ -1,5 +1,5 @@
 /* A USB serial port (CDC ACM) for the console and a USB Ethernet adapter (CDC ECM) for macOS's en0, on MediaTek's MTU3
- * controller in device mode. By polling, without DMA and without interrupts. Linux has set up the PHY, the clocks and the device role, and kexec leaves them on.
+ * controller in device mode. By polling, without interrupts; the controller itself moves the Ethernet frames (DMA). Linux has set up the PHY, the clocks and the device role, and kexec leaves them on.
  *
  * What the registers do is from Linux's drivers/usb/mtu3 and MediaTek's older mu3d driver; the code is new.
  *
@@ -10,6 +10,7 @@
 #include "net.h"
 
 #ifndef USB_READ
+#define USB_DMA(at) ((uint32_t)(uintptr_t)(at)) /* the rings are below 4 GiB */
 #define USB_READ(at) (*(volatile uint32_t *)(uintptr_t)(USB_PA + (at)))
 #define USB_WRITE(at, v) (*(volatile uint32_t *)(uintptr_t)(USB_PA + (at)) = (v))
 #define USB_WRITE8(at, v) (*(volatile uint8_t *)(uintptr_t)(USB_PA + (at)) = (v))
@@ -21,10 +22,13 @@
 enum {
     EPISR = DEV + 0x080, EPIECR = DEV + 0x08C, LV1IECR = DEV + 0x00C, EP0CSR = DEV + 0x100, RXCOUNT0 = DEV + 0x108,
     TXCSR0 = DEV + 0x110, RXCSR0 = DEV + 0x210, FIFO0 = DEV + 0x300, /* + 0x10 for each endpoint */
+    /* The queues for DMA, "QMU"; TXQ and RXQ: + 0x10 for each endpoint after the first */
+    QCR1 = DEV + 0x404, QCR3 = DEV + 0x40C, QFCR = DEV + 0x428, TXQHI = DEV + 0x484, RXQHI = DEV + 0x4C4, TXQCSR = DEV + 0x510,
+    RXQCSR = DEV + 0x610, RQERR0 = DEV + 0x7C0, RQERR1 = DEV + 0x7D0,
     DEVICE_CONF = DEV + 0x800, EP_RST = DEV + 0x804, LINK_INTR = DEV + 0x854,
     USB3_CONFIG = DEV + 0x141C, POWER = DEV + 0x2404, DEVICE_CONTROL = DEV + 0x240C, COMMON_INTR = DEV + 0x241C,
     LINK_RESET_INFO = DEV + 0x2424, LPM_PARAMETER = DEV + 0x2444, OPSTATE = DEV + 0x2460,
-    PW_CTRL2 = IPPC + 0x08, PW_STS1 = IPPC + 0x10, U2_CTRL = IPPC + 0x50, DEV_RST = IPPC + 0x98,
+    PW_CTRL2 = IPPC + 0x08, PW_STS1 = IPPC + 0x10, U2_CTRL = IPPC + 0x50, DEV_RST = IPPC + 0x98, TRUNK_VERS = IPPC + 0xA4,
 };
 #define EP0_SENDSTALL (1u << 25)
 #define EP0_FIFOFULL (1u << 23)
@@ -42,6 +46,14 @@ enum {
 #define RX_SENTSTALL (1u << 22)
 #define RX_SENDSTALL (1u << 21)
 #define RX_RXPKTRDY (1u << 16)
+#define DMAREQEN (1u << 29) /* for both directions */
+#define TX_FLUSHFIFO (1u << 20)
+#define Q_ACTIVE (1u << 15)
+#define Q_STOP (1u << 2)
+#define Q_RESUME (1u << 1)
+#define Q_START (1u << 0)
+#define GPD_OWNED (1u << 0) /* by the controller, which clears it when it is done */
+#define GPD_ZLP (1u << 6)   /* an empty packet after the data; bit 29 of the last word before version 0x1003 */
 #define SETUPEND (1u << 16)
 #define SOFT_CONN (1u << 6)
 #define HS_ENABLE (1u << 5)
@@ -68,8 +80,8 @@ static struct {
     uint8_t out[OUT_ROOM]; /* what the console has printed: a ring */
     uint32_t out_from, out_to;
     uint32_t net_on, notices;            /* the computer has switched the network on; notices still to send */
-    uint32_t sending, sent, send_bytes;  /* the frame to the computer */
-    uint32_t received, receive_too_long; /* the frame from it */
+    uint32_t given_out, given_in;        /* the slots of net.h that the controller has got, counted like `put` and `get` */
+    uint32_t receive_too_long, new_gpd;  /* new_gpd: how the controller wants its descriptors */
     uint32_t frames_out, frames_in;
 } usb;
 
@@ -166,14 +178,77 @@ static void usb_endpoint(uint32_t endpoint, uint32_t on, uint32_t type, uint32_t
     usb.stalled &= ~usb_bit(endpoint);
 }
 
+/* A descriptor of the controller's, one for each slot of net.h and always for the same one, in two rings of NET_SLOTS */
+struct gpd {
+    volatile uint32_t flags, next, buffer, length;
+};
+_Static_assert(NET_GPD_AT + 2u * NET_SLOTS * sizeof(struct gpd) <= 0x1000u, "the descriptors are before the slots");
+#define NET_BUFFER 1536u /* a multiple of a packet, and more than a frame */
+_Static_assert(NET_BUFFER > NET_FRAME_MAX && NET_BUFFER + 8u <= NET_SLOT_BYTES, "a buffer fits into a slot");
+
+static struct gpd *usb_gpd(uint32_t to_host, uint32_t n) {
+    return (struct gpd *)(USB_NET_AT + NET_GPD_AT) + (to_host ? 0 : NET_SLOTS) + n % NET_SLOTS;
+}
+
+static void usb_gpd_give(uint32_t to_host, uint32_t n, uint32_t bytes, uint32_t empty_packet) {
+    struct gpd *const g = usb_gpd(to_host, n);
+    uint32_t flags = 0, length = 0;
+    if (to_host) {
+        length = bytes;
+        if (empty_packet) *(usb.new_gpd ? &flags : &length) |= usb.new_gpd ? GPD_ZLP : 1u << 29;
+    } else flags = bytes << (usb.new_gpd ? 12 : 16);
+    g->flags = flags;
+    g->next = USB_DMA(usb_gpd(to_host, n + 1u));
+    g->buffer = USB_DMA(NET_SLOT(USB_NET_AT, to_host, n) + 8u);
+    g->length = length;
+    __asm__ volatile("dsb sy" ::: "memory");
+    g->flags = flags | GPD_OWNED;
+}
+
+static void usb_queue_stop(uint32_t csr) {
+    if (!(USB_READ(csr) & Q_ACTIVE)) return;
+    USB_WRITE(csr, Q_STOP);
+    for (uint32_t i = 0; i < 4000u && USB_READ(csr) & Q_ACTIVE; i++) {} /* about 1 ms */
+}
+
+/* The controller stops at a descriptor that it does not own */
+static void usb_queue_go_on(uint32_t csr) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    USB_WRITE(csr, Q_RESUME);
+    if (!(USB_READ(csr) & Q_ACTIVE)) USB_WRITE(csr, Q_RESUME);
+}
+
 static void usb_net_switch(uint32_t on) {
-    const uint32_t size = usb_high_speed() ? 512u : 64u;
+    const uint32_t size = usb_high_speed() ? 512u : 64u, tx = usb_csr(0x80u | NET_EP), rx = usb_csr(NET_EP);
+    struct net_area *const net = USB_NET;
+    /* First nothing may write to RAM any more */
+    usb_queue_stop(TXQCSR + 0x10u * (NET_EP - 1u));
+    usb_queue_stop(RXQCSR + 0x10u * (NET_EP - 1u));
+    USB_WRITE(tx, (USB_READ(tx) & ~TX_SENTSTALL) | TX_FLUSHFIFO);
     usb_endpoint(0x80u | NET_EP, on, 0, size, 0x800u, 4);
     usb_endpoint(NET_EP, on, 0, size, 0x800u, 4);
     usb.net_on = on;
     usb.notices = on ? 2u : 0;
-    usb.sending = usb.received = usb.receive_too_long = 0;
-    USB_NET->link = on;
+    usb.receive_too_long = 0;
+    net->link = on;
+    if (!on) return;
+    usb.new_gpd = USB_READ(TRUNK_VERS) >> 16 >= 0x1003u;
+    if (usb.new_gpd) USB_WRITE(QFCR, ~0u);
+    for (uint32_t i = 0; i < 2u * NET_SLOTS; i++) usb_gpd(1, 0)[i].flags = 0;
+    usb.given_out = net->to_host.get = net->to_host.put;
+    usb.given_in = net->from_host.put;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint32_t q = 0x10u * (NET_EP - 1u);
+    USB_WRITE(TXQCSR + q + 4u, USB_DMA(usb_gpd(1, usb.given_out)));
+    USB_WRITE(TXQHI + 4u * (NET_EP - 1u), USB_READ(TXQHI + 4u * (NET_EP - 1u)) & ~15u);
+    USB_WRITE(tx, size | DMAREQEN);
+    USB_WRITE(QCR1, USB_READ(QCR1) | 1u << NET_EP); /* empty packets where a descriptor says so */
+    USB_WRITE(TXQCSR + q, Q_START);
+    USB_WRITE(RXQCSR + q + 4u, USB_DMA(usb_gpd(0, usb.given_in)));
+    USB_WRITE(RXQHI + 4u * (NET_EP - 1u), USB_READ(RXQHI + 4u * (NET_EP - 1u)) & ~15u);
+    USB_WRITE(rx, size | DMAREQEN);
+    USB_WRITE(QCR3, (USB_READ(QCR3) & ~(1u << NET_EP)) | 1u << (16u + NET_EP)); /* an empty packet ends a buffer and is no error */
+    USB_WRITE(RXQCSR + q, Q_START);
 }
 
 static void usb_endpoints(uint32_t on) {
@@ -437,69 +512,46 @@ static void usb_notice(void) {
     usb_hand_over(usb_csr(0x80u | NET_NOTICE_EP), (csr & ~TX_SENTSTALL) | TX_TXPKTRDY);
 }
 
-/* One packet of a frame each way; whether something moved. The rings are Device memory, so words only. */
-static uint32_t usb_net_step(void) {
-    const uint32_t size = usb_high_speed() ? 512u : 64u, fifo = FIFO0 + 0x10u * NET_EP, tx = usb_csr(0x80u | NET_EP), rx = usb_csr(NET_EP);
+/* Hands slots to the controller and takes back what it is done with. It never waits. The rings are Device memory, so words only. */
+static void usb_net(void) {
     struct net_area *const net = USB_NET;
-    uint32_t moved = 0;
-    if (!usb.sending && net->to_host.get != net->to_host.put) {
-        const uint32_t bytes = *(volatile uint32_t *)NET_SLOT(USB_NET_AT, 1, net->to_host.get);
-        if (bytes < 14u || bytes > NET_FRAME_MAX) net->to_host.get++, net->to_host.dropped++;
-        else usb.sending = 1, usb.sent = 0, usb.send_bytes = bytes;
-    }
-    if (usb.sending) {
-        const uint32_t csr = USB_READ(tx);
-        if (!(csr & (TX_FIFOFULL | TX_TXPKTRDY))) {
-            const uint32_t left = usb.send_bytes - usb.sent, bytes = left < size ? left : size;
-            const uintptr_t from = NET_SLOT(USB_NET_AT, 1, net->to_host.get) + 8u + usb.sent;
-            uint32_t at = 0;
-            for (; at + 4u <= bytes; at += 4u) USB_WRITE(fifo, *(volatile uint32_t *)(from + at));
-            for (; at < bytes; at++) USB_WRITE8(fifo, *(volatile uint8_t *)(from + at));
-            usb_hand_over(tx, (csr & ~TX_SENTSTALL) | TX_TXPKTRDY);
-            usb.sent += bytes;
-            if (bytes < size) { /* a short packet, also an empty one, ends the frame */
-                usb.sending = 0;
-                usb.frames_out++;
-                net->to_host.get++;
-            }
-            moved = 1;
-        }
-    }
-    const uint32_t csr = USB_READ(rx);
-    if ((csr & RX_RXPKTRDY) && net->from_host.put - net->from_host.get < NET_SLOTS) {
-        const uint32_t bytes = USB_READ(rx + 0xCu) >> 16;
-        const uintptr_t to = NET_SLOT(USB_NET_AT, 0, net->from_host.put);
-        for (uint32_t at = 0; at < bytes; at += 4u) {
-            const uint32_t word = USB_READ(fifo);
-            if (8u + usb.received + at + 4u <= NET_SLOT_BYTES) *(volatile uint32_t *)(to + 8u + usb.received + at) = word;
-        }
-        usb_hand_over(rx, (csr & ~RX_SENTSTALL) | RX_RXPKTRDY);
-        if (usb.received + bytes <= NET_FRAME_MAX) usb.received += bytes;
-        else usb.receive_too_long = 1;
-        if (bytes < size) {
-            if (usb.receive_too_long || usb.received < 14u) net->from_host.dropped += usb.receive_too_long || usb.received;
-            else {
-                *(volatile uint32_t *)to = usb.received;
-                __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                net->from_host.put++;
-                usb.frames_in++;
-            }
-            usb.received = usb.receive_too_long = 0;
-        }
-        moved = 1;
-    }
-    return moved;
-}
-
-/* Goes on while there is something to do, but not for ever: macOS stands still in the meantime */
-static void usb_net(uint64_t hz) {
+    const uint32_t q = 0x10u * (NET_EP - 1u);
     if (!usb.net_on) {
-        USB_NET->to_host.get = USB_NET->to_host.put; /* no cable: frames are lost */
+        net->to_host.get = net->to_host.put; /* no cable: frames are lost */
         return;
     }
     if (usb.notices) usb_notice();
-    for (uint64_t start = USB_NOW(), last = start, t = start; t - start < hz / 1000u && t - last < hz / 50000u; t = USB_NOW())
-        if (usb_net_step()) last = USB_NOW();
+
+    uint32_t get = net->to_host.get, given = usb.given_out;
+    while (get != given && !(usb_gpd(1, get)->flags & GPD_OWNED)) get++, usb.frames_out++;
+    if (get != net->to_host.get) net->to_host.get = get;
+    const uint32_t size = usb_high_speed() ? 512u : 64u, put = net->to_host.put;
+    for (; given != put && given - get < NET_SLOTS; given++) {
+        uint32_t bytes = *(volatile uint32_t *)NET_SLOT(USB_NET_AT, 1, given);
+        if (bytes < 14u || bytes > NET_FRAME_MAX) bytes = 14u, net->to_host.dropped++; /* the driver never does this */
+        usb_gpd_give(1, given, bytes, !(bytes % size));
+    }
+    if (given != usb.given_out) usb.given_out = given, usb_queue_go_on(TXQCSR + q);
+
+    uint32_t in = net->from_host.put;
+    for (; in != usb.given_in; in++) {
+        const struct gpd *const g = usb_gpd(0, in);
+        if (g->flags & GPD_OWNED) break;
+        uint32_t bytes = g->length & (usb.new_gpd ? 0xFFFFFu : 0xFFFFu);
+        /* A full buffer is a piece of something too long, and so is what comes next */
+        const uint32_t full = bytes >= NET_BUFFER;
+        if (full || usb.receive_too_long || bytes < 14u || bytes > NET_FRAME_MAX) {
+            if (!full) net->from_host.dropped++;
+            bytes = 0; /* the driver leaves it out */
+        } else usb.frames_in++;
+        usb.receive_too_long = full;
+        *(volatile uint32_t *)NET_SLOT(USB_NET_AT, 0, in) = bytes;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (in != net->from_host.put) net->from_host.put = in;
+    const uint32_t from = usb.given_in, end = net->from_host.get + NET_SLOTS;
+    for (; usb.given_in != end; usb.given_in++) usb_gpd_give(0, usb.given_in, NET_BUFFER, 0);
+    if (usb.given_in != from) usb_queue_go_on(RXQCSR + q);
 }
 
 /* Off the bus, with the controller's device part as after a reset. usb_poll() connects it again, after a time in which
@@ -566,7 +618,7 @@ static void usb_poll(uint64_t now, uint64_t hz) {
     usb_control(now);
     for (uint64_t end = now + hz / 500u; (usb.state || usb.setups != setups) && USB_NOW() < end;) usb_control(now);
     usb_data(now, hz);
-    usb_net(hz);
+    usb_net();
 }
 
 static void usb_putc(char c) {
