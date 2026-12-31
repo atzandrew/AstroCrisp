@@ -445,6 +445,15 @@ static void from_el1(struct regs *r) {
             r->x[0] = screen_call(r->x[0], ticks(), READ(cntfrq_el0));
             return;
         }
+        if ((iss & 0xffffu) == KEYS_CALL) {
+#ifdef KEYBOARD
+            poll_keyboard();
+            r->x[0] = kb_state(screen.picture != 0);
+#else
+            r->x[0] = 0;
+#endif
+            return;
+        }
         if ((iss & 0xffffu) >= CONSOLE_SEND && (iss & 0xffffu) <= CONSOLE_RECEIVE) r->x[0] = console(iss & 0xffffu, r->x[0]);
         else r->x[0] = answer(r->x, pc);
         return;

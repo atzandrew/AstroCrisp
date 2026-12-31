@@ -49,7 +49,10 @@ rk3588_mali::JobResult run(const rk3588_mali::Space &space, const rk3588_mali::J
     const auto result = g_jobs.run(space.owner, space.root_pa, payload.latest_flush, payload.call_va, timeout_us);
     elapsed_us = uint32_t(now_usec() - begin);
     if (result == astro::gpu::Result::Ok) return JobResult::Done;
-    if (result == astro::gpu::Result::Busy) return JobResult::Refused;
+    if (result == astro::gpu::Result::Busy) {
+        klog("[ASTRO-GPU] job %llx on slot %u refused after %u us\n", payload.call_va, payload.latest_flush, elapsed_us);
+        return JobResult::Refused;
+    }
     const auto &l = g_jobs.last;
     klog("[ASTRO-GPU] job %llx on slot %u %s after %u us: status %x at %llx, spaces %x, fault %x at %llx\n", l.head, payload.latest_flush,
          result == astro::gpu::Result::Failed ? "failed" : "took too long", elapsed_us, l.job, l.tail, l.status, l.address_space, l.va);

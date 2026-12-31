@@ -6,6 +6,7 @@
 #define ASTRO_PICTURE_H
 
 #define SCREEN_CALL 0xA5
+#define KEYS_CALL 0xA6 /* the keys that are down: kb_state() in keyboard.h. None while the panel shows the text */
 #define SCREEN_CONSOLE 0 /* the text again */
 #define SCREEN_ASK 1
 #define SCREEN_SLEEP 2
@@ -17,5 +18,10 @@
 /* PICTURES_PA has room for this many. Nobody else uses that memory. */
 #define PICTURES 2u
 #define PICTURE_BYTES 0xA00000u
+/* The desktop that macOS draws. Showing it on the panel turns it and makes it 1.5 times as large, or everything would be tiny. */
+#define PANEL_SHORT 1080u
+#define PANEL_LONG 2340u
+#define DESKTOP_W 1560u
+#define DESKTOP_H 720u
 #define PICTURE_PITCH 4352u /* the GPU only draws into lines that start at a multiple of 64 */
 #endif

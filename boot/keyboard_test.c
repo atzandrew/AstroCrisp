@@ -72,6 +72,9 @@ int main(void) {
     /* three corners of a rectangle: no key that nobody pressed */
     press('1', 1), run(20), press('2', 1), run(20), press('u', 1), run(40), press('u', 0), press('1', 0), press('2', 0), run(40);
     CHECK(!strcmp(got(), "12") && kb.ghosts);
+    /* macOS's desktop has the keyboard: it is told the keys, and the console gets none, and no repeats of one that was down before */
+    CHECK(!kb_state(1)); press('q', 1), run(700); CHECK(kb_state(1) == 2ull << 40 && !strcmp(got(), ""));
+    CHECK(!kb_state(0)); press('q', 0), run(40); CHECK(!strcmp(got(), "") && !kb_state(1) && !kb_state(0)); expect(0, 'q', "q");
     /* nobody reads: the ring fills up and does not run over */
     for (int i = 0; i < 100; i++) press('a', 1), run(30), press('a', 0), run(30);
     CHECK(strlen(got()) == 64);

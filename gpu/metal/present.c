@@ -3,7 +3,7 @@
  * a thread of it waits for swaps and shows them (mali_swap_wait, mali_swap_show). The interface is that of pull request 107, for its
  * late_completion.inc. This is another implementation, for Malum's merged kernel calls and for a panel that stands on its side.
  *
- * A picture is drawn into the panel's memory with a shader that turns it by 90 degrees. The draw is queued behind everything that
+ * A picture is drawn into the panel's memory with a shader that turns it by 90 degrees and enlarges it. The draw is queued behind everything that
  * WindowServer has committed. If anything here fails, the kernel copies the picture with the CPU (kext/astro_display.cpp). */
 #include <stdlib.h>
 #include <string.h>
@@ -20,8 +20,8 @@
 
 #include "../../boot/picture.h"
 
-#define PANEL_W 1080u
-#define PANEL_H 2340u
+#define PANEL_W PANEL_SHORT
+#define PANEL_H PANEL_LONG
 #define PICTURE_BUFFER (MALUM_MALI_BO_UNMAPPED | 1u << 4) /* kPictureFlags in kext/build.py */
 
 int malum_drm_wrap_kernel_bo(uint32_t kernel_handle, uint64_t size_bytes, int cached);
@@ -114,13 +114,14 @@ static void *shader_locked(struct mali_ctx *ctx, mesa_shader_stage stage) {
         nir_variable *const out = nir_create_variable_with_location(b.shader, nir_var_shader_out, VARYING_SLOT_POS, glsl_vec4_type());
         nir_store_var(&b, out, nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
     } else { /* macOS's top is the panel's right edge: turn() in kext/astro_display.cpp */
-        nir_def *const at = nir_f2i32(&b, nir_load_frag_coord(&b));
-        nir_def *const from = nir_vec2(&b, nir_channel(&b, at, 1), nir_isub(&b, nir_imm_int(&b, PANEL_W - 1), nir_channel(&b, at, 0)));
-        nir_def *const color = nir_txf(&b, from, .lod = nir_imm_int(&b, 0), .texture_index = 0, .dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+        nir_def *const at = nir_load_frag_coord(&b); /* the middle of the pixel */
+        nir_def *const from = nir_vec2(&b, nir_fmul_imm(&b, nir_channel(&b, at, 1), 1.0 / PANEL_H),
+                                       nir_fsub(&b, nir_imm_float(&b, 1.0f), nir_fmul_imm(&b, nir_channel(&b, at, 0), 1.0 / PANEL_W)));
+        nir_def *const color = nir_build_tex(&b, nir_texop_txl, .coord = from, .lod = nir_imm_float(&b, 0.0f), .texture_index = 0, .sampler_index = 0, .dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
         nir_variable *const out = nir_create_variable_with_location(b.shader, nir_var_shader_out, FRAG_RESULT_DATA0, glsl_vec4_type());
         nir_store_var(&b, out, nir_vector_insert_imm(&b, color, nir_imm_float(&b, 1.0f), 3), 0xf);
         BITSET_SET(b.shader->info.textures_used, 0);
-        BITSET_SET(b.shader->info.textures_used_by_txf, 0);
+        BITSET_SET(b.shader->info.samplers_used, 0);
     }
     b.shader->info.io_lowered = false;
     nir_shader_gather_info(b.shader, b.impl);
@@ -156,6 +157,9 @@ static bool draw_locked(struct mali_ctx *ctx, struct pipe_resource *to, struct p
     const struct pipe_depth_stencil_alpha_state dsa = {0};
     const struct pipe_viewport_state vp = {.scale = {PANEL_W / 2.0f, PANEL_H / 2.0f, 1.0f}, .translate = {PANEL_W / 2.0f, PANEL_H / 2.0f, 0.0f}};
     const struct cso_velems_state none = {0};
+    const struct pipe_sampler_state smooth = {.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                              .min_img_filter = PIPE_TEX_FILTER_LINEAR, .mag_img_filter = PIPE_TEX_FILTER_LINEAR, .min_mip_filter = PIPE_TEX_MIPFILTER_NONE};
+    const struct pipe_sampler_state *samplers[1] = {&smooth};
 
     cso_set_framebuffer(cso, &fb);
     cso_set_sample_mask(cso, ~0u);
@@ -168,6 +172,7 @@ static bool draw_locked(struct mali_ctx *ctx, struct pipe_resource *to, struct p
     cso_set_viewport(cso, &vp);
     cso_set_vertex_buffers_and_elements(cso, &none, 0, false, NULL);
     pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
+    cso_set_samplers(cso, MESA_SHADER_FRAGMENT, 1, samplers);
 
     const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1, .max_index = ~0u};
     const struct pipe_draw_start_count_bias range = {.count = 3};
@@ -207,7 +212,7 @@ static int encode(void *arg) {
 static bool draw(uint32_t conn, const struct mali_picture *p, unsigned plane) {
     static struct showing s; /* large, and there is one thread */
     struct mali_ctx *const ctx = mali_ctx_get();
-    if (plane >= PICTURES || p->width != PANEL_H || p->height != PANEL_W || !p->handle || !mali_ctx_init(conn)) return false;
+    if (plane >= PICTURES || p->width != DESKTOP_W || p->height != DESKTOP_H || !p->handle || !mali_ctx_init(conn)) return false;
     memset(&s, 0, sizeof(s));
     s.plane = plane;
     s.from = (struct mfcs_texture){.handle = p->handle, .offset = p->offset, .width = p->width, .height = p->height, .pitch = p->pitch, .pixel_format = p->pixel_format,

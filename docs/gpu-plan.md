@@ -40,6 +40,10 @@ values that these do not cover, and may never use some of them.
 
 - The 24 failures are one gap in the translator, `unsupported constant of type ptr addrspace(1)`. It affects
   `fixed_frag_lph_cph`, `fixed_frag_lph_cpf` and `fixed_frag_lpf_cpf`, in 8 of the 41 sets.
+- **Large groups of threads.** The G57 runs at most 512 threads in a group, and 256 if a kernel needs many registers. Apple's GPUs and the
+  G610 run 1024, and Core Animation's glass (`backdrop_capture_compute_tile_*`) has 32x32. Malum has a pass for the same on the Pi, which lets
+  each of 256 threads do the work of several. `gpu/shader-check/combine_threads.c` uses it, only for kernels that do not fit. All 54 kernels of
+  QuartzCore compile this way with groups of 32x32. In macOS the errors are gone; no test has compared the pixels.
 - Some QuartzCore variants are very large: up to 270 KB of code, and 105 of them need stack memory. They may be slow.
 - Compiling is not drawing. Whether the results are right is step 2.
 

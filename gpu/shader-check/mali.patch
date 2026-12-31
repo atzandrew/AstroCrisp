@@ -1,0 +1,143 @@
+diff --git a/mali_air_nir.c b/mali_air_nir.c
+index 0d28708..90b5d6f 100644
+--- a/mali_air_nir.c
++++ b/mali_air_nir.c
+@@ -18,7 +18,7 @@
+ /* Required by malum-air2v3d/runtime/air2nir.c: return Valhall v10 NIR compiler options. */
+ const struct nir_shader_compiler_options *mf_nir_options(struct mf_device *dev) {
+     (void)dev;
+-    return pan_get_nir_shader_compiler_options(10, MESA_SHADER_FRAGMENT, false);
++    return pan_get_nir_shader_compiler_options(9, MESA_SHADER_FRAGMENT, false);
+ }
+ 
+ static int find_or_add_slot(uint8_t *table, uint8_t *count, uint8_t max_count, uint8_t slot) {
+@@ -369,6 +369,12 @@ bool mali_air_prepare_nir(struct nir_shader *nir, const struct mali_air_cs_confi
+         out_map->total_shared_bytes = (uint32_t)sh;
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_cs_param_loads_cb, nir_metadata_control_flow,
+                  &cst);
++        if (cs_cfg && cs_cfg->combine_threads && !mali_combine_threads(nir, cs_cfg->local_size, cs_cfg->bounded_grid)) {
++            if (err && err_size)
++                snprintf(err, err_size, "a group of %ux%ux%u threads is too large and cannot be combined", cs_cfg->local_size[0],
++                         cs_cfg->local_size[1], cs_cfg->local_size[2]);
++            return false;
++        }
+         /* Valhall lowers load_local_invocation_index to local_invocation_id + workgroup_size
+          * (bifrost_nir_options.lower_cs_local_index_to_id = true); Panfrost expects frontends
+          * to run this pass before handing compute NIR to create_compute_state(). */
+@@ -391,7 +397,7 @@ bool mali_air_prepare_nir(struct nir_shader *nir, const struct mali_air_cs_confi
+     }
+ 
+     /* 4. Optional dispatchThreads() bounds guard for compute shaders. */
+-    if (nir->info.stage == MESA_SHADER_COMPUTE && cs_cfg && cs_cfg->bounded_grid) {
++    if (nir->info.stage == MESA_SHADER_COMPUTE && cs_cfg && cs_cfg->bounded_grid && !cs_cfg->combine_threads) {
+         out_map->param_ubo_idx = 0;
+         guard_compute_grid(nir, 0);
+     }
+diff --git a/mali_air_nir.h b/mali_air_nir.h
+index 6bc1842..c081491 100644
+--- a/mali_air_nir.h
++++ b/mali_air_nir.h
+@@ -65,8 +65,13 @@ struct mali_air_cs_config {
+     uint32_t tg_len[31];    /* setThreadgroupMemoryLength:atIndex: (bytes) */
+     uint32_t imageblock[2]; /* pixels, only with imageblock_pixel_bytes */
+     uint32_t imageblock_base, imageblock_pixel_bytes; /* mf_air_info */
++    bool combine_threads;   /* MALI_COMBINED_THREADS threads do the work of all in local_size */
+ };
+ 
++/* For groups with more threads than the GPU has room for (combine_threads.c). Every kernel can have this many. */
++#define MALI_COMBINED_THREADS 256u
++bool mali_combine_threads(struct nir_shader *nir, const uint32_t local[3], bool bounded);
++
+ /* Gives the kernel its imageblock memory and turns the marked writes to textures into real ones. */
+ bool mali_lower_imageblock(struct nir_shader *nir, const struct mali_air_cs_config *cfg, char *err,
+                            size_t err_size);
+diff --git a/mali_gallium_compute.c b/mali_gallium_compute.c
+index 516550e..f41f19b 100644
+--- a/mali_gallium_compute.c
++++ b/mali_gallium_compute.c
+@@ -27,6 +27,8 @@ struct mali_cs_variant {
+     uint32_t imageblock[2];
+     struct mali_air_binding_map map;
+     void *cso; /* Gallium compute shader CSO */
++    uint32_t block[3]; /* the GPU's group: local, or fewer threads that do its work */
++    uint32_t block_max;
+ };
+ 
+ struct mfcs_pipeline {
+@@ -238,6 +240,9 @@ static struct mali_cs_variant *get_or_compile_variant_locked(struct mali_ctx *ct
+         memset(slot, 0, sizeof(*slot));
+     }
+ 
++    const uint32_t threads = tpg[0] * tpg[1] * tpg[2];
++    bool combine = false;
++again:;
+     nir_shader *clone = nir_shader_clone(NULL, p->tmpl);
+     if (!clone) {
+         if (err && err_size) snprintf(err, err_size, "out of memory cloning compute NIR");
+@@ -251,6 +256,7 @@ static struct mali_cs_variant *get_or_compile_variant_locked(struct mali_ctx *ct
+     cfg.local_size[2] = tpg[2];
+     cfg.variable_local_size = false;
+     cfg.bounded_grid = bounded;
++    cfg.combine_threads = combine;
+     memcpy(cfg.tg_len, tg_len, sizeof(cfg.tg_len));
+     memcpy(cfg.imageblock, imageblock, sizeof(cfg.imageblock));
+     cfg.imageblock_base = p->info.imageblock_shared_base;
+@@ -273,6 +279,20 @@ static struct mali_cs_variant *get_or_compile_variant_locked(struct mali_ctx *ct
+         if (err && err_size) snprintf(err, err_size, "%s: Panfrost compute compile failed", p->name);
+         return NULL;
+     }
++    slot->block_max = ctx->max_wg_threads;
++    if (threads > ctx->max_wg_threads) {
++        struct pipe_compute_state_object_info info = {0};
++        ctx->pipe->get_compute_state_info(ctx->pipe, cso, &info);
++        slot->block_max = info.max_threads;
++        if (threads > info.max_threads && !combine) {
++            ctx->pipe->delete_compute_state(ctx->pipe, cso);
++            combine = true;
++            goto again;
++        }
++    }
++    slot->block[0] = combine ? MALI_COMBINED_THREADS : tpg[0];
++    slot->block[1] = combine ? 1u : tpg[1];
++    slot->block[2] = combine ? 1u : tpg[2];
+ 
+     slot->local[0] = tpg[0];
+     slot->local[1] = tpg[1];
+@@ -400,17 +420,14 @@ static int dispatch_locked(struct dispatch *d) {
+     }
+ 
+     /* Every kernel can have max_wg_threads; one that needs few registers can have more. */
+-    if (total_threads > ctx->max_wg_threads) {
+-        struct pipe_compute_state_object_info info = {0};
+-        ctx->pipe->get_compute_state_info(ctx->pipe, v->cso, &info);
+-        if (total_threads > info.max_threads) {
+-            mali_ctx_unlock(ctx);
+-            if (err && err_size)
+-                snprintf(err, err_size, "threadgroup %ux%ux%u exceeds this kernel's max %u",
+-                         threads_per_group[0], threads_per_group[1], threads_per_group[2], info.max_threads);
+-            return 0;
+-        }
++    if (v->block[0] * v->block[1] * v->block[2] > v->block_max) {
++        mali_ctx_unlock(ctx);
++        if (err && err_size)
++            snprintf(err, err_size, "threadgroup %ux%ux%u exceeds this kernel's max %u",
++                     threads_per_group[0], threads_per_group[1], threads_per_group[2], v->block_max);
++        return 0;
+     }
++    const uint32_t block[3] = {v->block[0], v->block[1], v->block[2]};
+ 
+     /* Populate MF_AIR_IB_PARAM_UBO: uvec3 grid @0, uvec2 imageblock_size @272. */
+     uint32_t param_ubo[128];
+@@ -461,9 +478,9 @@ static int dispatch_locked(struct dispatch *d) {
+     struct pipe_grid_info gi;
+     memset(&gi, 0, sizeof(gi));
+     gi.work_dim = 3u;
+-    gi.block[0] = threads_per_group[0];
+-    gi.block[1] = threads_per_group[1];
+-    gi.block[2] = threads_per_group[2];
++    gi.block[0] = block[0];
++    gi.block[1] = block[1];
++    gi.block[2] = block[2];
+     gi.grid[0] = threadgroups[0];
+     gi.grid[1] = threadgroups[1];
+     gi.grid[2] = threadgroups[2];

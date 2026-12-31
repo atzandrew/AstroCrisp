@@ -16,7 +16,7 @@ import build_malum_kext  # noqa: E402
 import gen_vma2_kpi  # noqa: E402
 
 WORK, BUILD = pack.MALUM / "build/work", HERE.parent / "build/kext"
-SOURCES = ("astro_entry.cpp", "astro_net.cpp", "astro_display.cpp", "astro_gpu.cpp", "astro_jobs.cpp", "astro_touch.cpp", "netdisk.cpp", "boot_device_rk3588.cpp", "nvram_controller.cpp", "nvram_persist.cpp", "nvram_store.cpp", "astro_service.cpp", "astro_vm.cpp", "g610_interrupts.cpp",
+SOURCES = ("astro_entry.cpp", "astro_net.cpp", "astro_display.cpp", "astro_gpu.cpp", "astro_jobs.cpp", "astro_touch.cpp", "astro_hid.cpp", "netdisk.cpp", "boot_device_rk3588.cpp", "nvram_controller.cpp", "nvram_persist.cpp", "nvram_store.cpp", "astro_service.cpp", "astro_vm.cpp", "g610_interrupts.cpp",
            "rk3588_mali_sync.cpp", "astro_iomfb.cpp", "astro_frames.cpp", "rk3588_eth_registry.cpp", "osmetaclass_lock.cpp", "kext_runtime.cpp")
 
 
@@ -72,8 +72,19 @@ SERVICE = {
         ('    kpi_IORegistryEntry_setPropU64(mfb, "CursorPlane", cursor_layer, 32u);\n', "", 1),
         ("constexpr unsigned cursor_layer = 1;\n", "", 1),
         ('dict_set_u32(layers, "MaxNumLayers", 2u);', 'dict_set_u32(layers, "MaxNumLayers", 1u);', 1),
-        # Built in: IOMobileFramebufferGetMainDisplay only takes such a one
-        ('setPropBool(mfb, "external", true)', 'setPropBool(mfb, "external", false)', 1),
+        # The size in centimetres, which macOS only reads of an external display. Without it Control Center looks for modes in steps of nothing
+        # until the memory is full. These are a usual monitor's for so many pixels: with the panel's own it would be a Retina display
+        ("    // IOAV element IDs at 0x10/0x18", """    if (OSObject *about = kpi_OSDictionary_withCapacity(5u)) {
+        dict_set_u32(about, "MaxHorizontalImageSize", 36u);
+        dict_set_u32(about, "MaxVerticalImageSize", 17u);
+        dict_set_u32(about, "NativeFormatHorizontalPixels", g_width);
+        dict_set_u32(about, "NativeFormatVerticalPixels", g_height);
+        dict_set_u32(about, "PreciseAspectRatio", (g_width << 16) / g_height);
+        kpi_IORegistryEntry_setPropObj(mfb, "DisplayAttributes", about);
+        kpi_OSObject_release(about);
+    }
+
+    // IOAV element IDs at 0x10/0x18""", 1),
         # The text comes back when the program that has shown pictures ends
         ("    notify_forget(self);\n    return kpi_IOService_terminate", "    notify_forget(self);\n    if (st->last_surface_id[0]) show_console();\n    return kpi_IOService_terminate", 1),
         ("namespace malum::rk3588_hdmi {\nnamespace {", "namespace malum::rk3588_hdmi {\nvoid show_console() noexcept;\nnamespace {", 1),
@@ -101,7 +112,7 @@ SERVICE = {
                                                    45,
                                                    4,
                                                    5,
-                                                   148500000,""", "2340, 1080, 60000, 60, 20, 10, 20, 8, 2, 158400000,", 1),
+                                                   148500000,""", "1560, 720, 60000, 60, 20, 10, 20, 8, 2, 71928000,", 1),
         ("kBankBytes = 8u << 20", "kBankBytes = 16u << 20", 1))),
     "../mali-g610/g610_service.cpp": ("astro_service.cpp", (('"Arm Mali-G610"', '"Arm Mali-G57"', 1),)),
     # The GPU draws into the panel's two pictures. They become buffers like any other, for WindowServer only, and stay mapped

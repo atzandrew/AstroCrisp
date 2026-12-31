@@ -12,8 +12,9 @@
 #include "mfws.h"
 #include "../v3d_jobs.h"
 #include "not_merged.h"
+#include "../../boot/picture.h"
 
-#define DESKTOP_BYTES (2340u * 1080u * 4u) /* as macOS sees it */
+#define DESKTOP_BYTES (DESKTOP_W * DESKTOP_H * 4u)
 
 /* WebKit's quiet numbers (malum_request): refused, so the plug-in uses the plain ones */
 kern_return_t astro_call_scalar(io_connect_t conn, uint32_t method, const uint64_t *in, uint32_t in_count, uint64_t *out, uint32_t *out_count) {
@@ -30,7 +31,7 @@ kern_return_t astro_call_scalar(io_connect_t conn, uint32_t method, const uint64
     case MALUM_SYNC_BUFFER:
         return malum_drm_bo_sync((uint32_t)in[0], 0, 0, MALUM_MALI_SYNC_CLEAN_FOR_GPU) ? kIOReturnIOError : KERN_SUCCESS;
     case MALUM_FRAMEBUFFER_INFO: { /* generation, width, height, bytes a line and in all, HDR */
-        const uint64_t info[6] = {1, 2340, 1080, 2340 * 4, DESKTOP_BYTES, 0};
+        const uint64_t info[6] = {1, DESKTOP_W, DESKTOP_H, DESKTOP_W * 4u, DESKTOP_BYTES, 0};
         if (in[0] || !out || !out_count || *out_count < 6) return kIOReturnUnsupported;
         memcpy(out, info, sizeof(info));
         *out_count = 6;

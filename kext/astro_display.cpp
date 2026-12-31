@@ -18,10 +18,10 @@ void show_console() noexcept;
 namespace {
 
 constexpr uint32_t kWidth = kMode.width, kHeight = kMode.height; /* as macOS sees it */
-constexpr uint32_t kPanelBytes = kWidth * PICTURE_PITCH, kTile = 16u;
+constexpr uint32_t kPanelBytes = PANEL_LONG * PICTURE_PITCH, kTile = 16u;
 constexpr IOReturn kIOReturnTimeout = static_cast<IOReturn>(0xe00002d6u);
 constexpr uint32_t kCached = 0x2u; /* VM_WIMG_COPYBACK */
-static_assert(kPanelBytes <= PICTURE_BYTES && PICTURES == 2u);
+static_assert(kPanelBytes <= PICTURE_BYTES && PICTURES == 2u && kWidth == DESKTOP_W && kHeight == DESKTOP_H);
 
 IOLock *g_lock = nullptr;
 uint32_t *g_pictures = nullptr;
@@ -47,19 +47,21 @@ bool wait_for_panel() noexcept {
     return true;
 }
 
-/* Turned by 90 degrees. In tiles, because a line of the one is a column of the other. The stride is in words, and HALF has two for
- * each pixel (half_colour.hpp). */
+/* Turned by 90 degrees and enlarged, each pixel of the panel from the nearest one of the desktop. In tiles, because a line of the one
+ * is a column of the other. The stride is in words, and HALF has two for each pixel (half_colour.hpp). */
 template <bool HALF>
 void turn(uint32_t *to, const uint32_t *from, uint32_t stride) noexcept {
-    for (uint32_t top = 0u; top < kHeight; top += kTile) {
-        const uint32_t bottom = top + kTile < kHeight ? top + kTile : kHeight;
-        for (uint32_t left = 0u; left < kWidth; left += kTile) {
-            const uint32_t right = left + kTile < kWidth ? left + kTile : kWidth;
+    for (uint32_t top = 0u; top < PANEL_SHORT; top += kTile) {
+        const uint32_t bottom = top + kTile < PANEL_SHORT ? top + kTile : PANEL_SHORT;
+        for (uint32_t left = 0u; left < PANEL_LONG; left += kTile) {
+            const uint32_t right = left + kTile < PANEL_LONG ? left + kTile : PANEL_LONG;
             for (uint32_t x = left; x < right; ++x) {
-                uint32_t *out = to + x * (PICTURE_PITCH / 4u) + kHeight - bottom;
-                const uint32_t *in = from + (bottom - 1u) * stride + (HALF ? 2u * x : x);
-                for (uint32_t y = top; y < bottom; ++y, in -= stride)
+                uint32_t *out = to + x * (PICTURE_PITCH / 4u) + PANEL_SHORT - bottom;
+                const uint32_t *const column = from + x * kWidth / PANEL_LONG * (HALF ? 2u : 1u);
+                for (uint32_t y = bottom; y-- > top;) {
+                    const uint32_t *const in = column + y * kHeight / PANEL_SHORT * stride;
                     *out++ = HALF ? astro::half_pixel(in[0], in[1]) : in[0];
+                }
             }
         }
     }
@@ -132,7 +134,7 @@ IOReturn reserve_back(uint64_t swap, BackBuffer &back) noexcept {
     const uint64_t ticket = g_desktop.reserve(swap);
     if (!ticket) return kIOReturnAborted;
     const uint32_t plane = 1u - g_front;
-    back = {ticket, PICTURES_PA + uint64_t(plane) * PICTURE_BYTES, PICTURE_BYTES, plane, kHeight, kWidth, PICTURE_PITCH};
+    back = {ticket, PICTURES_PA + uint64_t(plane) * PICTURE_BYTES, PICTURE_BYTES, plane, PANEL_SHORT, PANEL_LONG, PICTURE_PITCH};
     return kIOReturnSuccess;
 }
 

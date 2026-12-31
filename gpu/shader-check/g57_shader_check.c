@@ -9,7 +9,10 @@
  * Function constants: none has a value, unless -c N is given. N = 1 gives each the value 1 (true); a larger N gives
  * each 0 or 1, by a fixed rule that differs with N. Not every such set is one that macOS uses.
  *
- * Usage: g57_shader_check [-c N] FILE.metallib... */
+ * -g N: kernels run in groups of N x N threads. With more than 256 the threads are combined (combine_threads.c). -b N is the same with a grid that
+ * does not end where a group does. -n TEXT: only functions with TEXT in their names.
+ *
+ * Usage: g57_shader_check [-c N] [-g N | -b N] [-n TEXT] FILE.metallib... */
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +39,9 @@ struct sysvals { unsigned words[1024]; }; /* larger than struct panfrost_sysvals
 bool panfrost_nir_lower_sysvals(nir_shader *shader, unsigned arch, struct sysvals *sysvals);
 #define SYSVAL_UBO 1 /* PAN_UBO_SYSVALS */
 
-static uint32_t constant_set;
+static uint32_t constant_set, group;
+static bool bounded;
+static const char *only;
 
 static uint64_t u64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 static uint32_t u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -80,6 +85,7 @@ static void compile(int fd, const uint8_t *bitcode, size_t size, const char *nam
     cs.imageblock_base = info.imageblock_shared_base;
     cs.imageblock_pixel_bytes = info.imageblock_pixel_bytes;
     const bool compute = nir->info.stage == MESA_SHADER_COMPUTE;
+    if (group && compute) cs.local_size[0] = cs.local_size[1] = group, cs.local_size[2] = 1, cs.combine_threads = group * group > MALI_COMBINED_THREADS, cs.bounded_grid = bounded;
     struct mali_air_binding_map map;
     if (!mali_air_prepare_nir(nir, compute ? &cs : NULL, &map, err, sizeof(err))) { say(fd, "prepare", err); return; }
 
@@ -199,12 +205,13 @@ static int library(const char *path) {
             else if (!memcmp(data + p, "MDSZ", 4) && n >= 8) length = u64(value);
             p += 6 + n;
         }
+        at = end;
+        if (only && !strstr(name, only)) continue;
         if (offset > code_size || !length || length > code_size - offset) {
             printf("damaged\t?\t%s\tno bitcode\n", name);
             bad++;
         } else if (check(data + code + offset, length, name, type)) good++;
         else bad++;
-        at = end;
     }
     fprintf(stderr, "%s: %u functions, %u failed\n", path, good + bad, bad);
     free(whole);
@@ -214,7 +221,12 @@ static int library(const char *path) {
 int main(int argc, char **argv) {
     int worst = argc < 2 ? 2 : 0;
     int first = 1;
-    if (argc > 3 && !strcmp(argv[1], "-c")) { constant_set = strtoul(argv[2], NULL, 0); first = 3; }
+    for (; argc > first + 2 && argv[first][0] == '-'; first += 2) {
+        const char *value = argv[first + 1];
+        if (argv[first][1] == 'c') constant_set = strtoul(value, NULL, 0);
+        if (argv[first][1] == 'g' || argv[first][1] == 'b') group = strtoul(value, NULL, 0), bounded = argv[first][1] == 'b';
+        if (argv[first][1] == 'n') only = value;
+    }
     for (int i = first; i < argc; i++) {
         const int result = library(argv[i]);
         if (result > worst) worst = result;

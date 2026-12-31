@@ -4,7 +4,7 @@
 #   /test   this folder (read-only)
 set -euo pipefail
 SHARED=/w/shader-check; OUT=/w/device-test; mkdir -p "$OUT/o"
-METAL=/malum/drivers/experimental/mali-g610/metal
+METAL=/w/shader-check/mali-g610/metal # a copy with our changes: ../shader-check/build.sh
 RT="$SHARED/malum/drivers/v3d71/air2v3d/runtime"
 M=/w/mesa-src; B=/w/mesa-build
 INC=(-I/test/linux -I"$RT" -I"$METAL" -I"$METAL/.." -I/malum/drivers/v3d71/metal/v3d -I/malum/drivers/v3d71/metal/compositor -idirafter "$METAL/drm/include")
@@ -26,7 +26,7 @@ FLAGS=(-std=gnu11 -O2 -g -w -D_GNU_SOURCE -include /test/linux/malum_calls.h -in
 sed 's/\*handles\[MESA_SHADER_STAGES\]/*handles[MESA_SHADER_MESH_STAGES]/' "$METAL/mali_gallium_pipeline.c" > "$OUT/o/mali_gallium_pipeline.c"
 grep -q 'handles\[MESA_SHADER_MESH_STAGES\]' "$OUT/o/mali_gallium_pipeline.c"
 pids=(); objects=()
-for f in "$METAL"/mali_{gallium_{compute,ctx,formats,queue,render,submit,worker},imageblock,shader_cache}.c "$OUT/o/mali_gallium_pipeline.c" "$SHARED/mali_air_nir_v9.c" \
+for f in "$METAL"/mali_{gallium_{compute,ctx,formats,queue,render,submit,worker},imageblock,shader_cache}.c "$OUT/o/mali_gallium_pipeline.c" "$METAL/mali_air_nir.c" /src/combine_threads.c \
   "$RT"/{air2nir,air_stitch,air_reflect,mfcs_zstd_stubs}.c /test/panfrost_bo.c /test/device_test.c; do
   o="$OUT/o/$(basename "$f" .c).o"; objects+=("$o")
   clang "${FLAGS[@]}" -c "$f" -o "$o" & pids+=($!)

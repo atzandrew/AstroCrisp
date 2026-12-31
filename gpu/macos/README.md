@@ -11,7 +11,7 @@ on Linux, without a Mac and without Apple's SDK.
 
 From top to bottom:
 
-1. Malum's translator and render code (`air2nir`, `mali_gallium_*.c`), with the two changes of the device test
+1. Malum's translator and render code (`air2nir`, `mali_gallium_*.c`), with the changes of the device test
 2. Mesa's Panfrost driver, for macOS (Malum's patches and `mesa.patch`)
 3. `panfrost_calls.c`: Mesa's calls to Linux's `panfrost`, translated to Malum's `drm` layer for `panthor`, which is unchanged
 4. Malum's service, buffers and address spaces in the kernel, unchanged but for the GPU's name

@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MIT
 /* The touchscreen as a mouse that says where it is: a finger moves the pointer there and holds the button. Only the first finger counts.
+ * A tap is never quite still, so the pointer stays until the finger has clearly moved.
  *
  * It is a Goodix GT9897 at 0x5d of i2c0. Linux has switched it on and left it running, so it only has to be asked. What it says is
  * described in Linux's goodix_berlin_core.c; this is another implementation. The bus is used as boot/keyboard.h uses i2c8: with the
  * FIFO, 8 bytes at a time, without DMA. A read takes 0.3 ms, and the thread sleeps meanwhile.
- *
- * What macOS needs for a HID device is after Malum's xhci_rp1.cpp. */
+ */
 #include "astro_touch.hpp"
+#include "astro_hid.hpp"
+#include "../boot/picture.h"
+#include "keys.hpp"
 #include "platform_helpers.hpp"
 #include "vma2_kpi.hpp"
-#include "vma2_kpi_slots.hpp"
 
 using namespace malum;
 
@@ -18,15 +20,12 @@ namespace {
 
 constexpr uint32_t kPanelWidth = 1080u, kPanelHeight = 2340u, kChunk = 8u;
 constexpr uint32_t kInfo = 0x10068u, kInfoMost = 512u;
-constexpr uint32_t kObjectBytes = 0x400u;
+constexpr uint32_t kStill = 32u; /* 2 mm in the panel's pixels */
 constexpr uint32_t kIdleMs = 12u, kTouchedMs = 6u;
 
 uintptr_t g_bus = 0u;
 uint32_t g_touches = 0u; /* where the chip says what it feels */
-void *g_device = nullptr;
-IOMemoryDescriptor *g_report = nullptr;
-uint8_t *g_report_bytes = nullptr;
-CustomMetaClass g_provider_meta{}, g_meta{};
+Hid g_mouse{};
 
 volatile uint16_t &bus(uint32_t offset) noexcept {
     return *reinterpret_cast<volatile uint16_t *>(g_bus + offset);
@@ -106,14 +105,8 @@ constexpr uint8_t kDescriptor[] = {0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x0
 constexpr uint32_t kReportBytes = 6u;
 
 void say(bool button, uint32_t x, uint32_t y) noexcept {
-    g_report_bytes[0] = button;
-    g_report_bytes[1] = uint8_t(x);
-    g_report_bytes[2] = uint8_t(x >> 8);
-    g_report_bytes[3] = uint8_t(y);
-    g_report_bytes[4] = uint8_t(y >> 8);
-    g_report_bytes[5] = 0u;
-    __asm__ volatile("dsb ish" ::: "memory");
-    (void)kpi_IOHIDDevice_handleReport(g_device, g_report, 0u, 0u);
+    const uint8_t report[kReportBytes] = {button, uint8_t(x), uint8_t(x >> 8), uint8_t(y), uint8_t(y >> 8), 0u};
+    g_mouse.send(report);
 }
 
 constexpr uint32_t scale(uint32_t at, uint32_t size) noexcept {
@@ -121,8 +114,15 @@ constexpr uint32_t scale(uint32_t at, uint32_t size) noexcept {
 }
 static_assert(scale(0u, kPanelWidth) == 0u && scale(kPanelWidth, kPanelWidth) == 32767u && scale(kPanelHeight - 1u, kPanelHeight) == 32767u);
 
+constexpr bool far(uint32_t ax, uint32_t ay, uint32_t bx, uint32_t by) noexcept {
+    const uint32_t dx = ax > bx ? ax - bx : bx - ax, dy = ay > by ? ay - by : by - ay;
+    return dx * dx + dy * dy > kStill * kStill;
+}
+static_assert(!far(100u, 100u, 120u, 80u) && far(100u, 100u, 100u, 60u) && far(0u, 0u, 33u, 0u));
+
 void worker(void *) {
-    uint32_t failed = 0u, fingers = 0u, shown = 0u, x = 0u, y = 0u;
+    uint32_t failed = 0u, fingers = 0u, shown = 0u, x = 0u, y = 0u, first_x = 0u, first_y = 0u;
+    bool moves = false;
     for (;;) {
         kpi_IOSleep(fingers ? kTouchedMs : kIdleMs);
         uint8_t data[8]; /* what happened, how many fingers, and the sum of those */
@@ -142,14 +142,16 @@ void worker(void *) {
             const uint32_t bytes = now * 8u + 2u; /* the sum is after the last finger */
             static uint8_t all[10u * 8u + 2u];
             good = now <= 10u && read(g_touches + 8u, all, bytes) && sum_is_right(all, bytes);
+            const uint32_t at_x = u16(all + 4), at_y = u16(all + 2);
             if (good && !fingers) { /* the chip has x along the panel's short side, from the right: macOS's y, from the top */
-                x = scale(u16(all + 4), kPanelHeight), y = scale(u16(all + 2), kPanelWidth);
+                first_x = at_x, first_y = at_y, moves = false;
+                x = scale(at_x, kPanelHeight), y = scale(at_y, kPanelWidth);
                 say(false, x, y); /* the pointer goes there first */
                 kpi_IOSleep(4u);
                 say(true, x, y);
-                if (shown < 8u) ++shown, klog("[ASTRO-TOUCH] a finger at %u %u\n", u16(all + 4), u16(all + 2));
-            } else if (good) {
-                x = scale(u16(all + 4), kPanelHeight), y = scale(u16(all + 2), kPanelWidth);
+                if (shown < 8u) ++shown, klog("[ASTRO-TOUCH] a finger at %u %u\n", at_x, at_y);
+            } else if (good && (moves = moves || far(at_x, at_y, first_x, first_y))) {
+                x = scale(at_x, kPanelHeight), y = scale(at_y, kPanelWidth);
                 say(true, x, y);
             }
         } else if (data[0] & 0x80u && fingers) {
@@ -158,120 +160,6 @@ void worker(void *) {
         if (good && data[0] & 0x80u) fingers = now;
         if (!transfer(g_touches, 1u, nullptr, 0u)) ++failed; /* seen: the chip may say the next thing */
     }
-}
-
-/* ---- The HID device ---- */
-
-OSObject *no_object(const OSMetaClass *) noexcept {
-    return nullptr;
-}
-void stays(void *) noexcept {}
-const OSMetaClass *provider_meta(const void *) noexcept {
-    return g_provider_meta.as_meta();
-}
-const OSMetaClass *device_meta(const void *) noexcept {
-    return g_meta.as_meta();
-}
-OSObject *transport(const void *) noexcept {
-    return kpi_OSString_withCString("I2C");
-}
-OSObject *manufacturer(const void *) noexcept {
-    return kpi_OSString_withCString("Goodix");
-}
-OSObject *product(const void *) noexcept {
-    return kpi_OSString_withCString("Astro Slide touchscreen");
-}
-OSObject *vendor_id(const void *) noexcept {
-    return kpi_OSNumber_withNumber(0x27c6u, 32u);
-}
-OSObject *product_id(const void *) noexcept {
-    return kpi_OSNumber_withNumber(0x9897u, 32u);
-}
-OSObject *usage_page(const void *) noexcept {
-    return kpi_OSNumber_withNumber(1u, 32u); /* Generic Desktop */
-}
-OSObject *usage(const void *) noexcept {
-    return kpi_OSNumber_withNumber(2u, 32u); /* Mouse */
-}
-
-IOBufferMemoryDescriptor *buffer(uint32_t size, uint8_t *&bytes) noexcept {
-    IOBufferMemoryDescriptor *const memory = kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut, size, 1u);
-    bytes = memory ? static_cast<uint8_t *>(kpi_IOBufferMemoryDescriptor_getBytesNoCopy(memory)) : nullptr;
-    return bytes ? memory : nullptr;
-}
-
-IOReturn report_descriptor(const void *, IOMemoryDescriptor **out) noexcept {
-    uint8_t *bytes = nullptr;
-    IOBufferMemoryDescriptor *const memory = out ? buffer(sizeof(kDescriptor), bytes) : nullptr;
-    if (!memory) return kIOReturnNoMemory;
-    mem_copy(bytes, kDescriptor, sizeof(kDescriptor));
-    *out = reinterpret_cast<IOMemoryDescriptor *>(memory);
-    return kIOReturnSuccess;
-}
-
-bool publish() noexcept {
-    IOService *const resources = kpi_IOService_getResourceService();
-    if (!resources) return false;
-    void *const mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
-    const bool classes = g_provider_meta.init("AstroI2C", &kpi_gMetaClass_IOService, 0x180u, no_object) &&
-                         g_meta.init("AstroTouch", &kpi_gMetaClass_IOHIDDevice, kObjectBytes, no_object);
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
-    if (!classes) return false;
-
-    uint64_t *const provider_slots = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);
-    uint64_t *const slots = clone_vtable(kpi_vtable_IOHIDDevice, kpi::kVtableSlotsIOHIDDevice);
-    void *const provider_memory = kpi_IOMallocData(0x180u);
-    void *const memory = kpi_IOMallocData(kObjectBytes);
-    uint8_t *report = nullptr;
-    IOBufferMemoryDescriptor *const report_memory = buffer(kReportBytes, report);
-    if (!provider_slots || !slots || !provider_memory || !memory || !report_memory) return false;
-    g_report = reinterpret_cast<IOMemoryDescriptor *>(report_memory);
-    g_report_bytes = report;
-
-    mem_zero(provider_memory, 0x180u);
-    set_vslot(provider_slots, kpi::kSlotDtorD1, stays);
-    set_vslot(provider_slots, kpi::kSlotDtorD0, stays);
-    set_vslot(provider_slots, kpi::kSlotGetMetaClass, provider_meta);
-    auto *const provider = static_cast<IOService *>(provider_memory);
-    kpi_IOService_ctor(provider, g_provider_meta.as_meta());
-    install_vptr(provider, provider_slots);
-    kpi_OSMetaClass_instanceConstructed(g_provider_meta.as_meta());
-    if (!kpi_IOService_init(provider, nullptr)) return false;
-    kpi_IORegistryEntry_setName(provider, "AstroI2C", nullptr);
-    kpi_IORegistryEntry_setPropStr(provider, "IOClass", "AstroI2C");
-    if (!kpi_IOService_attach(provider, resources)) return false;
-    kpi_IOService_start(provider, resources);
-    kpi_IOService_registerService(provider, 0u);
-
-    mem_zero(memory, kObjectBytes);
-    set_vslot(slots, kpi::kSlotDtorD1, stays);
-    set_vslot(slots, kpi::kSlotDtorD0, stays);
-    set_vslot(slots, kpi::kSlotGetMetaClass, device_meta);
-    set_vslot(slots, kpi::kSlotHidNewTransportString, transport);
-    set_vslot(slots, kpi::kSlotHidNewManufacturerString, manufacturer);
-    set_vslot(slots, kpi::kSlotHidNewProductString, product);
-    set_vslot(slots, kpi::kSlotHidNewVendorIDNumber, vendor_id);
-    set_vslot(slots, kpi::kSlotHidNewProductIDNumber, product_id);
-    set_vslot(slots, kpi::kSlotHidNewPrimaryUsageNumber, usage);
-    set_vslot(slots, kpi::kSlotHidNewPrimaryUsagePageNumber, usage_page);
-    set_vslot(slots, kpi::kSlotHidNewReportDescriptor, report_descriptor);
-    kpi_IOHIDDevice_ctor(memory, g_meta.as_meta());
-    install_vptr(memory, slots);
-    kpi_OSMetaClass_instanceConstructed(g_meta.as_meta());
-    if (!kpi_IOHIDDevice_init(memory, nullptr)) return false;
-    auto *const service = static_cast<IOService *>(memory);
-    kpi_IORegistryEntry_setName(service, "AstroTouch", nullptr);
-    kpi_IORegistryEntry_setPropStr(service, "IOClass", "AstroTouch");
-    kpi_IORegistryEntry_setPropStr(service, "Transport", "I2C");
-    kpi_IORegistryEntry_setPropU64(service, "VendorID", 0x27c6u, 32u);
-    kpi_IORegistryEntry_setPropU64(service, "ProductID", 0x9897u, 32u);
-    kpi_IORegistryEntry_setPropU64(service, "PrimaryUsagePage", 1u, 32u);
-    kpi_IORegistryEntry_setPropU64(service, "PrimaryUsage", 2u, 32u);
-    kpi_IORegistryEntry_setPropStr(service, "HIDDefaultBehavior", "");
-    if (!kpi_IOService_attach(service, provider) || !kpi_IOHIDDevice_start(memory, provider)) return false;
-    kpi_IOService_registerService(service, 0u);
-    g_device = memory;
-    return true;
 }
 
 /* An access to the bus without its clocks blocks the core for ever. The EL2 stub has switched the outer two on for the keyboard. */
@@ -284,7 +172,35 @@ bool clock_on() noexcept {
     return !(*reinterpret_cast<volatile uint32_t *>(wrap + 0xe00u) & 1u);
 }
 
+/* ---- The keyboard ----
+ * The EL2 stub reads it, for the console. While the desktop is on the panel, the keys are the desktop's */
+
+Hid g_keyboard{};
+
+/* What every USB keyboard says when it starts: modifiers, a byte of nothing, six keys */
+constexpr uint8_t kKeyboardDescriptor[] = {0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+                                           0x95, 0x01, 0x75, 0x08, 0x81, 0x03, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xc0};
+
+uint64_t keys_down() noexcept {
+    register uint64_t x0 __asm__("x0") = 0u;
+    __asm__ volatile("hvc %1" : "+r"(x0) : "i"(KEYS_CALL) : "memory");
+    return x0;
+}
+
+void keyboard(void *) {
+    static constinit Keys keys{};
+    uint8_t report[Keys::kReportBytes];
+    for (;;) {
+        kpi_IOSleep(10u);
+        if (keys.look(keys_down(), report)) g_keyboard.send(report);
+    }
+}
+
 void begin(void *) {
+    if (g_keyboard.publish({"AstroKeyboard", "Astro Slide keyboard", 0x27c6u, 0x9523u, 6u, kKeyboardDescriptor, sizeof(kKeyboardDescriptor), Keys::kReportBytes}) &&
+        kpi_IOCreateThread(keyboard, nullptr))
+        klog("[ASTRO-KEYS] macOS has the keyboard\n");
+    else klog("[ASTRO-KEYS] macOS does not take the keyboard\n");
     const auto off = [](const char *why) noexcept {
         klog("[ASTRO-TOUCH] no touchscreen: %s\n", why);
     };
@@ -305,7 +221,7 @@ void begin(void *) {
     for (uint32_t i = 0u; i < 5u && !g_touches; ++i)
         g_touches = find_touches();
     if (!g_touches) return off("the chip does not say where its touches are");
-    if (!publish()) return off("macOS does not take the mouse");
+    if (!g_mouse.publish({"AstroTouch", "Astro Slide touchscreen", 0x27c6u, 0x9897u, 2u, kDescriptor, sizeof(kDescriptor), kReportBytes})) return off("macOS does not take the mouse");
     klog("[ASTRO-TOUCH] the touchscreen is a mouse, touches at %x\n", g_touches);
     worker(nullptr);
 }

@@ -4,6 +4,7 @@ set -euo pipefail
 OUT=/w/mac/gpu; mkdir -p "$OUT"
 . /mac/flags.sh
 sed 's/\*handles\[MESA_SHADER_STAGES\]/*handles[MESA_SHADER_MESH_STAGES]/' "$METAL/mali_gallium_pipeline.c" > "$OUT/mali_gallium_pipeline.c"
+python3 /mac/say_why.py "$METAL" "$OUT"
 # Apple's shader functions
 python3 - "$OUT" /w/device-test/air <<'P'
 import re, sys
@@ -19,8 +20,8 @@ Path(sys.argv[1], "air.s").write_text("\n".join(asm) + "\n")
 P
 pids=(); O=()
 one() { local o="$OUT/$(basename "${1%.*}").o"; O+=("$o"); mac-cc "${FLAGS[@]}" -c "$1" -o "$o" & pids+=($!); }
-for f in "$METAL"/mali_{gallium_{compute,ctx,formats,queue,render,submit,worker},imageblock,shader_cache}.c "$OUT/mali_gallium_pipeline.c" \
-  /w/shader-check/mali_air_nir_v9.c "$RT"/{air2nir,air_stitch,air_reflect,mfcs_zstd_stubs}.c "$METAL"/drm/malum_drm_{call,map}.c; do one "$f"; done
+for f in "$METAL"/mali_{gallium_{ctx,formats},imageblock,shader_cache}.c "$OUT"/mali_gallium_{pipeline,compute,queue,render,submit,worker}.c \
+  "$METAL/mali_air_nir.c" /src/combine_threads.c "$RT"/{air2nir,air_stitch,air_reflect,mfcs_zstd_stubs}.c "$METAL"/drm/malum_drm_{call,map}.c; do one "$f"; done
 for p in "${pids[@]}"; do wait "$p"; done; pids=()
 (FLAGS+=(-Dmalum_drm_clear_loss=panthor_clear_loss); mac-cc "${FLAGS[@]}" -c "$METAL/drm/malum_drm_sync.c" -o "$OUT/malum_drm_sync.o") & pids+=($!); O+=("$OUT/malum_drm_sync.o") # panfrost_calls.c wraps it
 one /mac/panfrost_calls.c; one /ac/gpu/macos/gpu.c

@@ -233,11 +233,14 @@ USB host mode waits, because the port cannot be a host and carry the console and
    with Malum's service for the RK3588. A test program (`macos/picture.c`) showed 663 pictures in 20 s through Apple's own
    library, without an error. The CPU copies and turns each picture. The first one took 34 ms, so 33 a second is about the
    limit until the GPU draws them. The panel link needs 16 ms.
-   `IOMobileFramebufferGetMainDisplay` finds it: that needs a `display-subsystem` node in the device tree and a display that
-   is not external. Still open: the pointer
+   `IOMobileFramebufferGetMainDisplay` finds it: that needs a `display-subsystem` node in the device tree. The display is an
+   external one for macOS, with a size in centimetres (`DisplayAttributes`): macOS never reads the size of a built-in one, takes it
+   for 0 mm, and Control Center then counts display modes in an endless loop and fills the memory.
+   The desktop has 1560 x 720 pixels, and the GPU enlarges it by 1.5 (`boot/picture.h`). Still open: the pointer
    has no layer of its own, and there is no signal from the panel for the right moment.
 5. **Keyboard and touch.** **The keyboard types into the console (2026-12-30):** the EL2 stub reads the AW9523 on i2c8
-   (`boot/keyboard.h`). The desktop needs it as a HID keyboard, through a kext. Then the GT9897 touchscreen as a pointer,
+   (`boot/keyboard.h`). **It types on the desktop, too:** while the desktop is on the panel, the kext asks the stub for the keys that
+   are down (`KEYS_CALL`) and is a HID keyboard (`kext/keys.hpp`, `kext/astro_hid.cpp`). Alt is Command and Fn+Alt is Option. Then the GT9897 touchscreen as a pointer,
    once there is something to point at.
 6. **More cores.** The four A55s, then the A76s. The cores are numbered in Aff1, which Malum notes Apple's GIC driver does
    not expect. macOS also expects matching cores in a virtual machine, and the two types have different instruction caches.
@@ -260,6 +263,10 @@ Nothing is written to the Astro's own storage.
    `boot/stage2.sh` starts it, without a RAM disk.
 
 The disk is Malum's network disk driver as it is, on our own Ethernet rings (`kext/astro_net.cpp`).
+
+**Pictures that failed.** For the first hours every picture with Core Animation's glass in it failed, macOS drew the whole screen again and
+again, and nothing said why. The glass kernel has 1024 threads in a group and the G57 has room for 512 (`docs/gpu-plan.md`). The plug-in
+now says in macOS's log why something is not drawn: `log show --predicate 'eventMessage CONTAINS "astro:gpu"'`.
 
 Still open: what macOS does when the cable is out for a moment, the clock (macOS is some minutes behind and has no time server), and
 `screencapture`, which makes no picture.

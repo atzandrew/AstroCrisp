@@ -22,6 +22,7 @@ static struct {
     uint32_t put, get;
     uint32_t on, active, errors, failed, keys, ghosts, id, tries, result;
     uint32_t repeat_row, repeat_column, repeating;
+    uint32_t macos; /* its desktop has the keyboard, not the console */
     uint64_t next, repeat_at;
 } kb;
 
@@ -202,9 +203,11 @@ static void kb_scan(uint64_t now, uint64_t hz) {
             const char key = kb_plain[r][c];
             if (!((state[c] & ~before[c]) >> r & 1u) || !key || kb_is_modifier(key)) continue;
             kb.keys++;
+            if (kb.macos) continue;
             kb_type(key);
             kb.repeating = 1, kb.repeat_row = r, kb.repeat_column = c, kb.repeat_at = now + hz / 2u;
         }
+    if (kb.macos) kb.repeating = 0;
     if (kb.repeating && now >= kb.repeat_at) {
         kb_type(kb_plain[kb.repeat_row][kb.repeat_column]);
         kb.repeat_at = now + hz / 30u;
@@ -232,6 +235,14 @@ static void kb_start(uint64_t hz) {
 static void kb_poll(uint64_t now, uint64_t hz) {
     if (!kb.on || now < kb.next || (!kb.active && !kb_line_low())) return;
     kb_scan(now, hz);
+}
+
+/* The keys that are down, for macOS's desktop: a byte for each column, a bit for each row. While it is asked, nothing goes to the console */
+static uint64_t kb_state(uint32_t desktop) {
+    uint64_t all = 0;
+    kb.macos = desktop;
+    for (uint32_t c = 0; desktop && c < KB_COLUMNS; c++) all |= (uint64_t)kb.down[c] << 8u * c;
+    return all;
 }
 
 static uint32_t kb_has_input(void) { return kb.put != kb.get; }

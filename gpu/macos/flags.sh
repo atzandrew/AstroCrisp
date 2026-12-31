@@ -1,6 +1,7 @@
 # For bash, in the container after build_mesa.sh: FLAGS for code that uses Mesa
 . /w/mac/env.sh
-METAL=/malum/drivers/experimental/mali-g610/metal; RT=/w/shader-check/malum/drivers/v3d71/air2v3d/runtime
+METAL=/w/shader-check/mali-g610/metal # a copy with our changes: ../shader-check/build.sh
+RT=/w/shader-check/malum/drivers/v3d71/air2v3d/runtime
 M=/w/mac/mesa-src; B=/w/mac/mesa-build
 INC=(-I/mac/include -I"$RT" -I"$METAL" -I"$METAL/.." -I"$METAL/drm" -I"$METAL/drm/include" -I/malum/drivers/v3d71/metal/v3d -I/malum/drivers/v3d71/metal/compositor)
 for d in include src src/compiler src/compiler/nir src/util src/panfrost src/panfrost/compiler src/panfrost/model src/panfrost/shared \
