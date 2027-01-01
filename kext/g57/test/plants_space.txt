@@ -1,0 +1,448 @@
+# Planted faults for g57_space.hpp and g57_tables.hpp, found by space_test.cpp
+
+== Overlap with living not refused
+file: g57_space.hpp
+<<<<
+if (there && there->first < first + bytes) e
+====
+if (there && there->first + 1u < first) e
+>>>>
+
+== Overlap with retiring accepted
+file: g57_space.hpp
+<<<<
+if (there && there->first < first + bytes) e
+====
+if (there && (there->state & kState) == Living && there->first < first + bytes) e
+>>>>
+
+== Retiring overlap reported as BadArgument
+file: g57_space.hpp
+<<<<
+== Living ? Error::BadArgument : Error::Busy
+====
+== Living ? Error::BadArgument : Error::BadArgument
+>>>>
+
+== Lowest place not checked
+file: g57_space.hpp
+<<<<
+first < G57_LOWEST || 
+====
+
+>>>>
+
+== End checked with overflow
+file: g57_space.hpp
+<<<<
+bytes > G57_HIGHEST - first
+====
+first + bytes > G57_HIGHEST
+>>>>
+
+== One page past the highest
+file: g57_space.hpp
+<<<<
+bytes > G57_HIGHEST - first
+====
+bytes > G57_HIGHEST + G57_PAGE - first
+>>>>
+
+== Offset + bytes past the range
+file: g57_space.hpp
+<<<<
+bytes > r.bytes - offset
+====
+offset + bytes > r.bytes + G57_PAGE
+>>>>
+
+== Due ignores after
+file: g57_space.hpp
+<<<<
+r->after > done_to || 
+====
+
+>>>>
+
+== Due off by one
+file: g57_space.hpp
+<<<<
+r->after > done_to
+====
+r->after > done_to + 1u
+>>>>
+
+== Kept range still taken out
+file: g57_space.hpp
+<<<<
+const bool kept = (r->state & kState) == Living;
+====
+const bool kept = false;
+>>>>
+
+== Keep after due
+file: g57_space.hpp
+<<<<
+const bool good = (r.state & kState) == Retiring;
+====
+const bool good = (r.state & kState) >= Retiring;
+>>>>
+
+== Kept one listed twice
+file: g57_space.hpp
+<<<<
+if (r.state & kListed) return;
+====
+
+>>>>
+
+== Cancel frees pages that the GPU may know
+file: g57_space.hpp
+<<<<
+const bool gone = !(r.state & (kSeen | kListed));
+====
+const bool gone = true;
+>>>>
+
+== Cancel forgets that it is listed
+file: g57_space.hpp
+<<<<
+(kSeen | kListed)
+====
+kSeen
+>>>>
+
+== Enter into one that was taken out
+file: g57_space.hpp
+<<<<
+if (state != Living && state != Retiring) e = Error::Closed;
+====
+if (state == Free) e = Error::Closed;
+>>>>
+
+== Heap closed as soon as it is freed
+file: g57_space.hpp
+<<<<
+if (state != Living && state != Retiring)
+====
+if (state != Living)
+>>>>
+
+== Heap_at finds one that was taken out
+file: g57_space.hpp
+<<<<
+ && (r->state & kState) != Leaving;
+====
+;
+>>>>
+
+== Two batches at once
+file: g57_space.hpp
+<<<<
+if (out_) {
+====
+if (false) {
+>>>>
+
+== Due has no end of a batch
+file: g57_space.hpp
+<<<<
+n < kBatch && retired_
+====
+retired_
+>>>>
+
+== Lock never given away in due
+file: g57_space.hpp
+<<<<
+if (++held % kHold == 0u)
+====
+if (false && ++held)
+>>>>
+
+== Lock never given away in forgotten
+file: g57_space.hpp
+<<<<
+n < kHold && list; ++n
+====
+list; ++n
+>>>>
+
+== Added() does not hear of it
+file: g57_space.hpp
+<<<<
+tell(va, va + bytes);
+====
+if (!few) tell(va, va + bytes);
+>>>>
+
+== Added() loses what was there
+file: g57_space.hpp
+<<<<
+then = now ? (x < a ? x : a) | (y > b ? y : b) << 32 : a | b << 32;
+====
+(void)x, (void)y, then = a | b << 32;
+>>>>
+
+== Memory got with the lock held
+file: g57_space.hpp
+<<<<
+            os_->unlock(lock);
+            for (uint32_t level
+====
+            for (uint32_t level
+>>>>
+
+== Failure keeps the pages
+file: g57_space.hpp
+<<<<
+            Tables<Os>::give_back(*os_, more);
+
+====
+
+>>>>
+
+== Need not looked at again (loop runs once)
+file: g57_space.hpp
+<<<<
+if (e != Error::Ok) break;
+        }
+====
+break;
+        }
+>>>>
+
+== Due takes a range that is still written
+file: g57_space.hpp
+<<<<
+ || r->state >= kWriter)
+====
+)
+>>>>
+
+== Finisher not called after writing
+file: g57_space.hpp
+<<<<
+if (late) os_->wake_finisher();
+====
+(void)late;
+>>>>
+
+== Out_ given up too early
+file: g57_space.hpp
+<<<<
+out_ = more;
+====
+out_ = false;
+>>>>
+
+== Entries entered without the claim bit
+file: g57_space.hpp
+<<<<
+tables_.claim(va, count);
+
+====
+tables_.claim(va, 1u);
+
+>>>>
+
+== Tree not balanced
+file: g57_space.hpp
+<<<<
+if ((side ? b - a : a - b) > 1u)
+====
+if ((side ? b - a : a - b) > 2u)
+>>>>
+
+== Tree: one turn in place of two
+file: g57_space.hpp
+<<<<
+if (height(c->child[!side]) > height(c->child[side])) (void)rotate(c, !side);
+====
+
+>>>>
+
+== Tree: lost child in erase
+file: g57_space.hpp
+<<<<
+replace(next->parent, next, next->child[1]);
+====
+replace(next->parent, next, nullptr);
+>>>>
+
+== Tables free before the GPU forgot
+file: g57_space.hpp
+<<<<
+        out_ = list != nullptr;
+        written();
+====
+        while (tables_.reuse(~0u)) {}
+        out_ = list != nullptr;
+        written();
+>>>>
+
+== Old tables not zeroed
+file: g57_space.hpp
+<<<<
+        tables_.clean_old();
+
+====
+
+>>>>
+
+== New tables not zeroed
+file: g57_tables.hpp
+<<<<
+                clear(t);
+                t.next
+====
+                t.next
+>>>>
+
+== Code writable
+file: g57_tables.hpp
+<<<<
+(access == Access::Write ? 0u : 1u << 7)
+====
+(access == Access::Read ? 1u << 7 : 0u)
+>>>>
+
+== Data executable
+file: g57_tables.hpp
+<<<<
+(access == Access::Execute ? 0u : 1ull << 54)
+====
+(access != Access::Read ? 0u : 1ull << 54)
+>>>>
+
+== Only 4 KB of a page
+file: g57_tables.hpp
+<<<<
+(*pages + i * 4096u) | flags
+====
+*pages | flags
+>>>>
+
+== Pages above what the GPU reaches
+file: g57_tables.hpp
+<<<<
+ && pa < limit_; }
+====
+; }
+>>>>
+
+== Page entered twice
+file: g57_tables.hpp
+<<<<
+good = good && !(t->here[0] & bits(0u, from, to)) && !(t->here[1] & bits(1u, from, to));
+====
+(void)t;
+>>>>
+
+== Need: border of an upper table forgotten
+file: g57_tables.hpp
+<<<<
+if (begin || !(at & ((1ull << s) - 1u))) ++need
+====
+if (begin) ++need
+>>>>
+
+== Table taken out with neighbours in it
+file: g57_tables.hpp
+<<<<
+if (t->here[0] | t->here[1]) {
+====
+if (t->here[0]) {
+>>>>
+
+== Empty upper tables stay
+file: g57_tables.hpp
+<<<<
+t != root_ && (last || !t->children)
+====
+t != root_ && last
+>>>>
+
+== Upper table taken out with children
+file: g57_tables.hpp
+<<<<
+(last || !t->children)
+====
+(last || t->children < 2u)
+>>>>
+
+== Empty tables never used again
+file: g57_tables.hpp
+<<<<
+t->next = s.free, s.free = t, ++s.count;
+        }
+        return old_
+====
+(void)s;
+        }
+        return old_
+>>>>
+
+== Entries not taken out
+file: g57_tables.hpp
+<<<<
+* 4u + i, 0u);
+            return to;
+====
+* 4u + i, 0u * i), i += 4u;
+            return to;
+>>>>
+
+== Remove goes too far
+file: g57_tables.hpp
+<<<<
+to = next < end ? next : end;
+        if (!t)
+====
+to = next;
+        (void)end; if (!t)
+>>>>
+
+== Table page changed on its way back
+file: g57_tables.hpp
+<<<<
+os.release_table_page(p->memory);
+====
+{ TablePage m = p->memory; m.backing = nullptr; os.release_table_page(m); }
+>>>>
+
+== Init leaks on a bad page
+file: g57_tables.hpp
+<<<<
+            give_back(os, first);
+            return false;
+====
+            return false;
+>>>>
+
+== A range retired without the lock
+file: g57_space.hpp
+test: space threads
+<<<<
+        os_->lock(lock);
+        retire_locked(r, after);
+        os_->unlock(lock);
+====
+        retire_locked(r, after);
+>>>>
+
+== The GPU thread looks for a heap without the lock
+file: g57_space.hpp
+test: space threads
+says: data race
+<<<<
+        os_->lock(lock);
+        Range *const r = behind(address);
+        const bool found = r && r->first <= address && r->heap && (r->state & kState) != Leaving;
+        if (found) heap = r, piece = uint32_t((address - r->first) / kPiece), there = tables_.full(address);
+        os_->unlock(lock);
+====
+        Range *const r = behind(address);
+        const bool found = r && r->first <= address && r->heap && (r->state & kState) != Leaving;
+        if (found) heap = r, piece = uint32_t((address - r->first) / kPiece), there = tables_.full(address);
+>>>>

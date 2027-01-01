@@ -61,7 +61,7 @@ static struct mali_pipeline *pipeline(const char *test, const struct mali_pass *
     struct mali_pipeline *made = calloc(1, sizeof(*made));
     char err[1024] = "";
     if (!mali_compile_pair(&v, s->fragment ? &f : NULL, fixed, 0, &code_of[0], &code_of[1], err, sizeof(err))) return wrong(test, err), NULL;
-    NEED(mali_pipeline_make(made, &(struct mali_pipeline_info){.vertex = &code_of[0], .fragment = &code_of[1], .fixed = fixed}, &code, &pool));
+    NEED(mali_pipeline_make(made, &(struct mali_pipeline_info){.vertex = &code_of[0], .fragment = &code_of[1], .fixed = fixed}, &code, &descriptors));
     return made;
 }
 static uint32_t *words_new(void) {
@@ -316,7 +316,7 @@ static void attributes(void) {
         .attribute = {{PIPE_FORMAT_R32G32B32A32_FLOAT, 0, 1}, {PIPE_FORMAT_R32G32_FLOAT, 16, 1}, {PIPE_FORMAT_R32G32_FLOAT, 0, 4}, [4] = {PIPE_FORMAT_R8G8B8A8_UNORM, 0, 2}}};
     struct mali_pipeline pipe;
     if (!mali_compile_pair(&v, &f, &fixed, 1 << 1 | 1 << 2 | 1 << 4, &made[0], &made[1], err, sizeof(err))) { wrong("attributes", err); return; }
-    NEED(mali_pipeline_make(&pipe, &info, &code, &pool));
+    NEED(mali_pipeline_make(&pipe, &info, &code, &descriptors));
     float corners[6][6] = {{0}};
     for (int k = 0; k < 6; k++) {
         const int c = k % 3;

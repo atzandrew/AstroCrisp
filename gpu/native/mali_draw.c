@@ -98,7 +98,7 @@ bool mali_pipeline_make(struct mali_pipeline *p, const struct mali_pipeline_info
 
 static uint64_t blending(struct mali_chain *c, const struct mali_pipeline *p, const float constant[4]) {
     if (!p->constant) return p->blend;
-    const struct mali_ptr at = mali_take(c->pool, sizeof(p->blend_word), pan_alignment(BLEND));
+    const struct mali_ptr at = mali_take(c->descriptors, sizeof(p->blend_word), pan_alignment(BLEND));
     if (!at.gpu) return 0;
     uint32_t word[8][4];
     memcpy(word, p->blend_word, sizeof(word));
@@ -121,7 +121,7 @@ static uint64_t depth_test(struct mali_chain *c, struct mali_pass *pass, const s
     key.bias[0] = d->bias, key.bias[1] = d->bias_slope, key.bias[2] = d->bias_clamp;
     key.source = (f ? pan_depth_source(f) : MALI_DEPTH_SOURCE_FIXED_FUNCTION) | (f && f->fs.writes_stencil) << 4;
     if (pass->last.depth && !memcmp(&key, &pass->last.key, sizeof(key))) return pass->last.depth;
-    const struct mali_ptr at = MALI_TAKE(c->pool, DEPTH_STENCIL);
+    const struct mali_ptr at = MALI_TAKE(c->descriptors, DEPTH_STENCIL);
     if (!at.gpu) return 0;
     struct mali_depth_stencil_packed packed;
     pan_pack(&packed, DEPTH_STENCIL, s) {
@@ -148,7 +148,7 @@ static uint64_t depth_test(struct mali_chain *c, struct mali_pass *pass, const s
 static uint64_t fetch(struct mali_chain *c, const struct mali_pipeline *p, const struct mali_draw *d) {
     struct { struct mali_resource_packed table[4]; struct mali_buffer_packed buffer[16]; } all;
     const unsigned size = sizeof(all.table) + p->buffers * sizeof(all.buffer[0]);
-    const struct mali_ptr at = mali_take(c->pool, size, pan_alignment(RESOURCE));
+    const struct mali_ptr at = mali_take(c->descriptors, size, pan_alignment(RESOURCE));
     if (!at.gpu) return 0;
     memset(all.table, 0, sizeof(all.table));
     memcpy(all.table, d->tables->entry, sizeof(d->tables->entry));
@@ -259,5 +259,5 @@ unsigned mali_draw(struct mali_chain *c, struct mali_pass *p, const struct mali_
 #undef SECTION
     memcpy(job.cpu, &packed, sizeof(packed));
     p->drawn = true;
-    return mali_add(c, job, MALI_JOB_TYPE_MALLOC_VERTEX, d->after);
+    return mali_add(c, job, MALI_JOB_TYPE_MALLOC_VERTEX, d->after, false);
 }

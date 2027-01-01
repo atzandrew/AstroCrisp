@@ -9,7 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "panfrost.h"
+#include "kernel.h"
 
 #include "compiler/glsl_types.h"
 #include "compiler/shader_enums.h"
@@ -20,11 +20,11 @@
 
 enum { TEXTURES = 4096, SAMPLERS = 64 };
 static struct mali_gpu gpu;
-static unsigned plain_flags = 0, code_flags = MEMORY_CODE, local_flags = MEMORY_GPU_ONLY;
-static struct mali_pool pool = {gpu_block, &plain_flags}, code = {gpu_block, &code_flags}, local = {gpu_block, &local_flags};
-static struct mali_frame_shaders frame = {PTHREAD_MUTEX_INITIALIZER, &code, &pool};
+static unsigned plain_flags = 0, code_flags = MEMORY_CODE, local_flags = MEMORY_GPU_ONLY, read_flags = MEMORY_READ;
+static struct mali_pool pool = {gpu_block, &plain_flags}, code = {gpu_block, &code_flags}, local = {gpu_block, &local_flags}, descriptors = {gpu_block, &read_flags};
+static struct mali_frame_shaders frame = {PTHREAD_MUTEX_INITIALIZER, &code, &descriptors};
 static struct mali_tables tables;
-static struct memory heap;
+static struct mali_heap heap;
 static bool dry; /* no GPU: the jobs are only checked */
 static int bad;
 
@@ -35,8 +35,8 @@ static void need(bool there, int line) { if (!there) DIE("no memory, line %d", l
 static void screen_open(void) {
     dry = getenv("NO_GPU") != NULL;
     if (!gpu_open(&gpu)) DIE("no GPU");
-    NEED(mali_tables_make(&tables, &pool, gpu_memory(32 * TEXTURES, 0).at, TEXTURES, gpu_memory(32 * SAMPLERS, 0).at, SAMPLERS));
-    NEED((heap = gpu_memory(64 << 20, MEMORY_GROWS)).at.gpu);
+    NEED(mali_tables_make(&tables, &descriptors, gpu_memory(32 * TEXTURES, MEMORY_READ).at, TEXTURES, gpu_memory(32 * SAMPLERS, MEMORY_READ).at, SAMPLERS));
+    NEED((heap = gpu_heap(64 << 20)).gpu);
 }
 
 static struct mali_source source(const char *folder, const char *name) {
@@ -58,7 +58,7 @@ static uint32_t next_entry = MALI_EMPTY_TEXTURES;
 static struct picture picture_make(enum pipe_format format, unsigned w, unsigned h, unsigned samples, bool tiled) {
     struct picture p = {.texture = {.format = format, .dimension = MALI_TEXTURE_DIMENSION_2D, .tiled = tiled, .width = w, .height = h, .depth = 1, .layers = 1, .levels = 1, .samples = samples}};
     NEED((p.memory = gpu_memory(mali_texture_layout(&p.texture, p.level), 0)).at.gpu);
-    NEED(p.handle = mali_texture_describe(&tables, &pool, &p.texture, p.memory.at.gpu, next_entry));
+    NEED(p.handle = mali_texture_describe(&tables, &descriptors, &p.texture, p.memory.at.gpu, next_entry));
     return next_entry += 2, p;
 }
 /* One sample of all pixels, to or from rows without gaps */
@@ -74,25 +74,15 @@ static struct mali_target target_of(const struct picture *p) { return (struct ma
 static struct mali_chain chain;
 static struct mali_pass pass;
 static void pass_start(const struct mali_pass *p) {
-    chain = (struct mali_chain){.gpu = &gpu, .pool = &pool, .local = &local, .frame = &frame};
-    pass = *p, pass.heap = heap.at.gpu, pass.heap_size = heap.size;
+    chain = (struct mali_chain){.gpu = &gpu, .pool = &pool, .descriptors = &descriptors, .local = &local, .frame = &frame};
+    pass = *p, pass.heap = heap;
     NEED(mali_pass_begin(&chain, &pass));
 }
 /* NULL if it went well. Without a GPU that only says that the jobs look right */
 static const char *pass_run(void) {
-    const uint64_t pixels = mali_pass_end(&chain, &pass);
-    NEED(pixels);
-    for (int i = 0; i < 2; i++) {
-        const uint64_t at = i ? pixels : chain.first;
-        if (!at) continue;
-        static char text[200];
-        const bool ended = gpu_run(at, i, 5000);
-        const char *fault = dry ? NULL : gpu_fault(at);
-        if (ended && !fault) continue;
-        snprintf(text, sizeof(text), "the %s: %s", i ? "pixels" : "draws", fault ? fault : "did not end");
-        return text;
-    }
-    return NULL;
+    struct mali_work work;
+    NEED(mali_pass_end(&chain, &pass, &work));
+    return gpu_run(&work, 5000);
 }
 static struct mali_ptr copied(const void *data, unsigned size) {
     const struct mali_ptr at = mali_take(&pool, size, 64);

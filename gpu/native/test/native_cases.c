@@ -12,7 +12,7 @@
 #define blob test_blob /* Mesa has one, too */
 #include "case.h"
 #undef blob
-#include "panfrost.h"
+#include "kernel.h"
 
 #include "compiler/glsl_types.h"
 #include "genxml/gen_macros.h"
@@ -43,8 +43,8 @@ static int run(const struct test_case *t, const char *folder) {
     static uint32_t words[MALI_WORDS + 1];
     static struct mf_air_constants constants;
     static struct mali_function f;
-    static unsigned plain = 0, code_flags = MEMORY_CODE, local_flags = MEMORY_GPU_ONLY;
-    struct mali_pool pool = {gpu_block, &plain}, code = {gpu_block, &code_flags}, local = {gpu_block, &local_flags};
+    static unsigned plain = 0, code_flags = MEMORY_CODE, local_flags = MEMORY_GPU_ONLY, read_flags = MEMORY_READ;
+    struct mali_pool pool = {gpu_block, &plain}, code = {gpu_block, &code_flags}, local = {gpu_block, &local_flags}, descriptors = {gpu_block, &read_flags};
     struct mali_gpu gpu;
     char err[1024] = "", name[256], function[256], path[600];
     snprintf(name, sizeof(name), "%.*s", (int)t->name.size, t->name.data), snprintf(function, sizeof(function), "%.*s", (int)t->function.size, t->function.data);
@@ -74,11 +74,11 @@ static int run(const struct test_case *t, const char *folder) {
         static const enum pipe_format floats[] = {PIPE_FORMAT_R32_FLOAT, PIPE_FORMAT_R32G32_FLOAT, PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT};
         if (t->arg[i].kind == ARG_ATTRIBUTE) info.attribute[t->arg[i].a] = (struct mali_attribute){floats[t->arg[i].components - 1], *(const uint32_t *)t->arg[i].data.data, ATTRIBUTES};
     }
-    if (t->stage ? !mali_pipeline_make(&pipeline, &info, &code, &pool)
-                 : !mali_program_make(&program, &f, &code, &pool)) FAIL("no memory");
+    if (t->stage ? !mali_pipeline_make(&pipeline, &info, &code, &descriptors)
+                 : !mali_program_make(&program, &f, &code, &descriptors)) FAIL("no memory");
 
     struct mali_tables tables;
-    if (!mali_tables_make(&tables, &pool, gpu_memory(32 * TEXTURES, 0).at, TEXTURES, gpu_memory(32 * SAMPLERS, 0).at, SAMPLERS)) FAIL("no memory");
+    if (!mali_tables_make(&tables, &descriptors, gpu_memory(32 * TEXTURES, MEMORY_READ).at, TEXTURES, gpu_memory(32 * SAMPLERS, MEMORY_READ).at, SAMPLERS)) FAIL("no memory");
     const uint64_t nothing = MALI_NULL_ADDRESS;
     for (unsigned i = 0; i < 31; i++) memcpy(&words[MALI_WORD_BUFFER + 2 * i], &nothing, 8);
     struct memory buffer[MAX_ITEMS], pixels[MAX_ITEMS];
@@ -102,7 +102,7 @@ static int run(const struct test_case *t, const char *folder) {
         const uint64_t size = mali_texture_layout(x, level);
         if (!size) FAIL("a texture of %u x %u x %u, kind %u, has no layout", x->width, x->height, layers, t->texture[i].kind);
         pixels[i] = gpu_memory(size, 0), place[i] = level[0];
-        if (!pixels[i].at.gpu || !(handle[i] = mali_texture_describe(&tables, &pool, x, pixels[i].at.gpu, next))) FAIL("no memory");
+        if (!pixels[i].at.gpu || !(handle[i] = mali_texture_describe(&tables, &descriptors, x, pixels[i].at.gpu, next))) FAIL("no memory");
         copy(x, &place[i], pixels[i].at.cpu, (uint8_t *)t->texture[i].data.data, true);
         next += 2;
         if (t->texture[i].slot < 128) words[MALI_WORD_TEXTURE + t->texture[i].slot] = handle[i];
@@ -126,8 +126,8 @@ static int run(const struct test_case *t, const char *folder) {
     mali_words_grid(words, t->groups, t->threads, t->grid[0] ? t->grid : NULL);
     for (int i = 0; i < 2; i++) words[MALI_WORD_PARAMETER + MF_AIR_IB_PARAM_OFF / 4 + i] = t->imageblock[i];
 
-    struct mali_frame_shaders frame = {PTHREAD_MUTEX_INITIALIZER, &code, &pool};
-    struct mali_chain chain = {.gpu = &gpu, .pool = &pool, .local = &local, .frame = &frame};
+    struct mali_frame_shaders frame = {PTHREAD_MUTEX_INITIALIZER, &code, &descriptors};
+    struct mali_chain chain = {.gpu = &gpu, .pool = &pool, .descriptors = &descriptors, .local = &local, .frame = &frame};
     const uint32_t stack = MAX2(f.info.tls_size, vertex.info.tls_size);
     if (stack) {
         chain.stacks.bytes = stack;
@@ -148,10 +148,10 @@ static int run(const struct test_case *t, const char *folder) {
             copy(&to->texture, &level[0], target[i].at.cpu, (uint8_t *)t->target[i].data.data, true);
             to->pixels = target[i].at.gpu, to->load = to->store = true, pass.targets = MAX2(pass.targets, n + 1);
         }
-        const struct memory heap = gpu_memory(8 << 20, MEMORY_GROWS);
+        const struct mali_heap heap = gpu_heap(8 << 20);
         const struct mali_ptr vertices = mali_take(&pool, t->vertices.size + 16, 64);
-        if (!heap.at.gpu || !vertices.gpu) FAIL("no memory");
-        pass.heap = heap.at.gpu, pass.heap_size = heap.size;
+        if (!heap.gpu || !vertices.gpu) FAIL("no memory");
+        pass.heap = heap;
         memcpy(vertices.cpu, t->vertices.data, t->vertices.size);
         static uint32_t other[MALI_WORDS + 1]; /* of our own function */
         memcpy(&(points ? words : other)[MALI_WORD_BUFFER + 2 * (points ? ATTRIBUTES : 0)], &vertices.gpu, 8);
@@ -164,16 +164,11 @@ static int run(const struct test_case *t, const char *folder) {
         memcpy(d.groups, t->groups, 12);
         job = mali_dispatch(&chain, &d);
     }
-    const uint64_t shade = t->stage ? mali_pass_end(&chain, &pass) : 0;
-    if (!job || (t->stage && !shade)) FAIL("no memory for the job");
+    struct mali_work work = {.first = job == MALI_NOTHING ? 0 : chain.first};
+    if (!job || (t->stage && !mali_pass_end(&chain, &pass, &work))) FAIL("no memory for the job");
     clock_gettime(CLOCK_MONOTONIC, &b);
-    const uint64_t first[2] = {job == MALI_NOTHING ? 0 : chain.first, shade};
-    for (int i = 0; i < 2; i++) {
-        if (!first[i]) continue;
-        const bool ended = gpu_run(first[i], i, 20000);
-        const char *fault = getenv("NO_GPU") ? NULL : gpu_fault(first[i]);
-        if (!ended || fault) FAIL("%s%s", ended ? "" : "did not end; ", fault ? fault : "");
-    }
+    const char *fault = gpu_run(&work, 20000);
+    if (fault) FAIL("%s", fault);
     clock_gettime(CLOCK_MONOTONIC, &z);
 
     snprintf(path, sizeof(path), "%s/%s.got", folder, name);

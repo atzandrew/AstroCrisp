@@ -4,6 +4,7 @@ build script and an unchanged checkout; only the list of files is ours. Needs cl
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -19,7 +20,7 @@ import wifi_parts  # noqa: E402
 
 WORK, BUILD = pack.MALUM / "build/work", Path(os.environ.get("KEXT_BUILD", HERE.parent / "build/kext"))
 SOURCES = ("astro_entry.cpp", "astro_panic.cpp", "astro_net.cpp", "astro_usb.cpp", "astro_display.cpp", "astro_panel.cpp", "astro_backlight.cpp", "astro_gpu.cpp", "astro_gpu_power.cpp", "astro_jobs.cpp", "astro_heap.cpp", "astro_keyboard.cpp", "astro_touch.cpp", "astro_hid.cpp", "astro_ufs.cpp", "astro_sound.cpp", "astro_thermal.cpp", "astro_smc.cpp", "astro_pwrap.cpp", "astro_rtc.cpp", "astro_watchdog.cpp", "astro_pmu.cpp", "astro_eint.cpp", "astro_side.cpp", "astro_i2c.cpp", "astro_battery.cpp", "netdisk.cpp", "boot_device_rk3588.cpp", "nvram_controller.cpp", "nvram_persist.cpp", "nvram_store.cpp", "astro_service.cpp", "astro_vm.cpp", "g610_interrupts.cpp",
-           "rk3588_mali_sync.cpp", "astro_framebuffer.cpp", "astro_frames.cpp", "rk3588_eth_registry.cpp", "osmetaclass_lock.cpp", "kext_runtime.cpp") + wifi_parts.SOURCES
+           "rk3588_mali_sync.cpp", "astro_framebuffer.cpp", "astro_frames.cpp", "rk3588_eth_registry.cpp", "osmetaclass_lock.cpp", "kext_runtime.cpp", "g57_driver.cpp", "g57_service.cpp", "g57_memory.cpp") + wifi_parts.SOURCES
 
 # macOS's class for a battery, for astro_battery.cpp
 POWER_SOURCE = {name: f"__ZN15IOPMPowerSource{rest}" for name, rest in (
@@ -218,6 +219,42 @@ SERVICE = {
 }
 
 
+# The new driver for the GPU, in kext/g57: what it calls in macOS beside Malum's list
+G57 = {"NEW_MEMORY": "__ZN24IOBufferMemoryDescriptor17inTaskWithOptionsEP4taskjmm", "SET_OWNER": "__ZN18IOMemoryDescriptor12setOwnershipEP4taskij",
+       "SET_PURGEABLE": "__ZN18IOMemoryDescriptor12setPurgeableEjPj", "MAP_INTO": "__ZN18IOMemoryDescriptor19createMappingInTaskEP4taskyjyy",
+       "UNMAP": "__ZN11IOMemoryMap5unmapEv", "PHYSICAL_TO_VIRTUAL": "_ml_static_ptovirt", "TASK_REFERENCE": "_task_reference",
+       "TASK_DEALLOCATE": "_task_deallocate", "TASK_HAS_ENTITLEMENT": "_IOTaskHasEntitlement", "SURFACE_ROOT": "_gIOSurfaceRoot",
+       "SURFACE_USE": "__ZN9IOSurface19increment_use_countEv", "SURFACE_UNUSE": "__ZN9IOSurface19decrement_use_countEv",
+       "NEW_FENCE": "__ZN9IOSurface11createFenceEPP7IOFencejjPFvPvS3_PS_iES3_S3_j", "END_FENCE": "__ZN7IOFence8completeEi",
+       "NEW_ACCELERATOR": "__ZN13IOSurfaceRoot27generateUniqueAcceleratorIDEPv"}
+
+
+def g57_addresses(symbols: dict[str, int]) -> str:
+    """Its own header, so that the old drivers' files are built from what they were built from. Also macOS's RAM: nothing else may get to the GPU"""
+    lines = [f"#define G57_{name} {symbols[mangled]:#x}ULL" for name, mangled in G57.items()]
+    lines.append("#define G57_RAM " + ", ".join(f"{{{first:#x}ULL, {end:#x}ULL}}" for first, end in (*pack.PIECES, (pack.MAIN_PA, pack.PANIC_PA))))
+    return "/* made by build.py */\n#pragma once\n" + "\n".join(lines) + "\n"
+
+
+def check_g57(folders: tuple[Path, ...]) -> None:
+    """The new driver has nothing of the old one and nothing for other GPUs, also not by way of another header"""
+    old = re.compile(r"(g610_|rk3588_|malum_mali|gpu_jobs|gpu_hw|gpu_tables|gpu_heap|gpu_look|astro_gpu\.|astro_jobs|astro_heap|astro_service|astro_vm)")
+    todo = [(f, f.name) for f in sorted((HERE / "g57").glob("*.[ch]pp")) + sorted((HERE / "g57").glob("*.h"))]
+    seen = set()
+    while todo:
+        file, way = todo.pop()
+        if file in seen:
+            continue
+        seen.add(file)
+        for name in re.findall(r'^\s*#\s*include\s*"([^"]+)"', file.read_text(), re.M):
+            if old.search(name):
+                raise SystemExit(f"build.py: kext/g57 must not have {name}: {way}")
+            found = next((p for d in (file.parent, *folders) if (p := (d / name).resolve()).is_file()), None)
+            if not found:
+                raise SystemExit(f"build.py: {name} is not there: {way}")
+            todo.append((found, f"{way} -> {name}"))
+
+
 def copy_service() -> None:
     for name, (to, changes) in (SERVICE | wifi_parts.FILES).items():
         text = (pack.MALUM / "drivers/experimental/rk3588" / name).read_text()
@@ -257,8 +294,10 @@ def main() -> None:
     lines += [f"#define ASTRO_SMC_SLOT_{name} {slots.index(symbols[mangled])}u" for name, mangled in SMC_SLOTS.items()]
     lines.append(f"#define ASTRO_SMC_FAMILY_SLOTS {len(slots)}u")
     (BUILD / "astro_addresses.h").write_text("/* made by build.py */\n#pragma once\n" + "\n".join(lines) + "\n")
+    (BUILD / "g57_addresses.h").write_text(g57_addresses(symbols))
     board = board_file.Board(folder=HERE, name="Astro Slide 5G", sources=SOURCES, far_bss=("astro_jobs.cpp", "astro_usb.cpp"),
-                             folders=(BUILD, pack.MALUM / "core/kext", pack.MALUM / "drivers/experimental/rk3588", pack.MALUM / "drivers/experimental/mali-g610", HERE, pack.MALUM / "drivers/bcm2712"))
+                             folders=(BUILD, pack.MALUM / "core/kext", pack.MALUM / "drivers/experimental/rk3588", pack.MALUM / "drivers/experimental/mali-g610", HERE, pack.MALUM / "drivers/bcm2712", HERE / "g57"))
+    check_g57(board.folders)
     board_file.find = lambda name, experimental=False: board
     sys.argv = [sys.argv[0], "--kc-ref", str(WORK / "vma2_arm64.img"), "--kc-in", str(WORK / "vma2_arm64_e.img"),
                 "--kc-out", str(BUILD / "vma2_astro.img"), "--build-dir", str(BUILD)]

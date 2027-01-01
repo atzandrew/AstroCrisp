@@ -1,6 +1,6 @@
 # A native GPU driver: design
 
-**Status: agreed in outline, 2026-12-31. Of the steps below only step 0 is written; it runs on the Astro, with the desktop.** What runs today is described in [gpu-plan.md](gpu-plan.md) and
+**Status: agreed in outline, 2026-12-31. Steps 0 to 3 are done; the kernel driver is in [kext/g57](../kext/g57).** What runs today is described in [gpu-plan.md](gpu-plan.md) and
 [gpu/metal](../gpu/metal/README.md).
 
 This is the second version. Five studies of the G57 went into it (kernel side, command building, bindings, compiler, memory). They read Mesa, Linux, Arm's
@@ -73,11 +73,11 @@ decided and removed: one left set would put wrong code into the cache.
 | Group | Calls |
 |---|---|
 | Device | `get_info`: registers that describe the GPU, limits, version of the interface |
-| Memory | `create`, `import_surface`, `free`, `map`, `unmap`, `sync` (CPU caches), `set_purgeable` |
-| Queues | `create` with a priority, `destroy` |
+| Memory | `create`, `create` from an IOSurface, `free`, `purge`, and a tiler heap as an object of its own. Memory keeps its address until it is freed, and the CPU's caches are part of a submission |
+| Queues | `create` with a priority |
 | Work | `submit`, `wait` |
-| Timelines | `create`, `share`, `open`, `signal` |
-| Display | `wait_swap`, `begin_picture`, `end_picture`, only for the window server |
+| Timelines | `create`, `signal`; to share them between programs comes with step 4 |
+| Display | `wait_swap`, `begin_picture`, `end_picture`, only for the window server. Not before step 5 |
 | Measuring | `counters`: the GPU's own counters, only for root, since they show what other programs do |
 
 The plug-in chooses the GPU addresses, as with PanVK. How memory is mapped for the GPU:
@@ -102,13 +102,14 @@ and for the whole submission:
 - two lists of memory ranges for the CPU's caches: what the GPU reads, and what it writes.
 
 `submit` checks it, puts it into the queue and returns. A **timeline** is a number that only grows. Its value lies in a page that the program can read,
-so a finished job costs no call. Who has to sleep uses `wait`, and Metal's completion handlers are called by an IOKit message to a port. Timelines carry
+so a finished job costs no call. Who has to sleep uses `wait`, and the plug-in has a thread that waits like that for Metal's completion handlers. Timelines carry
 `MTLEvent`, `MTLSharedEvent` and the order between queues.
 
 ### Surfaces shared between programs
 
 The kernel keeps the last writer and the readers of each IOSurface, as timeline points. A submission that reads a surface waits for its writer, also if
-that is another program. So the window server never shows half a picture, and no program has to wait on a CPU for another one.
+that is another program. The order is made when a submission's own points are reached: one that still waits for something else holds no surface back. IOSurface
+itself is told about writers as well, through its use count and its fences, for programs that lock a surface for the CPU. So the window server never shows half a picture, and no program has to wait on a CPU for another one.
 
 ### Job slots
 
@@ -117,7 +118,7 @@ Slot 0 takes fragment jobs, slot 1 vertices, tiler and compute. Slot 2 is for a 
 - **A tiler heap belongs to a pass from the start of its vertex chain to the end of its fragment job.** Two vertex chains in a row with one heap destroy the first
   one's bins. The kernel enforces that a heap is in one pass at a time.
 - Each slot has registers for the *next* chain. Filling them while one runs saves the gap between two jobs. On slot 0 that is always possible, on slot 1 only for
-  compute or a pass with another heap.
+  compute or a pass with another heap. Step 3 runs one chain at a time and has the rest ready; filling them comes with step 5, when the gain can be measured.
 - Two chains on a slot need three things: the *chain flag*, opposite for each job, so that a stop cannot hit the job after the one that was meant; reading
   `JS_STATE` after each clear, since one interrupt may stand for two jobs; and taking the next chain back when the first has failed.
 - An address space is taken from a program only when none of its jobs is on a slot or in the next registers: a use count for each space.
@@ -127,8 +128,8 @@ Slot 0 takes fragment jobs, slot 1 vertices, tiler and compute. Slot 2 is for a 
 - One scheduler thread. The job interrupt wakes it, and it starts what is ready.
 - Three priorities: the window server, normal, background. The highest goes first; a waiting job rises with time, so that none starves.
 - **Interrupting a long job.** The soft stop lets a chain be continued later. It is how Arm's own driver gives way to a higher priority on this GPU, and none of the
-  known faults of soft stop is listed for it. It can take up to four tasks of a long compute job until it stops. *To prove* (step 3): stopped and continued
-  10,000 times each in fragment, vertex and compute jobs, with the same pictures.
+  known faults of soft stop is listed for it. It can take up to four tasks of a long compute job until it stops. Stopped and continued more than
+  10,000 times each in step 3, without a wrong value; [a large vertex job is slow to stop](#results-of-step-3).
 - **Pixels beside vertices.** Slots 0 and 1 can run together, and Arm's driver allows it. *Measured* gain: 15 % in one replay, about 0 to 3 % in most programs, and
   some became slower; our traces of the desktop allow 12 to 14 % at best. It hung the GPU twice under Linux. That was two events with an unknown cause, possibly
   a lost page fault in Linux's driver and not the hardware. It needs a second heap and a second stack area for each program. The submission format has the heap's
@@ -170,7 +171,8 @@ The GPU does not see the CPU's caches. Shared buffers are cached for the CPU, so
 | The tiler's range is full | Its own error, "too much geometry in one pass" |
 | Any other page fault | The program's jobs are stopped and its address space is closed. The command buffer ends with an error, the address goes to the log. **The GPU is not restarted**, so others notice nothing |
 | A bus fault (status `0x48`) | As above, and the GPU starts again before the next job (TTRX-3076) |
-| A job that takes too long | Soft stop, then hard stop, then the GPU starts again; its queue ends with an error |
+| A heap can't grow within 100 ms | The pass ends with "no memory" |
+| A job that takes too long: 2 s while the window server waits for it, otherwise 5 s of GPU time, added up over all its turns | Soft stop, then hard stop, then the GPU starts again; the submission ends with an error |
 | An innocent job during a restart | Soft stop. What stopped is continued afterwards, since its progress is in its headers. Only a job that does not stop fails |
 | Soft reset without an answer | Hard reset |
 | Hard reset without an answer | Power off and on, then no GPU any more, said once in the log |
@@ -323,7 +325,7 @@ Each has to be passed before the next begins.
 | 0 | In today's driver: the errata bit, the hard reset, and three faults (a finished job taken for a failed one, a fault bit left behind for the next job, 1 ms of patience where Linux and Arm have about 100) | The tests of today still pass on the Astro. *State:* the GPU tests do, from a RAM disk (1,000 jobs, 15 drawings, a job that must fail), and the desktop runs on it without a GPU fault (minutes, not days) |
 | 1 | Under Debian: the new pointers and bindings, a compute job, and a rectangle with a texture from an argument buffer read by the GPU | Right to the pixel, on Linux's `panfrost`, and the questions below are answered. *State:* passed on 2026-12-31 |
 | 2 | Under Debian: the window server's shaders, then blending, depth, 4 samples, queries, 65,536 draws, a pass without draws | The 15 cases of the device test, each channel within 1 of 255. Each shader's result compared with a run on the CPU. CPU time for a draw below Gallium's. *State:* passed on 2026-12-31, [with what is left open](#results-of-step-2) |
-| 3 | Kernel driver: memory, queues, timelines, priorities, faults, errata | The model tests, then on the Astro: many programs at once, a job that never ends, a program killed in the middle of a job, 10,000 soft stops of each kind |
+| 3 | Kernel driver: memory, queues, timelines, priorities, faults, errata | The model tests, then on the Astro: many programs at once, a job that never ends, a program killed in the middle of a job, 10,000 soft stops of each kind. *State:* passed on 2026-12-31, [with what is left open](#results-of-step-3) |
 | 4 | Metal: compute, then drawing. Also what step 2 left out: weak early kill with depth writes, reordering of opaque triangles, constants in registers, and `bfloat` in shaders | All of `gpu/metal-test`, with `claims` changed to the honest answers. The two kernels of `gpu/shader-test` with `bfloat` run, and the three settings are measured with and without |
 | 5 | Programs, then the window server | Desktop, Safari and System Settings without refused passes; a moved window at least as fast as today (6.9 ms of the GPU a picture); a long run without a restart of the GPU |
 | 6 | The old plug-in, `panfrost_calls.c`, `backend.c`, `pr107/` and the changed copies of Malum's service go | Nothing refers to them |
@@ -333,13 +335,14 @@ If step 2 is not faster on the CPU than Gallium, stop and look again before goin
 
 ### How each step is tested
 
-Under Debian first, then with the RAM disk, then on the desktop. Since 2026-12-31 the Debian part has three tools that don't depend on the driver:
+What can run there is tested under Debian first. The kernel driver's core has no macOS in it and runs against a model of the GPU on a computer, with
+faults planted to see that the tests find them; after that it is tested in macOS on the Astro. Since 2026-12-31 the Debian part has three tools that don't depend on the driver:
 
 - **[Job check](../gpu/job-check/README.md):** refuses a job that can't work before the GPU gets it. With the increment of 0 back in the driver
   it refuses 107 of 204 recorded jobs by name, instead of a GPU that hangs.
 - **[Replay](../gpu/replay/README.md):** 299 different jobs of the desktop (window server, Dock, Control Center), a compute program and `metal_test`,
-  recorded in macOS. All give the same bytes under Debian, in about a minute. The new driver has to do the same; where it rounds in another
-  way, the difference has to be explained.
+  recorded in macOS. All give the same bytes under Debian, in about a minute. They are jobs of the old driver, so the new one can't replay them as
+  they are. From step 4 on its own jobs are recorded and compared with these pictures, and a difference has to be explained.
 - **Shapes** (`gpu/shader-test/shapes.c`): 1,920 grids. Each new feature gets odd and tiny sizes like that from the start.
 
 ### Results of step 2
@@ -370,6 +373,27 @@ Left open:
 
 - Constants moved into registers before the shader starts, weak early kill with depth writes, and reordering of opaque triangles are neither in nor measured. They belong to step 4.
 
+### Results of step 3
+
+On the Astro in macOS, 2026-12-31, with `astro_gpu=2` and without a desktop:
+
+- **Pictures and shaders:** the programs of step 2 give the same verdicts as under Debian: 568 checks in each of five settings (addresses below 4 GB, above 4 GB, above
+  2^40 and at the end, cached, all writable), and 1,290 results of shaders with linear and with tiled textures. None wrong.
+- **Soft stops:** 10,075 in the middle of compute jobs, 10,035 of fragment jobs and 1,276 of vertex jobs, and about 11,000 of each kind between the jobs of a chain. Each
+  thread adds to its place, so that one that ran twice would show. None did, and none was lost.
+- **Endless shaders** end after 5 s with an error for their program only. Endless vertices need a restart of the GPU, which works.
+- **Faults:** 700 of seven kinds, each with the right error, and the next job right. 400 programs killed in the middle, 10,000 connections: nothing is left.
+- **Many programs:** 12 for 60 s without an error; 5 minutes with pictures, kills, endless shaders and power off when idle at the same time. 199 times power off and on.
+
+Found out, and open:
+
+- A chain that leads to itself is not endless: the G57 refuses a job whose header says that it is done (status 0x58).
+- **A large vertex job stops slowly.** With 200,000 vertices in one job a short job of a higher priority waited up to 0.1 s; compute and fragment jobs give way in 1 to 5 ms.
+  To be looked at before the window server uses the driver (step 5).
+- **Priorities are not inherited.** Normal work that waits for the background's goes at the background's pace: 32 turns took 8 to 16 s with the GPU full, and 22 ms with both normal.
+- An endless shader that doesn't answer a soft stop holds up everybody for up to 5 s, and the window server for 2 s.
+- Not tried: the highest priority from a program (it needs the window server's right), and the sleep of the whole system.
+
 ### Questions for step 1, answered
 
 On the Astro under Debian, 2026-12-31, with [gpu/native](../gpu/native/README.md).
@@ -391,7 +415,7 @@ today's driver has results for, 504 give the same bytes, 6 differ by less than 0
 write the same number). Ten scenes of rectangles, linear and in
 tiles, are right in every pixel.
 
-Not seen yet: addresses above 4 GB, since all memory is below that under Debian. They have to be tried in macOS (step 3).
+Not seen yet: addresses above 4 GB, since all memory is below that under Debian. Step 3 has tried them in macOS.
 
 ## Found in today's driver on the way
 

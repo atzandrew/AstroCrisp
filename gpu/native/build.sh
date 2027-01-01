@@ -2,7 +2,7 @@
 # Builds build/native/g57_shader_check: ../shader-check's program with the native driver's compiler. In the same container, after
 # ../shader-check/build.sh, with this folder at /native.
 set -euo pipefail
-OUT=/w/native; OLD=/w/shader-check; mkdir -p "$OUT"
+OUT=${OUT:-/w/native}; OLD=/w/shader-check; mkdir -p "$OUT"
 rm -rf "$OUT/malum"; cp -r "$OLD/malum" "$OUT/"; METAL=$OLD/mali-g610/metal
 (cd "$OUT/malum" && GIT_CEILING_DIRECTORIES="$OUT" git apply -p0 /native/air2nir.patch)
 cp "$METAL/mali_imageblock.c" "$OUT/"; patch -s -d "$OUT" -p0 < /native/imageblock.patch

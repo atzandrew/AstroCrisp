@@ -101,7 +101,7 @@ static struct mali_pipeline *pipeline(const struct test *t, struct mali_function
     const struct mali_pipeline_info info = {.vertex = &f[0], .fragment = &f[1], .fixed = &fixed, .layout = {{.stride = 28}},
         .attribute = {{color ? PIPE_FORMAT_R32G32B32A32_FLOAT : PIPE_FORMAT_R32G32_FLOAT}, {PIPE_FORMAT_R32G32_FLOAT, 16}, {t->w ? PIPE_FORMAT_R32_FLOAT : 0, 24}}};
     struct mali_pipeline *made = malloc(sizeof(*made));
-    NEED(mali_pipeline_make(made, &info, &code, &pool));
+    NEED(mali_pipeline_make(made, &info, &code, &descriptors));
     return made;
 }
 static void matrix(int w, int h) { /* pixels, from the top left */

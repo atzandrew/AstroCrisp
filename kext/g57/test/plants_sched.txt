@@ -1,0 +1,431 @@
+# What sched_test.cpp has to find in g57_sched.hpp. Format: plants.py
+
+== A stopped chain begins again at its first job
+file: g57_sched.hpp
+<<<<
+pause(i, e.tail ? e.tail : r.head);
+====
+pause(i, i.state == ItemState::Fragment ? i.fragment : i.first);
+>>>>
+
+== Any address as the place where a stopped chain goes on
+file: g57_sched.hpp
+says: chain at
+<<<<
+e.status == status::kStopped && (!e.tail || request::chain(e.tail))
+====
+e.status == status::kStopped
+>>>>
+
+== The limit of GPU time begins anew with each turn
+file: g57_sched.hpp
+<<<<
+} else if (run_.s->gpu_us + ran(now) >= limit::kGpuTime) {
+====
+} else if (ran(now) >= limit::kGpuTime) {
+>>>>
+
+== The limit counts for each chain and not for the submission
+file: g57_sched.hpp
+<<<<
+const bool late = result || s.gpu_us >= limit::kGpuTime;
+====
+const bool late = result != 0u;
+            s.gpu_us = 0u;
+>>>>
+
+== A heap is given to two passes
+file: g57_sched.hpp
+<<<<
+ && !(i.heap && i.heap->holder)
+====
+
+>>>>
+
+== A heap is free after the first chain
+file: g57_sched.hpp
+<<<<
+                i.state = ItemState::Between;
+====
+                i.state = ItemState::Between;
+                if (i.heap) i.heap->holder = nullptr;
+>>>>
+
+== A writer doesn't wait for readers
+file: g57_sched.hpp
+<<<<
+return ((a.access | b.access) & G57_WRITES) != 0u;
+====
+return (a.access & b.access & G57_WRITES) != 0u;
+>>>>
+
+== Nobody waits at surfaces
+file: g57_sched.hpp
+<<<<
+const bool free = !s->open_waits && !s->clean_late;
+====
+const bool free = !s->clean_late;
+>>>>
+
+== It starts before its caches are clean
+file: g57_sched.hpp
+<<<<
+const bool free = !s->open_waits && !s->clean_late;
+====
+const bool free = !s->open_waits;
+>>>>
+
+== A submission is admitted before its points are reached
+file: g57_sched.hpp
+<<<<
+                if (!reached(*s)) break;
+
+====
+
+>>>>
+
+== No start after status 0x48
+file: g57_sched.hpp
+says: TTRX-3076
+<<<<
+broken_ = true, ++count_.bus_faults;
+====
+++count_.bus_faults;
+>>>>
+
+== A closed address space is used again as if it were open
+file: g57_sched.hpp
+<<<<
+        if (r.closed && c.place) place_[c.place] = nullptr, c.place = 0u;
+
+====
+
+>>>>
+
+== Pages go back without a flush
+file: g57_sched.hpp
+<<<<
+f.done = !f.connection->place;
+====
+f.done = true;
+>>>>
+
+== Memory goes back when the last submission ends and not the oldest
+file: g57_sched.hpp
+<<<<
+c.done_to = c.serials ? c.serials->serial - 1u : c.accepted;
+====
+c.done_to = c.accepted;
+>>>>
+
+== Results are given out before the caches are right
+file: g57_sched.hpp
+<<<<
+const bool all = caches(*s, over ? 2u * s->ranges : s->ranges, kPiece);
+====
+const bool all = over || caches(*s, s->ranges, kPiece);
+>>>>
+
+== The CPU's caches are emptied though the GPU never began
+file: g57_sched.hpp
+<<<<
+        if (over && !s->gpu_start) s->at_range = 2u * s->ranges;
+
+====
+        if (over && !s->gpu_start) s->at_range = s->ranges;
+
+>>>>
+
+== The GPU thread isn't told of a submission
+file: g57_sched.hpp
+<<<<
+        if (any) os_.wake_gpu();
+
+====
+
+>>>>
+
+== Who waits isn't woken by the end of a submission
+file: g57_sched.hpp
+<<<<
+        os_.wake(&c);
+        os_.unlock(work);
+
+        for (uint32_t i = 0u; !s.clean_late
+====
+        os_.unlock(work);
+
+        for (uint32_t i = 0u; !s.clean_late
+>>>>
+
+== The finisher isn't told when a flush is answered
+file: g57_sched.hpp
+<<<<
+            os_.wake(f); /* from here on it may be gone */
+            os_.wake_finisher();
+====
+            os_.wake(f);
+>>>>
+
+== Closing doesn't wake who waits
+file: g57_sched.hpp
+<<<<
+            c.life = Life::Dying;
+            os_.wake(&c);
+====
+            c.life = Life::Dying;
+>>>>
+
+== No limit for tiler memory
+file: g57_sched.hpp
+<<<<
+if (now - run_.growing >= limit::kGrowth) kill(G57_NO_MEMORY, 0u, 0u, now);
+====
+;
+>>>>
+
+== A chain that waits for a page is stopped, and its space stays open
+file: g57_sched.hpp
+<<<<
+        if (stalled) shut(); /* only that ends the access which waits */
+
+====
+        (void)stalled;
+
+>>>>
+<<<<
+if (run_.result) return shut();
+====
+if (run_.result) return hw_.clear_fault(n);
+>>>>
+
+== The display level waits as long as it takes
+file: g57_sched.hpp
+<<<<
+                        if (now >= until)
+                            late = s;
+                        else if
+====
+                        if
+>>>>
+
+== Who is in front at a surface is blamed for somebody else's endless chain
+file: g57_sched.hpp
+<<<<
+(!s.open_waits || (run_.soft && now - run_.soft >= limit::kHeldUp / 2u))
+====
+!s.open_waits
+>>>>
+
+== A chain is blamed for the time before it began
+file: g57_sched.hpp
+<<<<
+const uint64_t from = s->open_waits || s->blocked_since > run_.since ? s->blocked_since : run_.since;
+====
+const uint64_t from = s->blocked_since;
+>>>>
+
+== No ageing
+file: g57_sched.hpp
+<<<<
+(now > since ? (now - since) / limit::kAgeing : 0u)
+====
+0u
+>>>>
+
+== All who have waited long pass a better level one after the other
+file: g57_sched.hpp
+<<<<
+if (aged && aged_ && now - aged_ < limit::kAgeing) return begin(top, false, now);
+====
+(void)top;
+>>>>
+
+== A chain that is there by its age keeps the GPU
+file: g57_sched.hpp
+<<<<
+(run_.aged ? run_.began + limit::kAgedTurn : now)
+====
+(run_.aged ? run_.began + limit::kTurn : now)
+>>>>
+
+== Turns by queue and not by program
+file: g57_sched.hpp
+<<<<
+const uint64_t since = s->blocked_since > a.served ? s->blocked_since : a.served;
+====
+const uint64_t since = s->blocked_since;
+>>>>
+<<<<
+a.time != b.time ? a.time < b.time : a.since < b.since
+====
+a.since < b.since
+>>>>
+
+== Equals take no turns
+file: g57_sched.hpp
+<<<<
+other |= q->level == run_.level && run_.s && run_.s->connection->account != &a;
+====
+
+>>>>
+
+== A better level waits for the end of a chain
+file: g57_sched.hpp
+<<<<
+better |= q->level > run_.level;
+====
+better = false;
+>>>>
+
+== A connection goes while the grower is busy for it
+file: g57_sched.hpp
+<<<<
+&& growth_.connection != c,
+====
+,
+>>>>
+
+== A connection goes before left()
+file: g57_sched.hpp
+<<<<
+c->life == Life::Gone && c->left && 
+====
+c->life == Life::Gone && 
+>>>>
+
+== No start when a hard stop has no answer
+file: g57_sched.hpp
+<<<<
+if (now - run_.hard >= limit::kHardStop) broken_ = true;
+====
+;
+>>>>
+
+== An old fault is blamed on whoever runs now
+file: g57_sched.hpp
+<<<<
+if (!run_.s || run_.s->connection->place != n) {
+====
+if (!run_.s) {
+>>>>
+
+== A good chain is lost when the GPU starts again
+file: g57_sched.hpp
+<<<<
+        if (run_.s && !run_.result) {
+            if (!drain_) {
+====
+        if (false) {
+            if (!drain_) {
+>>>>
+
+== A closed queue doesn't cancel
+file: g57_sched.hpp
+<<<<
+if (s->state == SubmissionState::Queued) end(*s, G57_CANCELLED);
+====
+;
+>>>>
+
+== No signals after a failure
+file: g57_sched.hpp
+<<<<
+        for (uint32_t i = 0u; i < s.signals; ++i)
+            raise(
+====
+        for (uint32_t i = 0u; r.result == G57_OK && i < s.signals; ++i)
+            raise(
+>>>>
+
+== `finished` goes by the last that ended
+file: g57_sched.hpp
+<<<<
+q.finished = q.first ? q.first->number - 1u : q.accepted;
+====
+q.finished = s.number;
+>>>>
+
+== A closed connection lets go of its surfaces while its chain runs
+file: g57_sched.hpp
+<<<<
+                kill(G57_CANCELLED, 0u, 0u, now);
+                if (run_.s || broken_) return false;
+====
+                kill(G57_CANCELLED, 0u, 0u, now);
+                if (run_.s || broken_) {
+                    os_.lock(work);
+                    for (uint32_t i = 0u; run_.s && i < run_.s->surfaces; ++i)
+                        for (SurfaceUse *u = run_.s->surface[i].surface->users; u && u->submission != run_.s; u = u->next)
+                            u->submission->open_waits = 0u;
+                    os_.unlock(work);
+                    return false;
+                }
+>>>>
+
+== The life of the connection isn't looked at where a submission is queued
+file: g57_sched.hpp
+<<<<
+        os_.lock(work);
+        e = may_submit(c, q);
+
+====
+        os_.lock(work);
+
+>>>>
+
+== Each connection has an account of its own
+file: g57_sched.hpp
+<<<<
+while (a && !(a->task == c.task && a->connections))
+====
+while (a)
+>>>>
+
+== Pages go back though nobody knows whether the GPU reaches them
+file: g57_sched.hpp
+<<<<
+f->answer = place && dead_ ? Error::Gone : Error::Ok;
+====
+f->answer = Error::Ok;
+>>>>
+<<<<
+lost = dead_ && c->place;
+====
+lost = false;
+>>>>
+<<<<
+            if (!c->place) c->life = Life::Gone
+====
+            c->place = 0u;
+            if (!c->place) c->life = Life::Gone
+>>>>
+
+== signal() works without the lock
+file: g57_sched.hpp
+test: sched threads
+says: data race
+<<<<
+        os_.lock(work);
+        const Error e = living(c);
+        if (e == Error::Ok && value > t.value) {
+            raise(t, value);
+====
+        const Error e = Error::Ok;
+        if (value > t.value) raise(t, value);
+        os_.lock(work);
+        if (living(c) == Error::Ok) {
+>>>>
+
+== Caches are cleaned with the lock held
+file: g57_sched.hpp
+says: with a lock held
+<<<<
+        last_ = s->connection->account;
+        os_.unlock(work);
+        const bool all = caches(*s, over ? 2u * s->ranges : s->ranges, kPiece);
+====
+        last_ = s->connection->account;
+        const bool all = caches(*s, over ? 2u * s->ranges : s->ranges, kPiece);
+        os_.unlock(work);
+>>>>

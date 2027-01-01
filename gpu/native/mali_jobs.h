@@ -19,6 +19,8 @@ struct mali_pool {
 };
 struct mali_ptr mali_take(struct mali_pool *pool, uint32_t size, uint32_t align);
 
+/* Memory that the GPU reads and writes, memory that it only reads, and code are mapped differently, so each has pools of its own */
+
 /* As the GPU's registers say it */
 struct mali_gpu {
     uint32_t cores, core_range; /* how many, and the highest number + 1 */
@@ -35,8 +37,8 @@ struct mali_tables {
     uint32_t textures, samplers;
     uint32_t entry[2][4]; /* the first two tables, for those that need more */
 };
-/* 'texture' and 'sampler' have 32 bytes for each entry and are zero */
-bool mali_tables_make(struct mali_tables *t, struct mali_pool *pool, struct mali_ptr texture, uint32_t textures, struct mali_ptr sampler, uint32_t samplers);
+/* 'texture' and 'sampler' have 32 bytes for each entry and are zero. The GPU only reads them and what comes from 'descriptors', here and below */
+bool mali_tables_make(struct mali_tables *t, struct mali_pool *descriptors, struct mali_ptr texture, uint32_t textures, struct mali_ptr sampler, uint32_t samplers);
 
 struct mali_texture {
     uint32_t format; /* enum pipe_format */
@@ -49,7 +51,7 @@ struct mali_place { uint64_t offset, layer_bytes; uint32_t row_bytes; }; /* a le
 /* Where the levels are. The size of it all, or 0: the hardware can't */
 uint64_t mali_texture_layout(const struct mali_texture *t, struct mali_place level[16]);
 /* Writes the 1 + levels entries from 'index' on. 0: no memory, or no room in the table */
-uint32_t mali_texture_describe(const struct mali_tables *tables, struct mali_pool *pool, const struct mali_texture *t, uint64_t pixels, uint32_t index);
+uint32_t mali_texture_describe(const struct mali_tables *tables, struct mali_pool *descriptors, const struct mali_texture *t, uint64_t pixels, uint32_t index);
 
 /* With Metal's numbers for what they are */
 struct mali_sampler {
@@ -70,9 +72,20 @@ bool mali_program_make(struct mali_program *p, const struct mali_function *f, st
 struct mali_stacks { uint64_t gpu; uint32_t bytes; /* a thread */ };
 uint64_t mali_stacks_size(const struct mali_gpu *gpu, uint32_t bytes);
 
+/* Memory for the tiler. 'handle' is the kernel's name for it */
+struct mali_heap { uint64_t gpu, size; uint32_t handle; };
+/* What the kernel gets in one piece: a render pass, or a chain of compute jobs in 'first' */
+struct mali_work {
+    uint64_t first;        /* compute, vertices and tiler. 0: a pass without draws */
+    uint64_t fragment;     /* then the jobs that shade the pixels: one, or a second one that resolves what the first has stored */
+    struct mali_heap heap; /* the pass has it from the beginning of 'first' to the end of 'fragment'. All 0 without 'first' */
+};
+
 struct mali_chain {
     const struct mali_gpu *gpu;
-    struct mali_pool *pool, *local; /* 'local' is for threadgroup memory: the CPU never touches it */
+    struct mali_pool *pool;        /* what the GPU writes: the jobs, which have its progress in their headers, and the tiler's descriptors */
+    struct mali_pool *descriptors; /* all that it only reads */
+    struct mali_pool *local;       /* for threadgroup memory: the CPU never touches it */
     struct mali_stacks stacks;
     struct mali_frame_shaders *frame; /* for passes */
     uint64_t first;
@@ -181,7 +194,7 @@ struct mali_target {
 struct mali_pass {
     uint32_t width, height, samples, targets;
     struct mali_target target[8], depth, stencil; /* depth and stencil are textures of their own */
-    uint64_t heap, heap_size; /* for the tiler. Only one pass at a time may use it */
+    struct mali_heap heap; /* only one pass at a time may use it */
     uint64_t tiler;
     bool drawn;
     struct { /* of the last draw, for one with the same */
@@ -191,4 +204,4 @@ struct mali_pass {
 };
 bool mali_pass_begin(struct mali_chain *chain, struct mali_pass *pass);
 unsigned mali_draw(struct mali_chain *chain, struct mali_pass *pass, const struct mali_draw *d); /* as mali_dispatch */
-uint64_t mali_pass_end(struct mali_chain *chain, struct mali_pass *pass); /* the second chain, or 0: no memory */
+bool mali_pass_end(struct mali_chain *chain, struct mali_pass *pass, struct mali_work *work); /* false: no memory */

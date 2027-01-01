@@ -11,4 +11,8 @@ bool start_thermal() noexcept;
 void gpu_begins() noexcept;
 void gpu_ends() noexcept;
 
+/* Before the GPU's clock is switched off for the first time, and after start_thermal(): waits until the driver above has looked at the clocks at boot.
+ * It leaves all of them alone if it finds the GPU's off. Without that driver it returns at once. */
+void clocks_known() noexcept;
+
 } // namespace astro

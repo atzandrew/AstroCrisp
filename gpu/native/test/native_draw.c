@@ -10,7 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "panfrost.h"
+#include "kernel.h"
 
 #include "compiler/glsl_types.h"
 #include "compiler/shader_enums.h"
@@ -20,13 +20,14 @@
 
 enum { W = 300, H = 170, TW = 64, TH = 48, TEXTURES = 256, SAMPLERS = 64 };
 static struct mali_gpu gpu;
-static unsigned plain = 0, code_flags = MEMORY_CODE, local_flags = MEMORY_GPU_ONLY;
-static struct mali_pool pool = {gpu_block, &plain}, code = {gpu_block, &code_flags}, local = {gpu_block, &local_flags};
-static struct mali_frame_shaders frame = {PTHREAD_MUTEX_INITIALIZER, &code, &pool};
+static unsigned plain = 0, code_flags = MEMORY_CODE, local_flags = MEMORY_GPU_ONLY, read_flags = MEMORY_READ;
+static struct mali_pool pool = {gpu_block, &plain}, code = {gpu_block, &code_flags}, local = {gpu_block, &local_flags}, descriptors = {gpu_block, &read_flags};
+static struct mali_frame_shaders frame = {PTHREAD_MUTEX_INITIALIZER, &code, &descriptors};
 static struct mali_tables tables;
 static struct mali_program arrange;
 static struct mali_pipeline picture;
-static struct memory heap, target_memory, texture_memory;
+static struct mali_heap heap;
+static struct memory target_memory, texture_memory;
 static uint32_t vertex_words[MALI_WORDS + 1], fragment_words[MALI_WORDS + 1], kernel_words[MALI_WORDS + 1];
 static struct mali_texture target;
 static struct mali_place target_place;
@@ -57,10 +58,10 @@ static void prepare(const char *folder, bool tiled) {
     const struct mali_fixed fixed = {.samples = 1, .format = {PIPE_FORMAT_R8G8B8A8_UNORM}, .blend = {{.color_mask = 15}}};
     if (!mali_compile_pair(&corner, &picture_source, &fixed, 0, &v, &f, err, sizeof(err))) DIE("corner and picture: %s", err);
     if (!mali_compile(&arrange_source, &(struct mali_air_cs_config){.local_size = {1, 1, 1}}, &k, err, sizeof(err))) DIE("arrange: %s", err);
-    NEED(mali_program_make(&arrange, &k, &code, &pool));
-    NEED(mali_pipeline_make(&picture, &(struct mali_pipeline_info){.vertex = &v, .fragment = &f, .fixed = &fixed}, &code, &pool));
-    NEED(mali_tables_make(&tables, &pool, gpu_memory(32 * TEXTURES, 0).at, TEXTURES, gpu_memory(32 * SAMPLERS, 0).at, SAMPLERS));
-    NEED((heap = gpu_memory(64 << 20, MEMORY_GROWS)).at.gpu);
+    NEED(mali_program_make(&arrange, &k, &code, &descriptors));
+    NEED(mali_pipeline_make(&picture, &(struct mali_pipeline_info){.vertex = &v, .fragment = &f, .fixed = &fixed}, &code, &descriptors));
+    NEED(mali_tables_make(&tables, &descriptors, gpu_memory(32 * TEXTURES, MEMORY_READ).at, TEXTURES, gpu_memory(32 * SAMPLERS, MEMORY_READ).at, SAMPLERS));
+    NEED((heap = gpu_heap(64 << 20)).gpu);
 
     struct mali_place level[16];
     target = (struct mali_texture){.format = PIPE_FORMAT_R8G8B8A8_UNORM, .dimension = MALI_TEXTURE_DIMENSION_2D, .tiled = tiled, .width = W, .height = H, .depth = 1, .layers = 1, .levels = 1, .samples = 1};
@@ -76,7 +77,7 @@ static void prepare(const char *folder, bool tiled) {
     /* args -> inner -> texture 77, sampler 9 (nearest) */
     const struct mali_ptr args = mali_take(&pool, 32, 16), inner = mali_take(&pool, 16, 16);
     NEED(args.gpu && inner.gpu);
-    const uint64_t handles[2] = {mali_texture_describe(&tables, &pool, &t, texture_memory.at.gpu, 77), mali_sampler_describe(&tables, &(struct mali_sampler){.normalized = 1, .lod_max = 31}, 9)};
+    const uint64_t handles[2] = {mali_texture_describe(&tables, &descriptors, &t, texture_memory.at.gpu, 77), mali_sampler_describe(&tables, &(struct mali_sampler){.normalized = 1, .lod_max = 31}, 9)};
     NEED(handles[0] && handles[1]);
     static const float one[4] = {1, 1, 1, 1};
     memcpy(inner.cpu, handles, 16), memcpy(args.cpu, &inner.gpu, 8), memcpy((uint8_t *)args.cpu + 16, one, 16);
@@ -101,22 +102,18 @@ static void expect(int x, int y, int w, int h, float u, float t, float uw, float
 static struct mali_pass pass;
 static struct mali_chain chain;
 static void begin(void) {
-    chain = (struct mali_chain){.gpu = &gpu, .pool = &pool, .local = &local, .frame = &frame};
-    pass = (struct mali_pass){.width = W, .height = H, .targets = 1, .heap = heap.at.gpu, .heap_size = heap.size,
+    chain = (struct mali_chain){.gpu = &gpu, .pool = &pool, .descriptors = &descriptors, .local = &local, .frame = &frame};
+    pass = (struct mali_pass){.width = W, .height = H, .targets = 1, .heap = heap,
                               .target = {{.texture = target, .pixels = target_memory.at.gpu, .clear = true, .store = true, .color = {51 / 255.f, 102 / 255.f, 153 / 255.f, 1}}}};
     NEED(mali_pass_begin(&chain, &pass));
     for (int i = 0; i < W * H; i++) memcpy(want[i / W][i % W], (uint8_t[4]){51, 102, 153, 255}, 4);
     memset(target_memory.at.cpu, 0xab, target_memory.size);
 }
 static void finish(const char *what, bool judged) {
-    const uint64_t pixels = mali_pass_end(&chain, &pass);
-    NEED(pixels);
-    const bool drew = !chain.first || gpu_run(chain.first, false, 5000);
-    const char *fault = dry || !chain.first ? NULL : gpu_fault(chain.first);
-    if (!drew || fault) { printf("  WRONG  %s: the draws: %s\n", what, fault ? fault : "did not end"), bad = 1; return; }
-    const bool shaded = gpu_run(pixels, true, 5000);
-    fault = dry ? NULL : gpu_fault(pixels);
-    if (!shaded || fault) { printf("  WRONG  %s: the pixels: %s\n", what, fault ? fault : "did not end"), bad = 1; return; }
+    struct mali_work work;
+    NEED(mali_pass_end(&chain, &pass, &work));
+    const char *fault = gpu_run(&work, 5000);
+    if (fault) { printf("  WRONG  %s: %s\n", what, fault), bad = 1; return; }
     if (dry) { printf("  dry    %s\n", what); return; }
     if (target.tiled) pan_load_tiled_image(got, target_memory.at.cpu, 0, 0, W, H, W * 4, target_place.row_bytes, target.format, PAN_INTERLEAVE_NONE);
     else for (int y = 0; y < H; y++) memcpy(got[y], (uint8_t *)target_memory.at.cpu + y * target_place.row_bytes, W * 4);

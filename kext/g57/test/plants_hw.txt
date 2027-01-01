@@ -1,0 +1,358 @@
+# SPDX-License-Identifier: MIT
+# What hw_test.cpp has to find in g57_hw.hpp. Format: plants.py
+
+== The same flag for each chain
+file: g57_hw.hpp
+says: have the same flag
+<<<<
+flag_[n] = !flag_[n];
+        wr64(s + reg::kHeadNext, head);
+====
+flag_[n] = false;
+        wr64(s + reg::kHeadNext, head);
+>>>>
+
+== The flag is not turned back for a chain that was taken back
+file: g57_hw.hpp
+says: have the same flag
+<<<<
+            flag_[n] = !flag_[n]; /* the one before it may still run, and the next has to differ from that */
+====
+
+>>>>
+
+== The dummy job writes its progress, so it runs only once
+file: g57_hw.hpp
+says: has run before
+<<<<
+begin(kFragment, kKernelSpace, dummy, true)
+====
+begin(kFragment, kKernelSpace, dummy)
+>>>>
+
+== The next chain is not taken back before a stop
+file: g57_hw.hpp
+<<<<
+        r_.wr32(s + reg::kCommandNext, 0u);
+        if (r_.rd32(s + reg::kHeadNext)
+====
+        if (r_.rd32(s + reg::kHeadNext)
+>>>>
+
+== Nobody looks whether the chain was taken back
+file: g57_hw.hpp
+<<<<
+if (r_.rd32(s + reg::kHeadNext) || r_.rd32(s + reg::kHeadNext + 4u))
+====
+if (false)
+>>>>
+
+== A stop without the chain's flag
+file: g57_hw.hpp
+says: without the chain's flag
+<<<<
+(hard ? 5u : 4u) + (flag_[n] ? 2u : 0u)
+====
+hard ? 3u : 2u
+>>>>
+
+== A stop for the other flag
+file: g57_hw.hpp
+<<<<
+(flag_[n] ? 2u : 0u));
+====
+(flag_[n] ? 0u : 2u));
+>>>>
+
+== A soft stop is hard
+file: g57_hw.hpp
+<<<<
+(hard ? 5u : 4u)
+====
+5u
+>>>>
+
+== A hard stop is soft
+file: g57_hw.hpp
+<<<<
+(hard ? 5u : 4u)
+====
+4u
+>>>>
+
+== The status is read after the clear, where the next chain may have changed it: always done
+file: g57_hw.hpp
+<<<<
+            e.status = r_.rd32(reg::slot(n) + reg::kJobStatus), e.tail
+====
+            e.tail
+>>>>
+
+== The tail is forgotten
+file: g57_hw.hpp
+<<<<
+, e.tail = rd64(reg::slot(n) + reg::kTail);
+====
+;
+>>>>
+
+== Half of the tail
+file: g57_hw.hpp
+<<<<
+e.tail = rd64(reg::slot(n) + reg::kTail);
+====
+e.tail = r_.rd32(reg::slot(n) + reg::kTail) & 0xffffu;
+>>>>
+
+== The job's bits are not cleared
+file: g57_hw.hpp
+<<<<
+        r_.wr32(reg::kJobRaw + reg::kClear, bits);
+
+====
+
+>>>>
+
+== A repaired fault's bit goes after the flush
+file: g57_hw.hpp
+<<<<
+        r_.wr32(reg::kMmuRaw + reg::kClear, 1u << n);
+        return added(n, first, last);
+====
+        const bool good = added(n, first, last);
+        r_.wr32(reg::kMmuRaw + reg::kClear, 1u << n);
+        return good;
+>>>>
+
+== A repaired fault's bit stays
+file: g57_hw.hpp
+<<<<
+        r_.wr32(reg::kMmuRaw + reg::kClear, 1u << n);
+        return added(n, first, last);
+====
+        return added(n, first, last);
+>>>>
+
+== New pages without a flush of the tables
+file: g57_hw.hpp
+<<<<
+command(n, 2u) && command(n, 4u)
+====
+command(n, 2u) && command(n, 3u)
+>>>>
+
+== Removed pages without a flush
+file: g57_hw.hpp
+<<<<
+command(n, 2u) && command(n, 5u)
+====
+command(n, 2u) && command(n, 3u)
+>>>>
+
+== Removed pages without the L2
+file: g57_hw.hpp
+<<<<
+command(n, 2u) && command(n, 5u)
+====
+command(n, 2u) && command(n, 4u)
+>>>>
+
+== A flush without a lock
+file: g57_hw.hpp
+says: without a lock
+<<<<
+command(n, 2u) && command(n, 5u)
+====
+command(n, 5u)
+>>>>
+
+== A command does not wait for the one before
+file: g57_hw.hpp
+says: while it is busy
+<<<<
+        if (!idle(n)) return false;
+        r_.wr32(reg::space(n) + reg::kSpaceCommand, what);
+        return idle(n);
+====
+        r_.wr32(reg::space(n) + reg::kSpaceCommand, what);
+        return true;
+>>>>
+
+== A space is opened without a flush
+file: g57_hw.hpp
+<<<<
+        if (!flush(n)) return false;
+        r_.wr32(reg::kMmuRaw
+====
+        r_.wr32(reg::kMmuRaw
+>>>>
+
+== Old faults stay for a space's new owner
+file: g57_hw.hpp
+<<<<
+        r_.wr32(reg::kMmuRaw + reg::kClear, 0x10001u << n); /* else
+====
+        /* else
+>>>>
+
+== A space is not closed
+file: g57_hw.hpp
+<<<<
+        wr64(reg::space(n) + reg::kFormat, 1u);
+        if (!command(n, 1u)) return false;
+
+====
+        wr64(reg::space(n) + reg::kFormat, 1u);
+
+>>>>
+
+== A space is closed without a flush
+file: g57_hw.hpp
+<<<<
+    bool close(uint32_t n) noexcept {
+        if (!flush(n)) return false;
+====
+    bool close(uint32_t n) noexcept {
+>>>>
+
+== A bus fault looks like one of a page
+file: g57_hw.hpp
+<<<<
+(faults() & 0x10000u << n) != 0u
+====
+false
+>>>>
+
+== Lock regions of half the size
+file: g57_hw.hpp
+<<<<
+if (width < 15u) width = 15u;
+====
+if (width > 15u) --width;
+    if (width < 15u) width = 15u;
+>>>>
+
+== Lock regions of 16 KB
+file: g57_hw.hpp
+<<<<
+if (width < 15u) width = 15u;
+====
+if (width < 14u) width = 14u;
+>>>>
+
+== No hard reset
+file: g57_hw.hpp
+<<<<
+if (!reset(1u) /* soft: lets what is on the bus end */ && !reset(2u))
+====
+if (!reset(1u))
+>>>>
+
+== Bit 29 is missing (TTRX-2968)
+file: g57_hw.hpp
+says: TTRX-2968
+<<<<
+| 1u << 29
+====
+| 1u << 28
+>>>>
+
+== The coherency is not set
+file: g57_hw.hpp
+<<<<
+        r_.wr32(reg::kCoherency, 31u); 
+====
+        
+>>>>
+
+== No dummy job (TTRX-3485)
+file: g57_hw.hpp
+says: TTRX-3485
+<<<<
+if (!begin(kFragment, kKernelSpace, dummy, true) || !os_.until(reg::kJobRaw, 0x10001u << kFragment, kDummyLimit)) return Start::NoDummy;
+        const Ended e = collect(kFragment);
+        return e.ended && e.status == status::kDone ? Start::Ok : Start::NoDummy;
+====
+return Start::Ok;
+>>>>
+
+== Nobody looks how the dummy job has ended
+file: g57_hw.hpp
+<<<<
+return e.ended && e.status == status::kDone ? Start::Ok : Start::NoDummy;
+====
+return Start::Ok;
+>>>>
+
+== The L2 is not cleaned before the cores go off (TTRX-921)
+file: g57_hw.hpp
+says: TTRX-921
+<<<<
+os_.until(reg::kGpuRaw, kCleanDone, kCommandLimit) && power(
+====
+power(
+>>>>
+<<<<
+        r_.wr32(reg::kCommand, 8u);
+
+====
+
+>>>>
+
+== The L2 is switched off by register (GPU2017-1336)
+file: g57_hw.hpp
+says: GPU2017-1336
+<<<<
+power(reg::kTilers, 1u, false);
+
+====
+power(reg::kTilers, 1u, false) && power(reg::kL2s, 1u, false);
+
+>>>>
+
+== Only some cores go off (GPU2017-861)
+file: g57_hw.hpp
+says: GPU2017-861
+<<<<
+power(reg::kCores, kFourCores, false)
+====
+power(reg::kCores, 1u, false)
+>>>>
+
+== Parts count as on before they are
+file: g57_hw.hpp
+<<<<
+(r_.rd32(kind + reg::kReady) & parts) == (on ? parts : 0u) && 
+====
+(r_.rd32(kind + reg::kReady) & parts) <= parts || 
+>>>>
+
+== Interrupts stay let through after stop()
+file: g57_hw.hpp
+says: let through
+<<<<
+power(reg::kTilers, 1u, false);
+        mask_all();
+====
+power(reg::kTilers, 1u, false);
+        r_.wr32(reg::kJobRaw + reg::kMask, 1u);
+>>>>
+
+== No flush at a chain's end
+file: g57_hw.hpp
+says: without a flush
+<<<<
+| 3u << 12 |
+====
+|
+>>>>
+
+== power() looks at the time after the parts, and gives up though they came
+file: g57_hw.hpp
+<<<<
+            const uint64_t now = os_.now(); /* before the look: a thread that had no core for long still sees what has come */
+            if ((r_.rd32(kind + reg::kReady) & parts) == (on ? parts : 0u) && !(r_.rd32(kind + reg::kChanging) & parts)) return true;
+====
+            if ((r_.rd32(kind + reg::kReady) & parts) == (on ? parts : 0u) && !(r_.rd32(kind + reg::kChanging) & parts)) return true;
+            const uint64_t now = os_.now(); /* before the look: a thread that had no core for long still sees what has come */
+>>>>

@@ -1,0 +1,631 @@
+# SPDX-License-Identifier: MIT
+# What calls_test.cpp has to find in g57_objects.hpp and g57_submit.hpp. Format: plants.py
+
+== Any version
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+====
+    if (h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+>>>>
+
+== A reserved field of the head
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+====
+    if (h.version != G57_VERSION || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+>>>>
+
+== 65 items
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+====
+    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS + 1u || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+>>>>
+
+== 33 points to wait for
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+====
+    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS + 1u || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+>>>>
+
+== 33 points to signal
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+====
+    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS + 1u || h.surfaces > G57_SURFACES ||
+>>>>
+
+== 65 surfaces
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+====
+    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES + 1u ||
+>>>>
+
+== 1025 ranges
+file: g57_submit.hpp
+test: calls
+<<<<
+        h.ranges > G57_RANGES)
+====
+        h.ranges > G57_RANGES + 1u)
+>>>>
+
+== Shorter than a head
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (bytes < kSmallestRequest) return Error::BadArgument;
+====
+    
+>>>>
+
+== Longer than it says
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (bytes != ranges_at + h.ranges * sizeof(g57_range)) return Error::BadArgument;
+====
+    if (bytes < ranges_at + h.ranges * sizeof(g57_range)) return Error::BadArgument;
+>>>>
+
+== Shorter than it says
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (bytes != ranges_at + h.ranges * sizeof(g57_range)) return Error::BadArgument;
+====
+    if (bytes > ranges_at + h.ranges * sizeof(g57_range)) return Error::BadArgument;
+>>>>
+
+== A reserved field of a point
+file: g57_submit.hpp
+test: calls
+<<<<
+        if (at<g57_point>(points, i).zero) return Error::BadArgument;
+====
+        (void)0;
+>>>>
+
+== A reserved field of an item
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (i.zero || i.flags & ~uint32_t{G57_AFTER_EARLIER} || i.after >> n) return false;
+====
+    if (i.flags & ~uint32_t{G57_AFTER_EARLIER} || i.after >> n) return false;
+>>>>
+
+== Unknown flags
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (i.zero || i.flags & ~uint32_t{G57_AFTER_EARLIER} || i.after >> n) return false;
+====
+    if (i.zero || i.after >> n) return false;
+>>>>
+
+== An item after itself
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (i.zero || i.flags & ~uint32_t{G57_AFTER_EARLIER} || i.after >> n) return false;
+====
+    if (i.zero || i.flags & ~uint32_t{G57_AFTER_EARLIER} || i.after >> n >> 1) return false;
+>>>>
+
+== Compute with a fragment chain
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (i.kind == G57_COMPUTE) return chain(i.first) && !i.fragment && !i.heap;
+====
+    if (i.kind == G57_COMPUTE) return chain(i.first) && !i.heap;
+>>>>
+
+== Compute with a heap
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (i.kind == G57_COMPUTE) return chain(i.first) && !i.fragment && !i.heap;
+====
+    if (i.kind == G57_COMPUTE) return chain(i.first) && !i.fragment;
+>>>>
+
+== A pass without pixels
+file: g57_submit.hpp
+test: calls
+<<<<
+    return i.kind == G57_PASS && chain(i.fragment) && (i.first ? chain(i.first) && i.heap : !i.heap);
+====
+    return i.kind == G57_PASS && (i.first ? chain(i.first) && i.heap : !i.heap);
+>>>>
+
+== Vertices without a heap
+file: g57_submit.hpp
+test: calls
+<<<<
+    return i.kind == G57_PASS && chain(i.fragment) && (i.first ? chain(i.first) && i.heap : !i.heap);
+====
+    return i.kind == G57_PASS && chain(i.fragment) && (i.first ? chain(i.first) : !i.heap);
+>>>>
+
+== A heap without vertices
+file: g57_submit.hpp
+test: calls
+<<<<
+    return i.kind == G57_PASS && chain(i.fragment) && (i.first ? chain(i.first) && i.heap : !i.heap);
+====
+    return i.kind == G57_PASS && chain(i.fragment) && (i.first ? chain(i.first) && i.heap : true);
+>>>>
+
+== Chains that are not aligned
+file: g57_submit.hpp
+test: calls
+<<<<
+inline bool chain(uint64_t address) noexcept { return address % kChainAlign == 0u && address >= G57_LOWEST && address < G57_HIGHEST; }
+====
+inline bool chain(uint64_t address) noexcept { return address >= G57_LOWEST && address < G57_HIGHEST; }
+>>>>
+
+== Chains below the lowest address
+file: g57_submit.hpp
+test: calls
+<<<<
+inline bool chain(uint64_t address) noexcept { return address % kChainAlign == 0u && address >= G57_LOWEST && address < G57_HIGHEST; }
+====
+inline bool chain(uint64_t address) noexcept { return address % kChainAlign == 0u && address < G57_HIGHEST; }
+>>>>
+
+== Chains at the highest address
+file: g57_submit.hpp
+test: calls
+<<<<
+inline bool chain(uint64_t address) noexcept { return address % kChainAlign == 0u && address >= G57_LOWEST && address < G57_HIGHEST; }
+====
+inline bool chain(uint64_t address) noexcept { return address % kChainAlign == 0u && address >= G57_LOWEST && address <= G57_HIGHEST; }
+>>>>
+
+== No access
+file: g57_submit.hpp
+test: calls
+<<<<
+inline bool access(uint32_t a) noexcept { return a && a <= (G57_READS | G57_WRITES); }
+====
+inline bool access(uint32_t a) noexcept { return a <= (G57_READS | G57_WRITES); }
+>>>>
+
+== Unknown access
+file: g57_submit.hpp
+test: calls
+<<<<
+inline bool access(uint32_t a) noexcept { return a && a <= (G57_READS | G57_WRITES); }
+====
+inline bool access(uint32_t a) noexcept { return a; }
+>>>>
+
+== Empty ranges
+file: g57_submit.hpp
+test: calls
+<<<<
+        if (const auto r = at<g57_range>(ranges, i); !access(r.access) || !r.bytes) return Error::BadArgument;
+====
+        if (const auto r = at<g57_range>(ranges, i); !access(r.access)) return Error::BadArgument;
+>>>>
+
+== The queue's kind
+file: g57_submit.hpp
+test: calls
+<<<<
+    s->queue = reinterpret_cast<Queue *>(take(h.queue, Kind::Queue));
+====
+    s->queue = reinterpret_cast<Queue *>(take(h.queue, Kind::Heap));
+>>>>
+
+== Memory that is no surface's
+file: g57_submit.hpp
+test: calls
+<<<<
+        if (!m.surface)
+            e = Error::BadArgument;
+        else if (!may(m, s->surface[i].access))
+====
+        if (!may(m, s->surface[i].access))
+>>>>
+
+== Writing a surface mapped for reading
+file: g57_submit.hpp
+test: calls
+<<<<
+        else if (!may(m, s->surface[i].access))
+====
+        else if (false)
+>>>>
+
+== Ranges of memory that is not cached
+file: g57_submit.hpp
+test: calls
+<<<<
+        if (r.memory->cpu != G57_CACHED || r.offset > r.memory->range.bytes || r.bytes > r.memory->range.bytes - r.offset)
+====
+        if (r.offset > r.memory->range.bytes || r.bytes > r.memory->range.bytes - r.offset)
+>>>>
+
+== Offset behind the end
+file: g57_submit.hpp
+test: calls
+<<<<
+        if (r.memory->cpu != G57_CACHED || r.offset > r.memory->range.bytes || r.bytes > r.memory->range.bytes - r.offset)
+====
+        if (r.memory->cpu != G57_CACHED || r.bytes > r.memory->range.bytes - r.offset)
+>>>>
+
+== Offset and size overflow
+file: g57_submit.hpp
+test: calls
+<<<<
+        if (r.memory->cpu != G57_CACHED || r.offset > r.memory->range.bytes || r.bytes > r.memory->range.bytes - r.offset)
+====
+        if (r.memory->cpu != G57_CACHED || r.offset > r.memory->range.bytes || r.offset + r.bytes > r.memory->range.bytes)
+>>>>
+
+== Writing tables by a range
+file: g57_submit.hpp
+test: calls
+<<<<
+        else if (!may(*r.memory, r.access))
+====
+        else if (false)
+>>>>
+
+== References stay after an error
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (e != Error::Ok) {
+        drop_submission(os, s);
+====
+    if (e != Error::Ok) {
+        os.release(s, s->bytes);
+>>>>
+
+== A surface's accesses are not joined
+file: g57_submit.hpp
+test: calls
+<<<<
+            s->surface[k].access |= u.access;
+====
+            
+>>>>
+
+== A joined surface keeps its reference
+file: g57_submit.hpp
+test: calls
+<<<<
+            s->surface[k].access |= u.access;
+            release(os, u.memory->object);
+====
+            s->surface[k].access |= u.access;
+>>>>
+
+== One surface by two handles
+file: g57_submit.hpp
+test: calls
+<<<<
+        while (k < s->surfaces && s->surface[k].surface != u.memory->surface)
+====
+        while (k < s->surfaces && s->surface[k].memory != u.memory)
+>>>>
+
+== Ranges are not sorted
+file: g57_submit.hpp
+test: calls
+<<<<
+    sort(s->range, h.ranges);
+====
+
+>>>>
+
+== A joined range gets shorter
+file: g57_submit.hpp
+test: calls
+<<<<
+            if (end > last->offset + last->bytes) last->bytes = end - last->offset;
+====
+            last->bytes = end - last->offset;
+>>>>
+
+== A joined range's accesses
+file: g57_submit.hpp
+test: calls
+<<<<
+            last->access |= r.access;
+====
+            
+>>>>
+
+== A joined range keeps its reference
+file: g57_submit.hpp
+test: calls
+<<<<
+            last->access |= r.access;
+            release(os, r.memory->object);
+====
+            last->access |= r.access;
+>>>>
+
+== Ranges of two memories are joined
+file: g57_submit.hpp
+test: calls
+<<<<
+        if (last && last->memory == r.memory && r.offset <= last->offset + last->bytes) {
+====
+        if (last && r.offset <= last->offset + last->bytes) {
+>>>>
+
+== Ranges are not joined
+file: g57_submit.hpp
+test: calls
+<<<<
+        if (last && last->memory == r.memory && r.offset <= last->offset + last->bytes) {
+====
+        if (last && last->memory == r.memory && false) {
+>>>>
+
+== The queue's reference stays
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (s->queue) release(os, s->queue->object);
+====
+
+>>>>
+
+== The signals' references stay
+file: g57_submit.hpp
+test: calls
+<<<<
+    drop_points(os, s->signal, s->signals);
+====
+
+>>>>
+
+== No memory for a submission
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (!s) return Error::NoMemory;
+====
+
+>>>>
+
+== A handle with more than 32 bits
+file: g57_submit.hpp
+test: calls
+<<<<
+    return scalar == out;
+====
+    return true;
+>>>>
+
+== Size that is no multiple of a page
+file: g57_submit.hpp
+test: calls
+<<<<
+    if ((address | bytes) % unit || !bytes || address < G57_LOWEST || address >= G57_HIGHEST) return Error::BadArgument;
+====
+    if (address % unit || !bytes || address < G57_LOWEST || address >= G57_HIGHEST) return Error::BadArgument;
+>>>>
+
+== Address and size overflow
+file: g57_submit.hpp
+test: calls
+<<<<
+    return bytes <= G57_HIGHEST - address ? Error::Ok : Error::BadArgument;
+====
+    return address + bytes <= G57_HIGHEST ? Error::Ok : Error::BadArgument;
+>>>>
+
+== Memory at address 0
+file: g57_submit.hpp
+test: calls
+<<<<
+    if ((address | bytes) % unit || !bytes || address < G57_LOWEST || address >= G57_HIGHEST) return Error::BadArgument;
+====
+    if ((address | bytes) % unit || !bytes || address >= G57_HIGHEST) return Error::BadArgument;
+>>>>
+
+== Counters for everybody
+file: g57_submit.hpp
+test: calls
+<<<<
+    return (rights == G57_MEASURE) == (call == G57_COUNTERS) ? Error::Ok : Error::NotAllowed;
+====
+    return (rights == G57_MEASURE) >= (call == G57_COUNTERS) ? Error::Ok : Error::NotAllowed;
+>>>>
+
+== Highest priority for everybody
+file: g57_submit.hpp
+test: calls
+<<<<
+    return priority == G57_HIGHEST_PRIORITY && rights != G57_DISPLAY ? Error::NotAllowed : Error::Ok;
+====
+    return false ? Error::NotAllowed : Error::Ok;
+>>>>
+
+== Purging a surface
+file: g57_submit.hpp
+test: calls
+<<<<
+    return m.surface && state != G57_PURGE_ASK ? Error::NotAllowed : Error::Ok;
+====
+    return false ? Error::NotAllowed : Error::Ok;
+>>>>
+
+== A heap of 4 GB
+file: g57_submit.hpp
+test: calls
+<<<<
+    return in.bytes >> 32 ? Error::BadArgument : check_place(in.address, in.bytes, kHeapPiece);
+====
+    return check_place(in.address, in.bytes, kHeapPiece);
+>>>>
+
+== More points than there is room
+file: g57_submit.hpp
+test: calls
+<<<<
+    if (!n || n > G57_WAIT_POINTS || in.all > 1u) return Error::BadArgument;
+====
+    if (!n || in.all > 1u) return Error::BadArgument;
+>>>>
+
+== A reserved field of a point of wait
+file: g57_submit.hpp
+test: calls
+<<<<
+        if (in.point[i].zero) return Error::BadArgument;
+====
+        ;
+>>>>
+
+== References stay after a wrong wait
+file: g57_submit.hpp
+test: calls
+<<<<
+    drop_points(os, out, n);
+    return Error::NoHandle;
+====
+    return Error::NoHandle;
+>>>>
+
+== A handle's generation
+file: g57_objects.hpp
+test: calls
+<<<<
+        return n < begun_ && place_[n].object && place_[n].generation == handle >> 16 ? &place_[n] : nullptr;
+====
+        return n < begun_ && place_[n].object ? &place_[n] : nullptr;
+>>>>
+
+== A handle behind the table
+file: g57_objects.hpp
+test: calls
+<<<<
+        return n < begun_ && place_[n].object && place_[n].generation == handle >> 16 ? &place_[n] : nullptr;
+====
+        return place_[n].object && place_[n].generation == handle >> 16 ? &place_[n] : nullptr;
+>>>>
+
+== Generations begin again
+file: g57_objects.hpp
+test: calls
+<<<<
+        if (p.generation++ < kLastGeneration) p.next = free_, free_ = uint32_t(&p - place_) + 1u;
+====
+        p.generation = (p.generation + 1u) & 0xffffu; p.next = free_, free_ = uint32_t(&p - place_) + 1u;
+>>>>
+
+== A place's last generation
+file: g57_objects.hpp
+test: calls
+<<<<
+        if (p.generation++ < kLastGeneration) p.next = free_, free_ = uint32_t(&p - place_) + 1u;
+====
+        if (p.generation < kLastGeneration) p.next = free_, free_ = uint32_t(&p - place_) + 1u;
+>>>>
+
+== Another kind of object
+file: g57_objects.hpp
+test: calls
+<<<<
+        if (!p || p->object->kind != kind) return nullptr;
+====
+        if (!p) return nullptr;
+>>>>
+
+== Taking without a reference
+file: g57_objects.hpp
+test: calls
+<<<<
+        retain(*p->object);
+====
+
+>>>>
+
+== Adding after closing
+file: g57_objects.hpp
+test: calls
+<<<<
+        if (shut_) return Error::Closed;
+====
+        
+>>>>
+
+== Two threads bring memory
+file: g57_objects.hpp
+test: calls
+<<<<
+        if (shut_ || places_ == kMost || fresh.bytes != wants()) return fresh;
+====
+        if (shut_ || places_ == kMost || false) return fresh;
+>>>>
+
+== Taking after closing
+file: g57_objects.hpp
+test: calls
+<<<<
+        const Place *const p = shut_ ? nullptr : find(handle);
+====
+        const Place *const p = find(handle);
+>>>>
+
+== A table without an end
+file: g57_objects.hpp
+test: calls
+<<<<
+            return places_ == kMost ? Error::NoResources : Error::NoMemory;
+====
+            return Error::NoMemory;
+>>>>
+
+== The old table is not given back
+file: g57_objects.hpp
+test: calls
+<<<<
+        if (b.memory) os.release(b.memory, b.bytes);
+    }
+====
+            }
+>>>>
+
+== The handles are looked up without the lock
+file: g57_submit.hpp
+test: calls threads
+<<<<
+    os.lock(lock);
+    s->queue =
+====
+    s->queue =
+>>>>
+<<<<
+        s->range[i] = {reinterpret_cast<Memory *>(take(in.handle, Kind::Memory)), in.offset, in.bytes, in.access};
+    }
+    os.unlock(lock);
+====
+        s->range[i] = {reinterpret_cast<Memory *>(take(in.handle, Kind::Memory)), in.offset, in.bytes, in.access};
+    }
+>>>>

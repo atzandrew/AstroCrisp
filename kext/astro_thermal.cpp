@@ -32,6 +32,7 @@ MmioRegion g_blocks[2], g_top, g_pll, g_cores;
 Calibration g_cal;
 IOService *g_nub = nullptr;
 DeviceInterrupt g_wake; /* a sensor, or the GPU, has something for the driver's thread */
+DeviceInterrupt g_looked; /* once: the thread has looked at the clocks, or will not */
 
 /* ---- Clocks ---- */
 
@@ -399,6 +400,7 @@ void warmest(int32_t (&of)[4]) noexcept {
 void begin(void *) {
     const auto off = [](const char *why) noexcept {
         klog("[ASTRO-THERMAL] no sensors: %s\n", why);
+        g_looked.signal();
     };
     MmioRegion infra, fuses;
     if (!infra.map(kInfraPa, 0x1000u) || !fuses.map(kFusesPa, 0x1000u) || !g_blocks[0].map(kApPa, 0xc00u) || !g_blocks[1].map(kMcuPa, 0x1000u)) return off("cannot map them");
@@ -457,8 +459,10 @@ void begin(void *) {
     const bool power = prepare_gpu_power();
     g_gpu_lock = gpu_clock_lock();
     const bool clocks = g_gpu_lock && take_clocks();
-    int rests = 0;
-    g_gpu_rests = power && clocks && kpi_PE_parse_boot_argn("astro_gpurest", &rests, sizeof(rests)) && rests == 1;
+    g_looked.signal();
+    int rests = 0, driver = 0;
+    (void)kpi_PE_parse_boot_argn("astro_gpu", &driver, sizeof(driver));
+    g_gpu_rests = power && clocks && kpi_PE_parse_boot_argn("astro_gpurest", &rests, sizeof(rests)) && rests == 1 && driver != 2; /* the new one rests by itself */
     if (clocks) {
         g_gpu_limit = g_clocks[kGpuClock].first;
         g_gpu_last = now_usec();
@@ -485,6 +489,10 @@ void gpu_ends() noexcept {
     if (!__atomic_exchange_n(&g_gpu_watched, true, __ATOMIC_SEQ_CST)) g_wake.signal();
 }
 
+void clocks_known() noexcept {
+    if (g_looked.enabled()) (void)g_looked.sleep(0u, 5000000u);
+}
+
 /* Only where the device tree has the sensors: QEMU does not */
 bool start_thermal() noexcept {
     int enable = 0;
@@ -492,7 +500,7 @@ bool start_thermal() noexcept {
     IORegistryEntry *const entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/thermal");
     if (!entry) return false;
     g_nub = reinterpret_cast<IOService *>(const_cast<OSObject *>(kpi_OSMetaClassBase_metaCast(reinterpret_cast<const OSObject *>(entry), "IOService")));
-    return g_nub && kpi_IOCreateThread(begin, nullptr);
+    return g_nub && g_looked.enable() && kpi_IOCreateThread(begin, nullptr);
 }
 
 } // namespace astro

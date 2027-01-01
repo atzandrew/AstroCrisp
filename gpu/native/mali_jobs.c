@@ -28,9 +28,9 @@ struct mali_ptr mali_take(struct mali_pool *p, uint32_t size, uint32_t align) {
 
 /* ---- tables ---- */
 
-bool mali_tables_make(struct mali_tables *t, struct mali_pool *pool, struct mali_ptr texture, uint32_t textures, struct mali_ptr sampler, uint32_t samplers) {
+bool mali_tables_make(struct mali_tables *t, struct mali_pool *descriptors, struct mali_ptr texture, uint32_t textures, struct mali_ptr sampler, uint32_t samplers) {
     *t = (struct mali_tables){.texture = texture, .sampler = sampler, .textures = textures, .samplers = samplers};
-    const struct mali_ptr p = mali_take(pool, 4 * pan_size(RESOURCE), pan_alignment(RESOURCE));
+    const struct mali_ptr p = mali_take(descriptors, 4 * pan_size(RESOURCE), pan_alignment(RESOURCE));
     if (!p.gpu) return false;
     struct mali_resource_packed *r = p.cpu;
     memset(r, 0, 4 * sizeof(*r)); /* the hardware counts tables in fours */
@@ -73,7 +73,7 @@ uint64_t mali_texture_layout(const struct mali_texture *t, struct mali_place lev
     return i.plane.layout.data_size_B;
 }
 
-uint32_t mali_texture_describe(const struct mali_tables *tables, struct mali_pool *pool, const struct mali_texture *t, uint64_t pixels, uint32_t index) {
+uint32_t mali_texture_describe(const struct mali_tables *tables, struct mali_pool *descriptors, const struct mali_texture *t, uint64_t pixels, uint32_t index) {
     struct mali_image i;
     if (index < MALI_EMPTY_TEXTURES || (uint64_t)index + 1 + t->levels > tables->textures || !mali_image_make(t, pixels, &i)) return 0;
     struct mali_texture_packed *entry = (struct mali_texture_packed *)tables->texture.cpu + index;
@@ -87,7 +87,7 @@ uint32_t mali_texture_describe(const struct mali_tables *tables, struct mali_poo
             if (t->dimension == MALI_TEXTURE_DIMENSION_CUBE) view.dim = MALI_TEXTURE_DIMENSION_2D;
             if (t->dimension == MALI_TEXTURE_DIMENSION_3D) view.last_layer_or_z_slice = u_minify(t->depth, n - 1) - 1;
         }
-        const struct mali_ptr at = mali_take(pool, GENX(pan_texture_estimate_payload_size)(&view), GENX(pan_texture_get_payload_alignment)(&view));
+        const struct mali_ptr at = mali_take(descriptors, GENX(pan_texture_estimate_payload_size)(&view), GENX(pan_texture_get_payload_alignment)(&view));
         if (!at.gpu) return 0;
         const struct pan_ptr payload = {.cpu = at.cpu, .gpu = at.gpu};
         struct mali_texture_packed packed;
@@ -164,19 +164,19 @@ bool mali_program_make(struct mali_program *p, const struct mali_function *f, st
 }
 
 /* The registers that the hardware loads: what is bound, then the constants that the compiler put there */
-static uint64_t registers(struct mali_pool *pool, const struct mali_function *f, uint32_t *table, unsigned *count) {
+static uint64_t registers(struct mali_pool *descriptors, const struct mali_function *f, uint32_t *table, unsigned *count) {
     const struct mali_bindings *b = &f->bindings;
     const unsigned words = f->info.fau.count;
     uint32_t value[PAN_MAX_PUSH] = {0}, more[ARRAY_SIZE(b->in_memory)];
     struct mali_ptr memory = {0};
-    if (b->more && !(memory = mali_take(pool, 4 * b->more, 64)).gpu) return 0;
+    if (b->more && !(memory = mali_take(descriptors, 4 * b->more, 64)).gpu) return 0;
     memcpy(&table[MALI_WORD_MORE], &memory.gpu, 8);
     mali_bindings_fill(b, table, value, more);
     if (b->more) memcpy(memory.cpu, more, 4 * b->more);
     pan_fau_foreach_imm(&f->info.fau, i) value[i] = f->info.fau.words[i].constant;
     *count = DIV_ROUND_UP(words, 2);
     if (!words) return 64; /* nobody reads it, but 0 means that there was no memory */
-    const struct mali_ptr at = mali_take(pool, 8 * *count, 16);
+    const struct mali_ptr at = mali_take(descriptors, 8 * *count, 16);
     if (at.gpu) memcpy(at.cpu, value, 8 * *count);
     return at.gpu;
 }
@@ -204,7 +204,7 @@ static uint64_t storage(struct mali_chain *c, const struct mali_function *f, con
         if (!at.gpu) return 0;
         info.wls.ptr = at.gpu, info.wls.size = size, info.wls.instances = n;
     }
-    const struct mali_ptr at = mali_take(c->pool, pan_size(LOCAL_STORAGE), pan_alignment(LOCAL_STORAGE));
+    const struct mali_ptr at = mali_take(c->descriptors, pan_size(LOCAL_STORAGE), pan_alignment(LOCAL_STORAGE));
     if (!at.gpu) return 0;
     struct mali_local_storage_packed packed;
     GENX(pan_emit_tls)(&info, &packed);
@@ -218,7 +218,7 @@ uint64_t mali_storage(struct mali_chain *c, const struct mali_function *f) { ret
 bool mali_environment(struct mali_chain *c, struct MALI_SHADER_ENVIRONMENT *e, const struct mali_function *f, uint64_t descriptor, const struct mali_tables *tables,
                       uint32_t *words, const uint32_t groups[3]) {
     unsigned count;
-    const uint64_t fau = registers(c->pool, f, words, &count), local = storage(c, f, groups);
+    const uint64_t fau = registers(c->descriptors, f, words, &count), local = storage(c, f, groups);
     if (!fau || !local) return false;
     e->resources = tables->gpu, e->shader = descriptor, e->thread_storage = local, e->fau = count ? fau : 0, e->fau_count = count;
     return true;
@@ -226,10 +226,10 @@ bool mali_environment(struct mali_chain *c, struct MALI_SHADER_ENVIRONMENT *e, c
 
 /* Puts the job at the end of the chain. It starts when those it waits for are done, whatever their order in the chain. The numbers of jobs
  * end at 65,535: those after that have none, and nobody can wait for them */
-unsigned mali_add(struct mali_chain *c, struct mali_ptr job, enum mali_job_type type, const unsigned after[2]) {
+unsigned mali_add(struct mali_chain *c, struct mali_ptr job, enum mali_job_type type, const unsigned after[2], bool fills_next) {
     struct mali_job_header_packed packed;
     pan_pack(&packed, JOB_HEADER, h) {
-        h.type = type, h.index = ++c->jobs <= UINT16_MAX ? c->jobs : 0;
+        h.type = type, h.index = ++c->jobs <= UINT16_MAX ? c->jobs : 0, h.suppress_prefetch = fills_next;
         h.dependency_1 = after[0] == MALI_NOTHING ? 0 : after[0], h.dependency_2 = after[1] == MALI_NOTHING ? 0 : after[1];
     }
     memcpy(job.cpu, &packed, sizeof(packed));
@@ -267,9 +267,7 @@ unsigned mali_dispatch(struct mali_chain *c, const struct mali_dispatch *d) {
         p.compute = e;
     }
     memcpy(job.cpu, &packed, sizeof(packed));
-    const unsigned number = mali_add(c, job, MALI_JOB_TYPE_COMPUTE, d->after);
-    if (d->fills_next) c->last[4] |= 1u << 11; /* Suppress Prefetch */
-    return number;
+    return mali_add(c, job, MALI_JOB_TYPE_COMPUTE, d->after, d->fills_next);
 }
 
 void mali_words_grid(uint32_t *words, const uint32_t groups[3], const uint32_t group[3], const uint32_t *grid) {

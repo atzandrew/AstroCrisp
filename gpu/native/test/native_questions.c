@@ -10,7 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "panfrost.h"
+#include "kernel.h"
 
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
@@ -23,8 +23,8 @@ const struct nir_shader_compiler_options *mf_nir_options(struct mf_device *devic
 enum { GROUP = 16, PICTURES = 64, SAMPLERS = 2048 };
 static uint32_t textures = 4096;
 static struct mali_gpu gpu;
-static unsigned plain = 0, code_flags = MEMORY_CODE, local_flags = MEMORY_GPU_ONLY;
-static struct mali_pool pool = {gpu_block, &plain}, code = {gpu_block, &code_flags}, local = {gpu_block, &local_flags};
+static unsigned plain = 0, code_flags = MEMORY_CODE, local_flags = MEMORY_GPU_ONLY, read_flags = MEMORY_READ;
+static struct mali_pool pool = {gpu_block, &plain}, code = {gpu_block, &code_flags}, local = {gpu_block, &local_flags}, descriptors = {gpu_block, &read_flags};
 static struct mali_tables tables;
 static struct memory pictures, out, in;
 static struct mali_stacks stacks;
@@ -43,14 +43,14 @@ static const struct mali_texture PICTURE = {.format = PIPE_FORMAT_R32G32B32A32_U
 static uint32_t picture(unsigned k, uint32_t index) {
     uint32_t (*texel)[4] = (void *)((uint8_t *)pictures.at.cpu + 256 * k);
     for (unsigned i = 0; i < 16; i++) texel[i][0] = k + 1, texel[i][1] = i % 4, texel[i][2] = i / 4, texel[i][3] = 7;
-    const uint32_t h = mali_texture_describe(&tables, &pool, &PICTURE, pictures.at.gpu + 256 * k, index);
+    const uint32_t h = mali_texture_describe(&tables, &descriptors, &PICTURE, pictures.at.gpu + 256 * k, index);
     NEED(h);
     return h;
 }
 
 static void start(void) {
     if (!gpu_open(&gpu)) { say("WRONG", "no GPU"); exit(1); }
-    NEED(mali_tables_make(&tables, &pool, gpu_memory(32ull * textures, 0).at, textures, gpu_memory(32 * SAMPLERS, 0).at, SAMPLERS));
+    NEED(mali_tables_make(&tables, &descriptors, gpu_memory(32ull * textures, MEMORY_READ).at, textures, gpu_memory(32 * SAMPLERS, MEMORY_READ).at, SAMPLERS));
     NEED((pictures = gpu_memory(256 * PICTURES, 0)).at.gpu && (out = gpu_memory(1 << 20, 0)).at.gpu && (in = gpu_memory(1 << 20, 0)).at.gpu);
     mali_sampler_describe(&tables, &(struct mali_sampler){.normalized = 1, .lod_max = 31}, 0);
     const uint64_t nothing = MALI_NULL_ADDRESS;
@@ -84,24 +84,19 @@ static struct mali_program program(nir_builder *b, bool loop) {
     NIR_PASS(_, nir, nir_lower_compute_system_values, &none);
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     if (!mali_finish(nir, f, err, sizeof(err))) { say("WRONG", "%s", err); exit(1); }
-    NEED(mali_program_make(&p, f, &code, &pool));
+    NEED(mali_program_make(&p, f, &code, &descriptors));
     return p;
 }
 
 static struct mali_chain chain;
-static void fresh(void) { chain = (struct mali_chain){.gpu = &gpu, .pool = &pool, .local = &local, .stacks = stacks}; }
+static void fresh(void) { chain = (struct mali_chain){.gpu = &gpu, .pool = &pool, .descriptors = &descriptors, .local = &local, .stacks = stacks}; }
 static unsigned job(const struct mali_program *p, unsigned threads, unsigned after) {
     const unsigned n = mali_dispatch(&chain, &(struct mali_dispatch){.program = p, .tables = &tables, .words = words, .groups = {threads / GROUP, 1, 1}, .after = {after}});
     NEED(n && n != MALI_NOTHING);
     return n;
 }
 /* NULL if all went well, or the fault */
-static const char *go(void) {
-    const bool ended = gpu_run(chain.first, false, 5000);
-    if (dry) return NULL;
-    const char *fault = gpu_fault(chain.first);
-    return fault ? fault : ended ? NULL : "did not end";
-}
+static const char *go(void) { return gpu_run(&(struct mali_work){.first = chain.first}, 5000); }
 static const char *run(const struct mali_program *p, unsigned threads) { return fresh(), job(p, threads, 0), go(); }
 
 static const uint32_t *clean(void) { return memset(out.at.cpu, 0xee, out.size); }
@@ -169,7 +164,7 @@ static void q_samplers(void) {
     const struct mali_texture t = {.format = PIPE_FORMAT_R16G16B16A16_FLOAT, .dimension = MALI_TEXTURE_DIMENSION_2D, .width = 2, .height = 1, .depth = 1, .layers = 1, .levels = 1, .samples = 1, .row_bytes = 64};
     static const uint16_t half[8] = {0, 0, 0, 0, 0x4400, 0x4400, 0x4400, 0x4400}; /* 0 and 4 */
     memcpy(pictures.at.cpu, half, sizeof(half));
-    const uint32_t handle = mali_texture_describe(&tables, &pool, &t, pictures.at.gpu, 32);
+    const uint32_t handle = mali_texture_describe(&tables, &descriptors, &t, pictures.at.gpu, 32);
     uint32_t *const m = in.at.cpu;
     for (unsigned i = 0; i < 4; i++) m[i] = mali_sampler_describe(&tables, &(struct mali_sampler){.normalized = 1, .min_linear = i % 2, .mag_linear = i % 2}, at[i]);
     nir_builder b = shader("samplers");
