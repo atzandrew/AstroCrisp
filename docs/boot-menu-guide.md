@@ -83,7 +83,7 @@ image's SHA-256 after copying; `blockdev --setrw`, `dd`, `blockdev --setro` on t
 | "The Astro restarts in half a minute" | it failed after Linux's drivers had the hardware. The line above says why. It restarts into the menu |
 | Debian's start ends in the rescue shell | **the tripwire**: the last start of Debian did not get to the end (`state` was not `OK`), for example because it was restarted too early. `reboot -f` there; the next start is normal. In scripts, wait for `OK` before restarting Debian |
 | Wi-Fi missing in macOS | the chip is powered by Debian's `astro-wifi` during `macos.sh`, not by macOS |
-| No USB link after a restart | replug the cable. If the computer sees the gadget but the link has no carrier, the Astro is stuck: hold the power key |
+| No USB link after a restart | if the computer sees the gadget but the link has no carrier, the Astro is most likely **waiting in the menu**, which does not open the link: press `D`, also when the screen is dark. Else replug the cable; last, hold the power key |
 | The menu itself does not come | fastboot, with an image from astro-linux618 or an earlier `boot-menu.img` |
 
 **Logs.** `dmesg` in Debian shows the menu's lines (`bootmenu:`) when Debian was started by it. A failed start of macOS writes to pmsg, which Debian saves in `/var/lib/systemd/pstore`.

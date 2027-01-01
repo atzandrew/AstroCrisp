@@ -4,7 +4,8 @@ A small Linux in `boot_a` that asks for Debian, macOS or a rescue shell, before 
 **How to use, change, flash and repair it: [boot-menu-guide.md](../docs/boot-menu-guide.md).**
 
 **Is in the Astro's `boot_a` since 2026-12-31** and works there: picture, keyboard, macOS chosen by key (its desktop about 40 seconds later), and Debian on its own.
-Not tried there: the volume and power keys, the rescue shell, and damaged or missing files. After a kexec from Debian (`try.py`) the panel stays dark, as the menu draws in the
+The version with Power off and Ctrl+Alt+Backspace is there since the same day; only its countdown to Debian was seen so far.
+Not tried there: those two, the volume and power keys, the rescue shell by key, and damaged or missing files. After a kexec from Debian (`try.py`) the panel stays dark, as the menu draws in the
 way the boot loader leaves the display.
 
 | Choice | What happens |
