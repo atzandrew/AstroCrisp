@@ -8,7 +8,7 @@ rm -rf "$OUT/malum"; cp -r "$OLD/malum" "$OUT/"; METAL=$OLD/mali-g610/metal
 cp "$METAL/mali_imageblock.c" "$OUT/"; patch -s -d "$OUT" -p0 < /native/imageblock.patch
 RT="$OUT/malum/drivers/v3d71/air2v3d/runtime"; M=/w/mesa-src; B=/w/mesa-build
 INC=(-I"$RT" -I/native -I"$METAL" -I/malum/drivers/v3d71/metal/v3d -I/malum/drivers/v3d71/metal/compositor)
-for d in include src src/compiler src/compiler/nir src/util src/panfrost src/panfrost/compiler src/panfrost/model src/panfrost/shared src/gallium/include src/gallium/auxiliary; do
+for d in include src src/compiler src/compiler/nir src/util src/panfrost src/panfrost/{compiler,model,shared,lib,genxml} src/gallium/include src/gallium/auxiliary; do
   INC+=(-isystem "$M/$d" -isystem "$B/$d"); done
 DEFS=$(python3 -c 'import json, shlex, sys
 c = next(e for e in json.load(open(sys.argv[1])) if e["file"].endswith("panfrost/pan_shader.c"))

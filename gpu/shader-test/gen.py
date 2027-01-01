@@ -4,13 +4,16 @@ For each case OUT/NAME.case (inputs, for reference.cpp and run_cases.c) and OUT/
 What a function takes is in its AIR metadata. Buffers and textures get made-up contents that fit the types there.
 
 Keys: c=SET (function constants, 0: all 0, 1: all 1, else a mix), k=INDEX:VALUE/INDEX:VALUE... (set these, on top), s=SEED, i=WxH (pixels in the imageblock, else as threads), t=WxHxD (threads in a
-group), g=WxHxD (groups), l=N (lanes in a SIMD group: 16 for the GPU, 4 for on_cpu), r=LOW:HIGH (range of floats), b=BUFFER.OFFSET:TYPE:VALUE/... (put a value into a buffer), w=WxH (texture size)
+group), g=WxHxD (groups), l=N (lanes in a SIMD group: 16 for the GPU, 4 for on_cpu), r=LOW:HIGH (range of floats), b=BUFFER.OFFSET:TYPE:VALUE/... (put a value into a buffer), w=WxH (texture size),
+b=BUFFER.OFFSET:gamma:POWER (a table of 32,768 halves, entry i is for the half with the bits 2 * i), v=NAME (this input of a fragment function is the pixel's position),
+p=N (a vertex function's outputs from 8 * N on)
 """
 import math
 import random
 import re
 import signal
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
@@ -21,8 +24,8 @@ SYSTEM = {"air.thread_position_in_grid": 0, "air.thread_position_in_threadgroup"
           "air.threads_per_threadgroup": 3, "air.dispatch_threads_per_threadgroup": 3, "air.threadgroups_per_grid": 4,
           "air.thread_index_in_threadgroup": 5, "air.thread_index_in_simdgroup": 6, "air.simdgroup_index_in_threadgroup": 7,
           "air.simdgroups_per_threadgroup": 8, "air.thread_index_in_quadgroup": 9, "air.quadgroup_index_in_threadgroup": 10, "air.front_facing": 11,
-          "air.threads_per_simdgroup": 12, "air.threads_per_grid": 13}
-ZERO, TARGET, THREADGROUP = 6, 7, 8
+          "air.threads_per_simdgroup": 12, "air.threads_per_grid": 13, "air.vertex_id": 14, "air.instance_id": 15}
+ZERO, TARGET, THREADGROUP, ATTRIBUTE = 6, 7, 8, 9
 
 
 class Skip(Exception):
@@ -371,6 +374,79 @@ def vertex_shader(varyings):
     return VERTEX % (", ".join(types), len(types), "\n".join(body), ", ".join(refs), "\n".join(md))
 
 
+def wrapped_vertex(module, chosen, wide, tall):
+    """The module with a function around the vertex function: vertex i of instance n goes to the middle of pixel (i, n), and the outputs 'chosen', the
+    position among them, go to the fragment function. chosen: (number, tag, type name)"""
+    several = re.match(r"^<?\{(.*)\}>?$", module.returns)
+    fields = split(several[1]) if several else [module.returns]
+    inputs = module.node(module.inputs) if module.inputs != "!{}" else []
+    n = len(module.params)
+    types = ["<4 x float>"] + [fields[i] for i, _, _ in chosen]
+    whole = "<{ %s }>" % ", ".join(types)
+    body = ["define %s @test_wrapper(%s) {" % (whole, ", ".join("%s %%a%d" % (p, i) for i, p in enumerate(module.params + ["i32", "i32"]))),
+            '  %%all = call %s @"%s"(%s)' % (module.returns, module.function, ", ".join("%s %%a%d" % (p, i) for i, p in enumerate(module.params)))]
+    for axis, size, sign in ((0, wide, 1), (1, tall, -1)):
+        body += ["  %%f%d = call float @air.convert.f.f32.u.i32(i32 %%a%d)" % (axis, n + axis), "  %%g%d = fadd float %%f%d, 5.0e-01" % (axis, axis),
+                 "  %%h%d = fmul float %%g%d, %e" % (axis, axis, sign * 2 / size), "  %%i%d = fadd float %%h%d, %e" % (axis, axis, -sign)]
+    body += ["  %j0 = insertelement <4 x float> <float 0.0, float 0.0, float 5.0e-01, float 1.0>, float %i0, i32 0", "  %j1 = insertelement <4 x float> %j0, float %i1, i32 1",
+             "  %%r0 = insertvalue %s undef, <4 x float> %%j1, 0" % whole]
+    for k, (i, _, _) in enumerate(chosen):
+        value = "%%v%d" % k if several else "%all"
+        if several:
+            body.append("  %s = extractvalue %s %%all, %d" % (value, module.returns, i))
+        body.append("  %%r%d = insertvalue %s %%r%d, %s %s, %d" % (k + 1, whole, k, fields[i], value, k + 1))
+    body += ["  ret %s %%r%d" % (whole, len(chosen)), "}"]
+    if not any("@air.convert.f.f32.u.i32(" in line and line.startswith("declare") for line in module.lines):
+        body.append("declare float @air.convert.f.f32.u.i32(i32)")
+    node = 900000
+    md = ['!%d = !{ptr @test_wrapper, !%d, !%d}' % (node, node + 1, node + 2), '!%d = !{%s}' % (node + 1, ", ".join("!%d" % (node + 3 + i) for i in range(len(chosen) + 1))),
+          '!%d = !{%s}' % (node + 2, ", ".join(inputs + ["!%d" % (node + 50), "!%d" % (node + 51)])), '!%d = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"place"}' % (node + 3)]
+    md += ['!%d = !{!"air.vertex_output", !"%s", !"air.arg_type_name", !"%s", !"air.arg_name", !"v%d"}' % (node + 4 + i, tag, name, i) for i, (_, tag, name) in enumerate(chosen)]
+    md += ['!%d = !{i32 %d, !"air.%s", !"air.arg_type_name", !"uint", !"air.arg_name", !"test_%d"}' % (node + 50 + i, n + i, kind, i) for i, kind in enumerate(("vertex_id", "instance_id"))]
+    lines, triple = [], ""
+    for line in module.lines:
+        if line.startswith("target triple"):  # opt does not know it
+            triple = line
+            continue
+        if re.match(r'define .*@"?%s"?\(' % re.escape(module.function), line):
+            line = re.sub(r"(#\d+ )?\{$", r"alwaysinline \1{", line)
+        lines.append("!air.vertex = !{!%d}" % node if line.startswith("!air.vertex = ") else line)
+    made = subprocess.run(["opt", "-S", "-passes=always-inline", "-o", "-"], input="\n".join(lines + body + md).encode(), capture_output=True)
+    if made.returncode:
+        raise Skip("the wrapper: " + made.stderr.decode()[:200])
+    made = subprocess.run(["llvm-as", "-o", "-"], input=(triple + "\n" + made.stdout.decode()).encode(), capture_output=True)
+    if made.returncode:
+        raise Skip("the wrapper: " + made.stderr.decode()[:300])
+    return made.stdout
+
+
+def fragment_shader(inputs):
+    """AIR that writes each input to a target of its own. inputs: (tag, type name)"""
+    params, body, last, whole = [], [], "undef", "{ %s }" % ", ".join(["<4 x float>"] * len(inputs))
+    outputs, refs = [], []
+    for i, (tag, name) in enumerate(inputs):
+        kind, rows, _, _ = shape(name)
+        one, many = {"half": "half", "float": "float"}[kind], "%d x " % rows
+        params.append("%s %%a%d" % (one if rows == 1 else "<%s%s>" % (many, one), i))
+        value, t = "%%a%d" % i, "float" if rows == 1 else "<%sfloat>" % many
+        if kind == "half":
+            body.append("  %%e%d = fpext %s to %s" % (i, params[-1], t))
+            value = "%%e%d" % i
+        if rows == 1:
+            body.append("  %%w%d = insertelement <4 x float> zeroinitializer, float %s, i32 0" % (i, value))
+        else:
+            body.append("  %%w%d = shufflevector %s %s, %s zeroinitializer, <4 x i32> <%s>" % (i, t, value, t, ", ".join("i32 %d" % (k if k < rows else rows) for k in range(4))))
+        body.append("  %%r%d = insertvalue %s %s, <4 x float> %%w%d, %d" % (i, whole, last, i, i))
+        last = "%%r%d" % i
+        outputs.append('!%d = !{!"air.render_target", i32 %d, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"t%d"}' % (10 + i, i, i))
+        refs.append('!%d = !{i32 %d, !"air.fragment_input", !"%s", !"air.center", !"air.perspective", !"air.arg_type_name", !"%s", !"air.arg_name", !"v%d"}' % (30 + i, i, tag, name, i))
+    head = VERTEX.split("define")[0]
+    n = range(len(inputs))
+    return head + "\n".join(["define %s @test_fragment(%s) {" % (whole, ", ".join(params))] + body + ["  ret %s %s" % (whole, last), "}", "!air.version = !{!0}", "!air.language_version = !{!1}",
+        "!air.fragment = !{!2}", "!0 = !{i32 2, i32 9, i32 0}", '!1 = !{!"Metal", i32 4, i32 1, i32 0}', "!2 = !{ptr @test_fragment, !3, !4}",
+        "!3 = !{%s}" % ", ".join("!%d" % (10 + i) for i in n), "!4 = !{%s}" % ", ".join("!%d" % (30 + i) for i in n)] + outputs + refs) + "\n"
+
+
 def blob(data):
     return struct.pack("<I", len(data)) + data + b"\0" * (-len(data) % 4)
 
@@ -381,7 +457,7 @@ def numbers(*v):
 
 def case(out, name, ll, air, keys):
     module = Module(ll)
-    if module.stage not in ("kernel", "fragment"):
+    if module.stage not in ("kernel", "fragment", "vertex"):
         raise Skip(module.stage)
     seed = int(keys.get("s", 1))
     rng = random.Random("%s %d" % (module.function, seed))
@@ -403,7 +479,8 @@ def case(out, name, ll, air, keys):
             threads = [1, 1, 1]
     puts = [re.match(r"(\d+)\.(\d+):(\w+):(.*)", p).groups() for p in filter(None, keys.get("b", "").split("/"))]
     buffers, textures, samplers, args, group_memory, varyings, pixel = [], [], [], [], [], [], 0
-    wide, tall = 48, 32
+    wide, tall = (16, 4) if module.stage == "vertex" else (48, 32)
+    attributes = 0
     target_formats, reads_target = {}, False
     entries = []
 
@@ -439,7 +516,12 @@ def case(out, name, ll, air, keys):
                 data[at:] = (bytes(data[:at]) * (len(data) // at + 1))[at:len(data)]
                 break
         for b, offset, t, v in puts:
-            if int(b) == slot != 255:
+            if int(b) == slot != 255 and t == "gamma":  # entry i belongs to the half with the bits 2 * i
+                for i in range(32768):
+                    x = struct.unpack("<e", struct.pack("<H", 2 * i))[0]
+                    y = min(abs(x) ** float(v), 65504.) if math.isfinite(x) else 0.
+                    struct.pack_into("<e", data, int(offset) + 2 * i, math.copysign(y, x))
+            elif int(b) == slot != 255:
                 v = [float(x) if t in ("half", "float") else int(x, 0) for x in v.split(",")]
                 struct.pack_into("<%d%s" % (len(v), SCALAR[t][0]), data, int(offset), *v)
         buffers[own] = (slot, int(writes), bytes(data), type_name)
@@ -503,8 +585,15 @@ def case(out, name, ll, air, keys):
                     a, b = b, a
                 dx, dy = (0, 0) if flat else ((b - a) / wide, rng.uniform(-.2, .2) / tall) if c % 2 == 0 else (rng.uniform(-.2, .2) / wide, (b - a) / tall)
                 planes[c], planes[4 + c], planes[8 + c] = a, dx, dy
+            if after(node, "air.arg_name") == keys.get("v"):
+                planes = [0.0] * 4 + [1.0, 0.0, 0.0, 0.0] + [0.0, 1.0, 0.0, 0.0]
             args.append((3, 0, components, bits, struct.pack("<12f", *planes), predicate))
             varyings.append((tag, type_name, planes))
+        elif kind == "air.vertex_input":
+            if plain[0] not in ("half", "float"):
+                raise Skip("an attribute of " + plain[0])
+            args.append((ATTRIBUTE, after(node, "air.location_index"), components, bits, struct.pack("<I", 16 * attributes), predicate))
+            attributes += 1
         elif kind == "air.position":
             args.append((4, 0, 4, 32, b"", predicate))
         elif kind == "air.render_target":
@@ -538,8 +627,34 @@ def case(out, name, ll, air, keys):
             results.append((node[1], plain[1], 8 * SCALAR[plain[0]][1]))
         for i in range(max(target_formats, default=-1)):
             target_formats.setdefault(i, 115)
+    vertices, code = b"", Path(air).read_bytes()
+    if module.stage == "vertex":
+        found = []
+        for i, ref in enumerate(module.node(module.outputs)):
+            node = words(module.node(ref))
+            if node[0] == "air.function_constant":
+                try:
+                    if is_off(module, fixed, node):
+                        continue
+                except Skip:
+                    pass  # worked out from several constants. The function returns something in any case
+                node = node[2:]
+            type_name = after(node, "air.arg_type_name")
+            if node[0] not in ("air.position", "air.vertex_output", "air.point_size") or shape(type_name)[0] not in ("half", "float"):
+                raise Skip(node[0] + " " + type_name)
+            found.append((i, node[1] if node[0] == "air.vertex_output" else "generated(7real_%02df)" % i, type_name))
+        part = int(keys.get("p", 0))  # eight targets at a time
+        found = found[8 * part:8 * part + 8]
+        if not found:
+            raise Skip("no part %d" % part)
+        code = wrapped_vertex(module, found, wide, tall)
+        (out / (name + ".vertex.ll")).write_text(fragment_shader([f[1:] for f in found]))
+        for k, (i, _, type_name) in enumerate(found):
+            kind, rows, _, _ = shape(type_name)
+            target_formats[k] = 125
+            results.append((k + 256 * i, rows, 8 * SCALAR[kind][1]))
+        vertices = struct.pack("<%df" % (4 * attributes * wide), *[rng.uniform(low, high) for _ in range(4 * attributes * wide)])
     library(module, fixed, out / (name + ".ll"))
-    vertices = b""
     if module.stage == "fragment":
         (out / (name + ".vertex.ll")).write_text(vertex_shader([v[:2] for v in varyings]))
         for x, y in ((-1, -1), (-1, 3), (3, -1)):  # clockwise, so that its front is what is seen
@@ -547,7 +662,7 @@ def case(out, name, ll, air, keys):
             vertices += struct.pack("<4f", x, y, .5, 1)
             for _, _, p in varyings:
                 vertices += struct.pack("<4f", *[p[c] + p[4 + c] * at[0] + p[8 + c] * at[1] for c in range(4)])
-    data = numbers(module.stage == "fragment") + blob(name.encode()) + blob(module.function.encode()) + blob(Path(air).read_bytes())
+    data = numbers(["kernel", "fragment", "vertex"].index(module.stage)) + blob(name.encode()) + blob(b"test_wrapper" if module.stage == "vertex" else module.function.encode()) + blob(code)
     data += numbers(len(fixed)) + b"".join(numbers(i) + v for i, v, _, _ in fixed)
     data += numbers(len(buffers)) + b"".join(numbers(slot, w) + blob(d) for slot, w, d, _ in buffers)
     data += numbers(len(textures)) + b"".join(numbers(*t[:7]) + blob(t[7]) for t in textures)
@@ -557,15 +672,15 @@ def case(out, name, ll, air, keys):
     grid = [int(v) for v in keys["d"].split("x")] if "d" in keys else [0, 0, 0]  # dispatchThreads
     data += numbers(*groups, *threads, *imageblock, *grid, int(keys.get("l", 16)))
     data += numbers(len(group_memory)) + b"".join(numbers(*g) for g in group_memory)
-    data += numbers(wide, tall, len(target_formats)) + b"".join(numbers(i, f) + blob(target_picture(rng, wide, tall, f)) for i, f in sorted(target_formats.items()))
-    data += b"VERTEX  " if module.stage == "fragment" else blob(b"")
-    tail = blob(vertices) + numbers(16 * (1 + len(varyings)))
+    data += numbers(wide, tall, len(target_formats)) + b"".join(numbers(i, f) + blob(bytes(16 * wide * tall) if f == 125 else target_picture(rng, wide, tall, f)) for i, f in sorted(target_formats.items()))
+    data += b"VERTEX  " if module.stage != "kernel" else blob(b"")
+    tail = blob(vertices) + numbers(16 * (attributes if module.stage == "vertex" else 1 + len(varyings)))
     tail += numbers(len(args)) + b"".join(numbers(*a[:4]) + blob(a[4]) + blob(a[5]) for a in args)
     tail += numbers(len(results)) + b"".join(numbers(*r) for r in results)
     (out / (name + ".head")).write_bytes(data)
     (out / (name + ".tail")).write_bytes(tail)
     kinds = [t for _, w, _, t in buffers if w] + ["uint16" if t[5] == 113 else "half:%dx%dx%d" % t[2:5] for t in textures if t[6]] 
-    kinds += [{113: "uint16", 123: "uint", 115: "half:%dx%dx1" % (wide, tall)}[f] for _, f in sorted(target_formats.items())]
+    kinds += [{113: "uint16", 123: "uint", 125: "float", 115: "half:%dx%dx1" % (wide, tall)}[f] for _, f in sorted(target_formats.items())]
     (out / (name + ".kinds")).write_text("\n".join(kinds))
 
 

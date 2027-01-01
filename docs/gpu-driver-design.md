@@ -322,7 +322,7 @@ Each has to be passed before the next begins.
 |---|---|---|
 | 0 | In today's driver: the errata bit, the hard reset, and three faults (a finished job taken for a failed one, a fault bit left behind for the next job, 1 ms of patience where Linux and Arm have about 100) | The tests of today still pass on the Astro. *State:* the GPU tests do, from a RAM disk (1,000 jobs, 15 drawings, a job that must fail), and the desktop runs on it without a GPU fault (minutes, not days) |
 | 1 | Under Debian: the new pointers and bindings, a compute job, and a rectangle with a texture from an argument buffer read by the GPU | Right to the pixel, on Linux's `panfrost`, and the questions below are answered. *State:* passed on 2026-12-31 |
-| 2 | Under Debian: the window server's shaders, then blending, depth, 4 samples, queries, 65,536 draws, a pass without draws | The 15 cases of the device test, each channel within 1 of 255. Each shader's result compared with a run on the CPU. CPU time for a draw below Gallium's |
+| 2 | Under Debian: the window server's shaders, then blending, depth, 4 samples, queries, 65,536 draws, a pass without draws | The 15 cases of the device test, each channel within 1 of 255. Each shader's result compared with a run on the CPU. CPU time for a draw below Gallium's. *State:* passed on 2026-12-31, [with what is left open](#results-of-step-2) |
 | 3 | Kernel driver: memory, queues, timelines, priorities, faults, errata | The model tests, then on the Astro: many programs at once, a job that never ends, a program killed in the middle of a job, 10,000 soft stops of each kind |
 | 4 | Metal: compute, then drawing | All of `gpu/metal-test`, with `claims` changed to the honest answers |
 | 5 | Programs, then the window server | Desktop, Safari and System Settings without refused passes; a moved window at least as fast as today (6.9 ms of the GPU a picture); a long run without a restart of the GPU |
@@ -341,6 +341,34 @@ Under Debian first, then with the RAM disk, then on the desktop. Since 2026-12-3
   recorded in macOS. All give the same bytes under Debian, in about a minute. The new driver has to do the same; where it rounds in another
   way, the difference has to be explained.
 - **Shapes** (`gpu/shader-test/shapes.c`): 1,920 grids. Each new feature gets odd and tiny sizes like that from the start.
+
+### Results of step 2
+
+On the Astro under Debian, 2026-12-31, each with linear and with tiled textures:
+
+- **The window server's shaders** (`native_windows`): the 14 cases of the device test are within 1 of 255. The 15th, 65,536 triangles, is right as 1, 1,024, 16,384, 32,768 and
+  65,536 draws in one pass. A job has 16 bits for its number, so those after 65,535 get 0. The hardware takes that, and nobody can wait for them.
+- **States** (`native_states`): 216 checks of every sample. Blending (19 equations, five kinds of target), alpha to coverage and alpha to one with every way to blend, depth, stencil, 4 samples with every way to load, store and resolve,
+  attributes, interpolation, clipping, culling, counting, a pass without draws, and a target that is only read.
+- **Each fragment function** of SkyLight and QuartzCore (172, three sets of constants, 507 cases) against the same AIR run by a processor: all 669 results are right.
+  One function takes the bits of a half as an index into a table. The last bit of its division is left open by fast-math, so the test gives it a smooth table, as a gamma table is. With random
+  numbers in the table, an index that is one off looked like a wrong result.
+  This found a fault: a target that the hardware can't blend can't be written in part either, and now the shader does it.
+- **Each vertex function** of the two libraries (47, three sets of constants, 153 cases), compared in the same way: all 621 results are right, with a limit of 0.002. Each vertex is a point on
+  a pixel of its own, and a fragment function of ours writes down what it gets. So the way from one function to the other is tested too, and not where the function itself puts the vertex on the
+  screen: its position is compared as a number. The tables in which the stroke functions search are made by hand, since random ones send them outside of their buffers.
+- **CPU time**, on the same A76 core. Each draw of the native driver writes all of its state anew; it does not look for what is unchanged yet.
+
+| CPU time of a draw | µs |
+|---|---|
+| Native | 0.72 to 1.06 |
+| Gallium (Debian's Mesa 26.1.6, OpenGL ES), a uniform changes | 1.97 |
+| Gallium, only the first vertex changes | 1.17 |
+| Gallium, all draws in one call, nothing changes | 0.95 |
+
+Left open:
+
+- Constants moved into registers before the shader starts, weak early kill with depth writes, and reordering of opaque triangles are neither in nor measured.
 
 ### Questions for step 1, answered
 

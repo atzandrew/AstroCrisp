@@ -79,7 +79,7 @@ static void compile(int fd, const uint8_t *bitcode, size_t size, const char *nam
     static struct mali_function f;
     struct mali_air_cs_config shape = {.local_size = {8, 8, 1}};
     if (group) shape.local_size[0] = shape.local_size[1] = group, shape.combine_threads = group * group > MALI_COMBINED_THREADS, shape.bounded_grid = bounded;
-    if (!mali_compile(bitcode, size, name, &constants, NULL, &shape, NULL, &f, err, sizeof(err))) { say(fd, "refused", err); return; }
+    if (!mali_compile(&(struct mali_source){bitcode, size, name, &constants}, &shape, &f, err, sizeof(err))) { say(fd, "refused", err); return; }
     char text[200];
     snprintf(text, sizeof(text), "%u bytes, %u registers, %u bytes of stack, %u words + %u in memory, %u fau", f.code.size, f.info.work_reg_count, f.info.tls_size,
              f.bindings.registers, f.bindings.more, f.info.fau.count);

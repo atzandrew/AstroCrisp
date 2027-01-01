@@ -36,6 +36,7 @@ bool mali_tables_make(struct mali_tables *t, struct mali_pool *pool, struct mali
     memset(r, 0, 4 * sizeof(*r)); /* the hardware counts tables in fours */
     pan_pack(&r[MALI_TABLE_TEXTURE], RESOURCE, c) c.address = texture.gpu, c.size = (uint64_t)ENTRY * textures;
     pan_pack(&r[MALI_TABLE_SAMPLER], RESOURCE, c) c.address = sampler.gpu, c.size = (uint64_t)ENTRY * samplers;
+    memcpy(t->entry, r, sizeof(t->entry));
     t->gpu = p.gpu | 4;
     return true;
 }
@@ -53,6 +54,13 @@ bool mali_image_make(const struct mali_texture *t, uint64_t pixels, struct mali_
     if (!i->image.mod_handler || !pan_image_layout_init(PAN_ARCH, &i->image, 0, t->row_bytes ? &given : NULL)) return false;
     i->plane.base = pixels;
     return true;
+}
+bool mali_image_view(const struct mali_texture *t, uint64_t pixels, unsigned level, unsigned layer, struct mali_image *i, struct pan_image_view *view) {
+    *view = (struct pan_image_view){
+        .format = t->format, .dim = MALI_TEXTURE_DIMENSION_2D, .first_level = level, .last_level = level, .first_layer_or_z_slice = layer, .last_layer_or_z_slice = layer,
+        .swizzle = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W}, .planes = {{&i->image, 0}}, .nr_samples = t->samples,
+    };
+    return mali_image_make(t, pixels, i);
 }
 uint64_t mali_texture_layout(const struct mali_texture *t, struct mali_place level[16]) {
     struct mali_image i;
@@ -179,11 +187,13 @@ uint64_t mali_stacks_size(const struct mali_gpu *gpu, uint32_t bytes) { return p
 
 static uint64_t storage(struct mali_chain *c, const struct mali_function *f, const uint32_t groups[3]) {
     struct pan_tls_info info = {0};
+    const bool stack = f->info.tls_size, own = groups && f->info.wls_size;
+    if (!own && c->storage[stack] && f->info.tls_size <= c->stacks.bytes) return c->storage[stack];
     if (f->info.tls_size) {
         if (f->info.tls_size > c->stacks.bytes) return 0;
         info.tls.ptr = c->stacks.gpu, info.tls.size = c->stacks.bytes;
     }
-    if (groups && f->info.wls_size) {
+    if (own) {
         /* Every core has room for a number of groups at a time. With less room than groups, the others wait */
         const uint32_t size = pan_wls_adjust_size(f->info.wls_size), threads = f->group[0] * f->group[1] * f->group[2];
         const uint64_t most = (uint64_t)util_next_power_of_two(groups[0]) * util_next_power_of_two(groups[1]) * util_next_power_of_two(groups[2]);
@@ -199,8 +209,11 @@ static uint64_t storage(struct mali_chain *c, const struct mali_function *f, con
     struct mali_local_storage_packed packed;
     GENX(pan_emit_tls)(&info, &packed);
     memcpy(at.cpu, &packed, sizeof(packed));
+    if (!own) c->storage[stack] = at.gpu;
     return at.gpu;
 }
+
+uint64_t mali_storage(struct mali_chain *c, const struct mali_function *f) { return storage(c, f, NULL); }
 
 bool mali_environment(struct mali_chain *c, struct MALI_SHADER_ENVIRONMENT *e, const struct mali_function *f, uint64_t descriptor, const struct mali_tables *tables,
                       uint32_t *words, const uint32_t groups[3]) {
@@ -211,11 +224,12 @@ bool mali_environment(struct mali_chain *c, struct MALI_SHADER_ENVIRONMENT *e, c
     return true;
 }
 
-/* Puts the job at the end of the chain. It starts when those it waits for are done, whatever their order in the chain */
+/* Puts the job at the end of the chain. It starts when those it waits for are done, whatever their order in the chain. The numbers of jobs
+ * end at 65,535: those after that have none, and nobody can wait for them */
 unsigned mali_add(struct mali_chain *c, struct mali_ptr job, enum mali_job_type type, const unsigned after[2]) {
     struct mali_job_header_packed packed;
     pan_pack(&packed, JOB_HEADER, h) {
-        h.type = type, h.index = ++c->jobs;
+        h.type = type, h.index = ++c->jobs <= UINT16_MAX ? c->jobs : 0;
         h.dependency_1 = after[0] == MALI_NOTHING ? 0 : after[0], h.dependency_2 = after[1] == MALI_NOTHING ? 0 : after[1];
     }
     memcpy(job.cpu, &packed, sizeof(packed));

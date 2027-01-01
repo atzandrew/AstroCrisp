@@ -83,7 +83,7 @@ static struct mali_program program(nir_builder *b, bool loop) {
     const struct nir_lower_compute_system_values_options none = {0};
     NIR_PASS(_, nir, nir_lower_compute_system_values, &none);
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-    if (!mali_finish(nir, NULL, f, err, sizeof(err))) { say("WRONG", "%s", err); exit(1); }
+    if (!mali_finish(nir, f, err, sizeof(err))) { say("WRONG", "%s", err); exit(1); }
     NEED(mali_program_make(&p, f, &code, &pool));
     return p;
 }

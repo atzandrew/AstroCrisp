@@ -142,9 +142,7 @@ static bool late(nir_builder *b, nir_intrinsic_instr *in, void *data) {
         return true;
     case nir_intrinsic_load_input:
         if (b->shader->info.stage != MESA_SHADER_VERTEX) return false;
-        FALLTHROUGH;
-    case nir_intrinsic_load_interpolated_input:
-        nir_intrinsic_set_base(in, MALI_HANDLE(MALI_TABLE_ATTRIBUTE, nir_intrinsic_base(in)));
+        nir_intrinsic_set_base(in, MALI_HANDLE(MALI_TABLE_ATTRIBUTE, nir_intrinsic_io_semantics(in).location - VERT_ATTRIB_GENERIC0)); /* [[attribute(n)]] */
         return true;
     default:
         return false;

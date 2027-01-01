@@ -5,6 +5,8 @@ independent implementation.
 
 - `gen.py` reads a function's AIR and makes cases: buffers, textures and constants of the types the function asks for,
   argument buffers included. `make_cases.sh OUT < LIST` runs it for a list of libraries and functions.
+  A vertex function gets a wrapper that puts each vertex on a pixel of its own, and a fragment function that writes what
+  arrives there to the targets. Only `../native` runs these.
 - `reference.cpp` runs the same AIR as ARM code, with each AIR call (sampling, SIMD groups, atomics...) written out in
   C++ from Metal's documentation. It shares no code with the translator. Its answers are the `.want` files.
 - `run_cases.c` runs the cases through Malum's translator and Mesa: on the GPU (built by `../device-test/build.sh`), or on

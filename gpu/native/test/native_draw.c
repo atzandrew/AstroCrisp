@@ -22,8 +22,10 @@ enum { W = 300, H = 170, TW = 64, TH = 48, TEXTURES = 256, SAMPLERS = 64 };
 static struct mali_gpu gpu;
 static unsigned plain = 0, code_flags = MEMORY_CODE, local_flags = MEMORY_GPU_ONLY;
 static struct mali_pool pool = {gpu_block, &plain}, code = {gpu_block, &code_flags}, local = {gpu_block, &local_flags};
+static struct mali_frame_shaders frame = {PTHREAD_MUTEX_INITIALIZER, &code, &pool};
 static struct mali_tables tables;
-static struct mali_program corner, picture, arrange;
+static struct mali_program arrange;
+static struct mali_pipeline picture;
 static struct memory heap, target_memory, texture_memory;
 static uint32_t vertex_words[MALI_WORDS + 1], fragment_words[MALI_WORDS + 1], kernel_words[MALI_WORDS + 1];
 static struct mali_texture target;
@@ -47,19 +49,16 @@ static void *file(const char *folder, const char *name, size_t *size) {
     return fclose(f), p;
 }
 static void prepare(const char *folder, bool tiled) {
-    static struct mf_air_varyings names;
     static struct mali_function v, f, k;
     char err[512] = "";
-    size_t size;
     if (!gpu_open(&gpu)) DIE("no GPU");
-    void *air = file(folder, "corner", &size);
-    if (!mali_compile(air, size, "corner", NULL, &names, NULL, NULL, &v, err, sizeof(err))) DIE("corner: %s", err);
-    air = file(folder, "picture", &size);
-    if (!mali_compile(air, size, "picture", NULL, &names, NULL, &v, &f, err, sizeof(err))) DIE("picture: %s", err);
-    air = file(folder, "arrange", &size);
-    if (!mali_compile(air, size, "arrange", NULL, NULL, &(struct mali_air_cs_config){.local_size = {1, 1, 1}}, NULL, &k, err, sizeof(err))) DIE("arrange: %s", err);
+    struct mali_source corner = {.name = "corner"}, picture_source = {.name = "picture"}, arrange_source = {.name = "arrange"};
+    corner.air = file(folder, "corner", &corner.size), picture_source.air = file(folder, "picture", &picture_source.size), arrange_source.air = file(folder, "arrange", &arrange_source.size);
+    const struct mali_fixed fixed = {.samples = 1, .format = {PIPE_FORMAT_R8G8B8A8_UNORM}, .blend = {{.color_mask = 15}}};
+    if (!mali_compile_pair(&corner, &picture_source, &fixed, 0, &v, &f, err, sizeof(err))) DIE("corner and picture: %s", err);
+    if (!mali_compile(&arrange_source, &(struct mali_air_cs_config){.local_size = {1, 1, 1}}, &k, err, sizeof(err))) DIE("arrange: %s", err);
     NEED(mali_program_make(&arrange, &k, &code, &pool));
-    NEED(mali_program_make(&corner, &v, &code, &pool) && mali_program_make(&picture, &f, &code, &pool));
+    NEED(mali_pipeline_make(&picture, &(struct mali_pipeline_info){.vertex = &v, .fragment = &f, .fixed = &fixed}, &code, &pool));
     NEED(mali_tables_make(&tables, &pool, gpu_memory(32 * TEXTURES, 0).at, TEXTURES, gpu_memory(32 * SAMPLERS, 0).at, SAMPLERS));
     NEED((heap = gpu_memory(64 << 20, MEMORY_GROWS)).at.gpu);
 
@@ -102,7 +101,7 @@ static void expect(int x, int y, int w, int h, float u, float t, float uw, float
 static struct mali_pass pass;
 static struct mali_chain chain;
 static void begin(void) {
-    chain = (struct mali_chain){.gpu = &gpu, .pool = &pool, .local = &local};
+    chain = (struct mali_chain){.gpu = &gpu, .pool = &pool, .local = &local, .frame = &frame};
     pass = (struct mali_pass){.width = W, .height = H, .targets = 1, .heap = heap.at.gpu, .heap_size = heap.size,
                               .target = {{.texture = target, .pixels = target_memory.at.gpu, .clear = true, .store = true, .color = {51 / 255.f, 102 / 255.f, 153 / 255.f, 1}}}};
     NEED(mali_pass_begin(&chain, &pass));
@@ -132,7 +131,7 @@ static struct mali_draw rectangles(const struct corner *v, unsigned n) { /* n re
     const struct mali_ptr at = mali_take(&pool, 4 * n * sizeof(*v), 16);
     NEED(at.gpu);
     memcpy(at.cpu, v, 4 * n * sizeof(*v)), memcpy(&vertex_words[MALI_WORD_BUFFER], &at.gpu, 8);
-    return (struct mali_draw){.vertex = &corner, .fragment = &picture, .tables = &tables, .vertex_words = vertex_words, .fragment_words = fragment_words,
+    return (struct mali_draw){.pipeline = &picture, .tables = &tables, .vertex_words = vertex_words, .fragment_words = fragment_words,
                               .mode = MESA_PRIM_TRIANGLE_STRIP, .count = 4, .instances = n, .viewport = {0, 0, W, H, 0, 1}, .scissor = {0, 0, W, H}};
 }
 
@@ -194,7 +193,9 @@ int main(int argc, char **argv) {
     dry = getenv("NO_GPU") != NULL;
     glsl_type_singleton_init_or_ref();
     int wrong = 0;
+    const char *only = getenv("ONLY"); /* linear or tiles */
     for (int tiled = 0; tiled < 2; tiled++) {
+        if (only && (only[0] == 't') != tiled) continue;
         printf("%s\n", tiled ? "in tiles" : "linear"), fflush(stdout);
         const pid_t pid = fork();
         if (!pid) { alarm(60), prepare(argc > 1 ? argv[1] : ".", tiled), all(), exit(bad); }

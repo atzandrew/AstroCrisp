@@ -384,7 +384,7 @@ static void (*entry)(void **, void **);
 static bool off[MAX_ARGS];
 static uint32_t px, py;
 
-static type target_type(uint32_t i) { return {4, T.target[i].format == 115 ? 'f' : 'u', T.target[i].format == 123 ? 32 : 16}; }
+static type target_type(uint32_t i) { const uint32_t f = T.target[i].format; return {4, f == 115 || f == 125 ? 'f' : 'u', f >= 123 ? 32 : 16}; }
 
 static void call() {
     const size_t me = running;
@@ -392,7 +392,7 @@ static void call() {
     void *args[MAX_ARGS], *results[16];
     alignas(16) uint8_t values[MAX_ARGS][64], out[16][16];
     memset(values, 0, sizeof(values)), memset(out, 0, sizeof(out));
-    if (T.stage == 1) f.position[0] = px + (me & 1), f.position[1] = py + (me >> 1);
+    if (T.stage) f.position[0] = px + (me & 1), f.position[1] = py + (me >> 1);
     for (uint32_t i = 0; i < T.args; i++) {
         const auto &g = T.arg[i];
         args[i] = values[i];
@@ -417,6 +417,11 @@ static void call() {
             for (int c = 0; c < t.n; c++) set(values[i], T.target[g.a].format != 115 ? type{4, 'u', (int)g.bits} : t, c, get(p, target_type(g.a), c));
             break;
         }
+        case ARG_ATTRIBUTE: {
+            const float *p = (const float *)(T.vertices.data + T.stride * f.position[0] + *(const uint32_t *)g.data.data);
+            for (int c = 0; c < t.n; c++) set(values[i], t, c, off[i] ? 0 : p[c]);
+            break;
+        }
         case ARG_SYSTEM: {
             const uint32_t *w = T.threads, total = w[0] * w[1] * w[2];
             uint32_t v[3] = {0, 0, 0};
@@ -434,6 +439,8 @@ static void call() {
                 case 10: v[c] = f.index / 4; break;                            /* quadgroup_index_in_threadgroup */
                 case 11: v[c] = 1; break;                                      /* front_facing */
                 case 12: v[c] = T.simd; break;                                 /* threads_per_simdgroup */
+                case 14: v[c] = f.position[0]; break;                          /* vertex_id */
+                case 15: v[c] = f.position[1]; break;                          /* instance_id */
                 case 13: v[c] = T.groups[c] * w[c]; break;                     /* threads_per_grid */
                 }
             for (uint32_t c = 0; c < g.components; c++) set(values[i], type{1, 'u', (int)g.bits}, (int)c, v[c]);
@@ -443,11 +450,12 @@ static void call() {
     }
     for (int i = 0; i < 16; i++) results[i] = out[i];
     entry(args, results);
-    if (T.stage == 1 && !f.discarded)
+    if (T.stage && !f.discarded)
         for (uint32_t i = 0; i < T.results; i++) {
-            uint8_t *p = targets[T.result[i].target].data() + target_type(T.result[i].target).bits / 2 * (f.position[1] * T.width + f.position[0]);
-            const type to = target_type(T.result[i].target), from = {4, to.kind, (int)T.result[i].bits};
-            for (uint32_t c = 0; c < T.result[i].components; c++) set(p, to, (int)c, get(out[i], from, (int)c));
+            const uint32_t n = T.result[i].target & 255;
+            uint8_t *p = targets[n].data() + target_type(n).bits / 2 * (f.position[1] * T.width + f.position[0]);
+            const type to = target_type(n), from = {4, to.kind, (int)T.result[i].bits};
+            for (uint32_t c = 0; c < T.result[i].components; c++) set(p, to, (int)c, get(out[T.stage == 2 ? T.result[i].target >> 8 : i], from, (int)c));
         }
     f.done = true;
 }

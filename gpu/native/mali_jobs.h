@@ -5,6 +5,8 @@
  * shared between threads: a pool and a chain belong to one encoder. */
 #pragma once
 #include "mali_compile.h"
+#include "pan_earlyzs.h"
+#include <pthread.h>
 
 struct mali_ptr { uint64_t gpu; void *cpu; };
 
@@ -31,6 +33,7 @@ struct mali_tables {
     uint64_t gpu; /* what a job gets */
     struct mali_ptr texture, sampler;
     uint32_t textures, samplers;
+    uint32_t entry[2][4]; /* the first two tables, for those that need more */
 };
 /* 'texture' and 'sampler' have 32 bytes for each entry and are zero */
 bool mali_tables_make(struct mali_tables *t, struct mali_pool *pool, struct mali_ptr texture, uint32_t textures, struct mali_ptr sampler, uint32_t samplers);
@@ -71,9 +74,11 @@ struct mali_chain {
     const struct mali_gpu *gpu;
     struct mali_pool *pool, *local; /* 'local' is for threadgroup memory: the CPU never touches it */
     struct mali_stacks stacks;
+    struct mali_frame_shaders *frame; /* for passes */
     uint64_t first;
     uint32_t *last;
     unsigned jobs;
+    uint64_t storage[2]; /* what functions without threadgroup memory have: without and with a stack */
 };
 struct mali_dispatch {
     const struct mali_program *program;
@@ -91,33 +96,98 @@ void mali_words_grid(uint32_t *words, const uint32_t groups[3], const uint32_t g
 
 /* ---- drawing (mali_draw.c) ---- */
 
-struct mali_target {
-    struct mali_texture texture;
-    uint64_t pixels; /* 0: no target with this number */
-    uint32_t level, layer;
-    bool clear, store; /* what was there before is not loaded yet: without 'clear' it is undefined */
-    float color[4];
+enum mali_step { MALI_STEP_VERTEX, MALI_STEP_INSTANCE, MALI_STEP_CONSTANT };
+struct mali_attribute { enum pipe_format format; uint32_t offset; uint8_t buffer; }; /* format 0: there is none with this number */
+struct mali_layout { uint32_t stride, rate; enum mali_step step; }; /* of a buffer with attributes. 'rate': instances that get the same value */
+struct mali_pipeline_info {
+    const struct mali_function *vertex, *fragment; /* of mali_compile_pair, with the same 'fixed' */
+    const struct mali_fixed *fixed;
+    struct mali_attribute attribute[16];
+    struct mali_layout layout[31];
 };
-/* A render pass of one layer: draws in a chain, then a job that shades the pixels, alone in a chain of its own */
-struct mali_pass {
-    uint32_t width, height, targets;
-    struct mali_target target[8];
-    uint64_t heap, heap_size; /* for the tiler. Only one pass at a time may use it */
-    uint64_t tiler;
+struct mali_pipeline {
+    struct mali_program vertex, fragment;
+    bool shades; /* the fragment function has something to do */
+    uint32_t samples, written; /* 'written': targets, as bits */
+    /* attributes come from 'buffers' buffers, whose numbers are in 'buffer' */
+    uint64_t attribute;
+    uint32_t attributes, buffers;
+    uint8_t buffer[16];
+    struct mali_layout layout[16];
+    /* the targets' blending, and those of them that need the alpha of the colour constant */
+    uint64_t blend;
+    uint32_t blend_word[8][4], constant;
+    enum pipe_format format[8];
+    uint32_t conversion[2][8]; /* to read a target */
+    struct pan_earlyzs_lut early;
+    bool kills, alpha_to_coverage, rotates; /* 'kills': makes pixels below superfluous. 'rotates': a triangle may start at any corner */
 };
+bool mali_pipeline_make(struct mali_pipeline *p, const struct mali_pipeline_info *info, struct mali_pool *code, struct mali_pool *descriptors);
+
+/* Numbers for comparing and for what happens to a stencil are Metal's. {0} is not the default: 'compare' is then "never" */
+struct mali_stencil { uint8_t compare, fail, depth_fail, pass, read, write; };
+struct mali_depth {
+    uint8_t compare;
+    bool write, stencil;
+    struct mali_stencil front, back;
+};
+
 enum mali_index { MALI_NO_INDEX, MALI_INDEX_16, MALI_INDEX_32 };
+enum mali_count { MALI_COUNT_NOTHING, MALI_COUNT_ANY, MALI_COUNT_SAMPLES };
 struct mali_draw {
-    const struct mali_program *vertex, *fragment;
+    const struct mali_pipeline *pipeline;
     const struct mali_tables *tables;
-    uint32_t *vertex_words, *fragment_words; /* as in a dispatch. The system values for the vertices are filled in here */
+    uint32_t *vertex_words, *fragment_words; /* as in a dispatch. The system values of a draw are filled in here */
+    const uint32_t *vertex_size; /* bytes that each of the 31 buffers has from its address on, for attributes. NULL: enough */
     uint8_t mode; /* enum mesa_prim */
     enum mali_index index;
     uint64_t indices;
     uint32_t count, first, instances, first_instance; /* 'first': vertex, or what is added to each index */
     float viewport[6]; /* x, y, width, height, near, far, as in Metal */
     uint32_t scissor[4]; /* x, y, width, height */
-    bool cull_front, cull_back, front_counterclockwise;
+    bool cull_front, cull_back, front_counterclockwise, clamp_depth /* instead of clipping */;
+    const struct mali_depth *depth; /* NULL: everything passes, and nothing is written. Must not change during a pass */
+    uint8_t reference[2]; /* of the stencil, front and back */
+    float bias, bias_slope, bias_clamp;
+    float blend_constant[4];
+    enum mali_count counts; /* samples that pass, added to the 8 bytes of each core at 'counter' */
+    uint64_t counter;
     unsigned after[2];
+};
+
+/* ---- render passes (mali_pass.c) ---- */
+
+/* The small functions that load a target into the tiles and resolve it. They belong to the device: made when first needed, and kept */
+struct mali_frame_shaders {
+    pthread_mutex_t lock;
+    struct mali_pool *code, *descriptors;
+    struct mali_frame_shader *first;
+};
+enum mali_resolve { MALI_RESOLVE_AVERAGE /* of colours; for depth, stencil and integers sample 0 */, MALI_RESOLVE_MIN, MALI_RESOLVE_MAX };
+struct mali_target {
+    struct mali_texture texture;
+    uint64_t pixels; /* 0: no target with this number */
+    uint32_t level, layer;
+    bool load, clear, store; /* neither load nor clear: undefined at the start */
+    float color[4]; /* the depth is the first */
+    uint8_t stencil;
+    /* where one sample goes that is made of all, or nothing at 'resolved' */
+    struct mali_texture resolve_texture;
+    uint64_t resolved;
+    uint32_t resolve_level, resolve_layer;
+    enum mali_resolve resolve;
+};
+/* A render pass of one layer: draws in a chain, then a chain that shades the pixels */
+struct mali_pass {
+    uint32_t width, height, samples, targets;
+    struct mali_target target[8], depth, stencil; /* depth and stencil are textures of their own */
+    uint64_t heap, heap_size; /* for the tiler. Only one pass at a time may use it */
+    uint64_t tiler;
+    bool drawn;
+    struct { /* of the last draw, for one with the same */
+        struct mali_depth_key { const struct mali_depth *depth; float bias[3]; uint8_t reference[2], source, clamp; } key;
+        uint64_t depth;
+    } last;
 };
 bool mali_pass_begin(struct mali_chain *chain, struct mali_pass *pass);
 unsigned mali_draw(struct mali_chain *chain, struct mali_pass *pass, const struct mali_draw *d); /* as mali_dispatch */

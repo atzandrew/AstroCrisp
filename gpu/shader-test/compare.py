@@ -1,4 +1,5 @@
 """compare.py FOLDER RESULTS [-v]: the GPU's results (RESULTS/*.got) against the reference's (FOLDER/*.want)."""
+import os
 import re
 import struct
 import sys
@@ -6,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-LIMIT = .012  # what a number may be off: absolute below 1, relative above. 3 of 255
+LIMIT = float(os.environ.get("LIMIT", .012))  # what a number may be off: absolute below 1, relative above. 3 of 255
 
 
 def blobs(path):

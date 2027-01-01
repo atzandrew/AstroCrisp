@@ -7,11 +7,12 @@
 #include <string.h>
 
 enum { MAX_ITEMS = 64, MAX_ARGS = 64, NO_SLOT = 255 };
-enum arg_kind { ARG_BUFFER, ARG_TEXTURE, ARG_SAMPLER, ARG_VARYING, ARG_POSITION, ARG_SYSTEM, ARG_ZERO, ARG_TARGET, ARG_THREADGROUP };
+enum arg_kind { ARG_BUFFER, ARG_TEXTURE, ARG_SAMPLER, ARG_VARYING, ARG_POSITION, ARG_SYSTEM, ARG_ZERO, ARG_TARGET, ARG_THREADGROUP, ARG_ATTRIBUTE };
 
 struct blob { uint32_t size; const uint8_t *data; };
 struct test_case {
-    uint32_t stage; /* 0 kernel, 1 fragment */
+    uint32_t stage; /* 0 kernel, 1 fragment, 2 vertex: then 'air' is the function in a wrapper that puts vertex i of instance n on pixel (i, n), and
+                     * 'vertex_air' a fragment function that writes what it gets to the targets */
     struct blob name, function, air;
     uint32_t constants;
     struct { uint32_t index; uint8_t value[16]; } constant[128];
@@ -27,14 +28,14 @@ struct test_case {
     uint32_t threadgroups;
     struct { uint32_t slot, size; } threadgroup[MAX_ITEMS];
     uint32_t width, height, targets;
-    struct { uint32_t index, format; struct blob data; } target[8]; /* 115, 113 or 123 RGBA32Uint */
+    struct { uint32_t index, format; struct blob data; } target[8]; /* 115, 113, 123 RGBA32Uint or 125 RGBA32Float */
     struct blob vertex_air, vertices;
     uint32_t stride;
     /* only for the reference */
     uint32_t args;
-    struct { uint32_t kind, a, components, bits; struct blob data, predicate; } arg[MAX_ARGS];
+    struct { uint32_t kind, a, components, bits; struct blob data, predicate; } arg[MAX_ARGS]; /* an attribute: a = its number, always floats in 'vertices', data = its offset */
     uint32_t results;
-    struct { uint32_t target, components, bits; } result[16];
+    struct { uint32_t target, components, bits; } result[16]; /* in the order of what a fragment function returns. Vertex: target + 256 * number in what it returns */
 };
 
 static uint32_t case_word(const uint8_t **p) { uint32_t v; memcpy(&v, *p, 4), *p += 4; return v; }

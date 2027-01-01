@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-/* The kernels of ../shader-test's cases on the Astro's GPU, through the native driver's compiler, bindings and jobs.
+/* ../shader-test's cases on the Astro's GPU, through the native driver's compiler, bindings and jobs: kernels, fragment functions, which
+ * draw a triangle over all of their targets, and vertex functions, which draw each vertex as a point on a pixel of its own.
  *
  * native_cases [-t] RESULTS CASE...: writes RESULTS/NAME.got for each, as run_cases does. -t: textures in tiles, as the driver's own will be */
 #include <signal.h>
@@ -16,7 +17,9 @@
 #include "compiler/glsl_types.h"
 #include "genxml/gen_macros.h"
 #include "pan_tiling.h"
-#include "util/format/u_formats.h"
+#include "compiler/shader_enums.h"
+#include "util/blend.h"
+#include "util/format/u_format.h"
 
 enum { TEXTURES = 1024, SAMPLERS = 128 };
 static bool tiled;
@@ -25,7 +28,7 @@ static const uint8_t DIMENSION[] = {MALI_TEXTURE_DIMENSION_2D, MALI_TEXTURE_DIME
                                     MALI_TEXTURE_DIMENSION_CUBE, MALI_TEXTURE_DIMENSION_2D, MALI_TEXTURE_DIMENSION_CUBE}; /* by MFCS_TEX_* */
 
 static void copy(const struct mali_texture *x, const struct mali_place *p, uint8_t *pixels, uint8_t *tight, bool to_gpu) {
-    const uint32_t row = 8 * x->width, n = x->layers * x->depth;
+    const uint32_t row = util_format_get_blocksize(x->format) * x->width, n = x->layers * x->depth;
     for (uint32_t z = 0; z < n; z++) {
         uint8_t *a = pixels + p->offset + z * p->layer_bytes, *b = tight + (size_t)z * row * x->height;
         if (x->tiled && to_gpu) pan_store_tiled_image(a, b, 0, 0, x->width, x->height, p->row_bytes, row, x->format, PAN_INTERLEAVE_NONE);
@@ -33,6 +36,7 @@ static void copy(const struct mali_texture *x, const struct mali_place *p, uint8
         else for (uint32_t y = 0; y < x->height; y++) memcpy(to_gpu ? a + y * p->row_bytes : b + y * row, to_gpu ? b + y * row : a + y * p->row_bytes, row);
     }
 }
+static enum pipe_format target_format(uint32_t metal) { return metal == 125 ? PIPE_FORMAT_R32G32B32A32_FLOAT : metal == 123 ? PIPE_FORMAT_R32G32B32A32_UINT : metal == 113 ? PIPE_FORMAT_R16G16B16A16_UINT : PIPE_FORMAT_R16G16B16A16_FLOAT; }
 #define FAIL(...) return printf(__VA_ARGS__), putchar('\n'), 1
 
 static int run(const struct test_case *t, const char *folder) {
@@ -44,7 +48,6 @@ static int run(const struct test_case *t, const char *folder) {
     struct mali_gpu gpu;
     char err[1024] = "", name[256], function[256], path[600];
     snprintf(name, sizeof(name), "%.*s", (int)t->name.size, t->name.data), snprintf(function, sizeof(function), "%.*s", (int)t->function.size, t->function.data);
-    if (t->stage) FAIL("not a kernel");
     if (!gpu_open(&gpu)) FAIL("no GPU");
     struct timespec a, b, z;
     clock_gettime(CLOCK_MONOTONIC, &a);
@@ -54,10 +57,25 @@ static int run(const struct test_case *t, const char *folder) {
     memcpy(shape.local_size, t->threads, 12), memcpy(shape.imageblock, t->imageblock, 8);
     for (uint32_t i = 0; i < t->threadgroups; i++) shape.tg_len[t->threadgroup[i].slot] = t->threadgroup[i].size;
     shape.combine_threads = t->threads[0] * t->threads[1] * t->threads[2] > MALI_COMBINED_THREADS;
-    if (!mali_compile(t->air.data, t->air.size, function, &constants, NULL, &shape, NULL, &f, err, sizeof(err))) FAIL("%s", err);
+    const struct mali_source source = {t->air.data, t->air.size, function, &constants}, corners = {t->vertex_air.data, t->vertex_air.size, "test_vertex"},
+                             shows = {t->vertex_air.data, t->vertex_air.size, "test_fragment"};
+    const bool points = t->stage == 2;
+    enum { ATTRIBUTES = 30 }; /* the buffer that they come from */
     struct mali_program program;
+    static struct mali_function vertex;
+    struct mali_pipeline pipeline;
+    struct mali_fixed fixed = {.samples = 1};
+    for (uint32_t i = 0; i < t->targets; i++) fixed.format[t->target[i].index] = target_format(t->target[i].format);
+    for (uint32_t i = 0; i < t->results; i++) fixed.blend[t->result[i].target & 255].color_mask = points ? 15 : (1u << t->result[i].components) - 1;
+    if (t->stage ? !mali_compile_pair(points ? &source : &corners, points ? &shows : &source, &fixed, points ? 1u << ATTRIBUTES : 0, &vertex, &f, err, sizeof(err)) : !mali_compile(&source, &shape, &f, err, sizeof(err))) FAIL("%s", err);
     if (!f.code.size) printf("does nothing, ");
-    if (!mali_program_make(&program, &f, &code, &pool)) FAIL("no memory");
+    struct mali_pipeline_info info = {.vertex = &vertex, .fragment = &f, .fixed = &fixed, .layout = {[ATTRIBUTES] = {t->stride}}};
+    for (uint32_t i = 0; i < t->args && points; i++) {
+        static const enum pipe_format floats[] = {PIPE_FORMAT_R32_FLOAT, PIPE_FORMAT_R32G32_FLOAT, PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT};
+        if (t->arg[i].kind == ARG_ATTRIBUTE) info.attribute[t->arg[i].a] = (struct mali_attribute){floats[t->arg[i].components - 1], *(const uint32_t *)t->arg[i].data.data, ATTRIBUTES};
+    }
+    if (t->stage ? !mali_pipeline_make(&pipeline, &info, &code, &pool)
+                 : !mali_program_make(&program, &f, &code, &pool)) FAIL("no memory");
 
     struct mali_tables tables;
     if (!mali_tables_make(&tables, &pool, gpu_memory(32 * TEXTURES, 0).at, TEXTURES, gpu_memory(32 * SAMPLERS, 0).at, SAMPLERS)) FAIL("no memory");
@@ -108,19 +126,52 @@ static int run(const struct test_case *t, const char *folder) {
     mali_words_grid(words, t->groups, t->threads, t->grid[0] ? t->grid : NULL);
     for (int i = 0; i < 2; i++) words[MALI_WORD_PARAMETER + MF_AIR_IB_PARAM_OFF / 4 + i] = t->imageblock[i];
 
-    struct mali_chain chain = {.gpu = &gpu, .pool = &pool, .local = &local};
-    if (f.info.tls_size) {
-        chain.stacks.bytes = f.info.tls_size;
-        if (!(chain.stacks.gpu = gpu_memory(mali_stacks_size(&gpu, f.info.tls_size), MEMORY_GPU_ONLY).at.gpu)) FAIL("no memory for stacks");
+    struct mali_frame_shaders frame = {PTHREAD_MUTEX_INITIALIZER, &code, &pool};
+    struct mali_chain chain = {.gpu = &gpu, .pool = &pool, .local = &local, .frame = &frame};
+    const uint32_t stack = MAX2(f.info.tls_size, vertex.info.tls_size);
+    if (stack) {
+        chain.stacks.bytes = stack;
+        if (!(chain.stacks.gpu = gpu_memory(mali_stacks_size(&gpu, stack), MEMORY_GPU_ONLY).at.gpu)) FAIL("no memory for stacks");
     }
-    struct mali_dispatch d = {.program = &program, .tables = &tables, .words = words};
-    memcpy(d.groups, t->groups, 12);
-    const unsigned job = mali_dispatch(&chain, &d);
-    if (!job) FAIL("no memory for the job");
+    struct mali_pass pass = {.width = t->width, .height = t->height};
+    struct memory target[8];
+    struct mali_place target_place[8];
+    unsigned job;
+    if (t->stage) {
+        for (uint32_t i = 0; i < t->targets; i++) {
+            const uint32_t n = t->target[i].index;
+            struct mali_target *const to = &pass.target[n];
+            to->texture = (struct mali_texture){.format = fixed.format[n], .dimension = MALI_TEXTURE_DIMENSION_2D, .tiled = tiled, .width = t->width, .height = t->height, .depth = 1, .layers = 1, .levels = 1, .samples = 1};
+            struct mali_place level[16];
+            target[i] = gpu_memory(mali_texture_layout(&to->texture, level), 0), target_place[i] = level[0];
+            if (!target[i].at.gpu) FAIL("no memory");
+            copy(&to->texture, &level[0], target[i].at.cpu, (uint8_t *)t->target[i].data.data, true);
+            to->pixels = target[i].at.gpu, to->load = to->store = true, pass.targets = MAX2(pass.targets, n + 1);
+        }
+        const struct memory heap = gpu_memory(8 << 20, MEMORY_GROWS);
+        const struct mali_ptr vertices = mali_take(&pool, t->vertices.size + 16, 64);
+        if (!heap.at.gpu || !vertices.gpu) FAIL("no memory");
+        pass.heap = heap.at.gpu, pass.heap_size = heap.size;
+        memcpy(vertices.cpu, t->vertices.data, t->vertices.size);
+        static uint32_t other[MALI_WORDS + 1]; /* of our own function */
+        memcpy(&(points ? words : other)[MALI_WORD_BUFFER + 2 * (points ? ATTRIBUTES : 0)], &vertices.gpu, 8);
+        if (!mali_pass_begin(&chain, &pass)) FAIL("no memory");
+        job = mali_draw(&chain, &pass, &(struct mali_draw){.pipeline = &pipeline, .tables = &tables, .vertex_words = points ? words : other, .fragment_words = points ? other : words, .vertex_size = (const uint32_t[31]){[ATTRIBUTES] = t->vertices.size},
+                                                          .mode = points ? MESA_PRIM_POINTS : MESA_PRIM_TRIANGLES, .count = points ? t->width : 3, .instances = points ? t->height : 1,
+                                                          .viewport = {0, 0, t->width, t->height, 0, 1}, .scissor = {0, 0, t->width, t->height}});
+    } else {
+        struct mali_dispatch d = {.program = &program, .tables = &tables, .words = words};
+        memcpy(d.groups, t->groups, 12);
+        job = mali_dispatch(&chain, &d);
+    }
+    const uint64_t shade = t->stage ? mali_pass_end(&chain, &pass) : 0;
+    if (!job || (t->stage && !shade)) FAIL("no memory for the job");
     clock_gettime(CLOCK_MONOTONIC, &b);
-    if (job != MALI_NOTHING) {
-        const bool ended = gpu_run(chain.first, false, 20000);
-        const char *fault = getenv("NO_GPU") ? NULL : gpu_fault(chain.first);
+    const uint64_t first[2] = {job == MALI_NOTHING ? 0 : chain.first, shade};
+    for (int i = 0; i < 2; i++) {
+        if (!first[i]) continue;
+        const bool ended = gpu_run(first[i], i, 20000);
+        const char *fault = getenv("NO_GPU") ? NULL : gpu_fault(first[i]);
         if (!ended || fault) FAIL("%s%s", ended ? "" : "did not end; ", fault ? fault : "");
     }
     clock_gettime(CLOCK_MONOTONIC, &z);
@@ -135,6 +186,13 @@ static int run(const struct test_case *t, const char *folder) {
         const uint32_t size = 8 * texture[i].width * texture[i].height * texture[i].layers * texture[i].depth;
         uint8_t *tight = malloc(size);
         copy(&texture[i], &place[i], pixels[i].at.cpu, tight, false);
+        case_out(out, tight, size), free(tight);
+    }
+    for (uint32_t i = 0; i < t->targets; i++) {
+        const struct mali_texture *x = &pass.target[t->target[i].index].texture;
+        const uint32_t size = util_format_get_blocksize(x->format) * x->width * x->height;
+        uint8_t *tight = malloc(size);
+        copy(x, &target_place[i], target[i].at.cpu, tight, false);
         case_out(out, tight, size), free(tight);
     }
     fclose(out);
