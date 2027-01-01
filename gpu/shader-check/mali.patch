@@ -1,6 +1,6 @@
 --- a/imageblock_flush.h
 +++ b/imageblock_flush.h
-@@ -410,6 +410,14 @@
+@@ -410,6 +410,14 @@ static uint32_t cf_list_count_ib_flushes(struct exec_list *list, nir_intrinsic_i
      return cnt;
  }
  
@@ -15,7 +15,7 @@
  /* Check if `branch` is a single flat block with 1 imageblock flush, all other
   * instructions pure & uniform, and no SSA def escaping the block. */
  static nir_intrinsic_instr *check_pure_flush_branch(struct exec_list *branch) {
-@@ -435,7 +443,7 @@
+@@ -435,7 +443,7 @@ static nir_intrinsic_instr *check_pure_flush_branch(struct exec_list *branch) {
              }
          }
      }
@@ -24,7 +24,7 @@
  }
  
  struct ib_hoist_ctx {
-@@ -462,6 +470,7 @@
+@@ -462,6 +470,7 @@ static void hoist_ib_flushes_list(struct ib_hoist_ctx *hc, struct exec_list *lis
              nir_foreach_instr_safe(instr, blk) {
                  if (!is_ib_flush(instr) || is_parallel_ib_flush(instr)) continue;
                  nir_intrinsic_instr *fl = nir_instr_as_intrinsic(instr);
@@ -43,7 +43,27 @@
  }
  
  static int find_or_add_slot(uint8_t *table, uint8_t *count, uint8_t max_count, uint8_t slot) {
-@@ -292,6 +292,20 @@
+@@ -82,6 +82,7 @@ static bool rewrite_tlb_color_cb(nir_builder *b, nir_intrinsic_instr *intrin, vo
+ 
+ struct cs_param_state {
+     uint32_t tg_off[MF_AIR_MAX_TG_BUFFERS];
++    bool bounded_grid;
+ };
+ 
+ static bool lower_cs_param_loads_cb(nir_builder *b, nir_intrinsic_instr *intrin, void *data) {
+@@ -95,6 +96,11 @@ static bool lower_cs_param_loads_cb(nir_builder *b, nir_intrinsic_instr *intrin,
+ 
+     if (off == MF_AIR_GROUP_PARAM_OFF) {
+         nir_def *wg = nir_load_workgroup_size(b);
++        if (st->bounded_grid) { /* the last group of a row can be smaller. air.dispatch_threads_per_threadgroup is the size without that */
++            nir_def *grid = nir_load_ubo(b, 3, 32, nir_imm_int(b, MF_AIR_IB_PARAM_UBO), nir_imm_int(b, MF_AIR_GRID_PARAM_OFF),
++                                         .align_mul = 16, .align_offset = 0, .range_base = 0, .range = 16);
++            wg = nir_umin(b, wg, nir_isub(b, grid, nir_imul(b, nir_load_workgroup_id(b), wg)));
++        }
+         if (intrin->def.num_components < 3) wg = nir_trim_vector(b, wg, intrin->def.num_components);
+         nir_def_replace(&intrin->def, wg);
+         return true;
+@@ -292,6 +298,20 @@ static void guard_compute_grid(nir_shader *nir, int param_ubo_idx) {
      nir_progress(true, impl, nir_metadata_none);
  }
  
@@ -64,7 +84,7 @@
  /* air2nir emits [[position]] and [[point_coord]] as FS inputs, the form V3D reads. Valhall has them as
   * system values (caps fs_position_is_sysval, fs_point_is_sysval): left as inputs, Panfrost would link
   * them with the VS outputs and read the varying buffer instead. */
-@@ -310,6 +324,7 @@
+@@ -310,6 +330,7 @@ static void lower_fs_builtin_inputs(nir_shader *nir) {
      if (!changed) return;
      nir_fixup_deref_modes(nir);
      NIR_PASS(_, nir, nir_lower_system_values);
@@ -72,15 +92,18 @@
  }
  
  bool mali_air_prepare_nir(struct nir_shader *nir, const struct mali_air_cs_config *cs_cfg,
-@@ -338,6 +353,7 @@
+@@ -338,8 +359,9 @@ bool mali_air_prepare_nir(struct nir_shader *nir, const struct mali_air_cs_confi
  
      /* 2. Compute workgroup size, [[threadgroup(n)]] shared-memory offsets, and group-size loads. */
      if (nir->info.stage == MESA_SHADER_COMPUTE) {
 +        mali_meet_at_barriers(nir);
          if (cs_cfg && !mali_lower_imageblock(nir, cs_cfg, err, err_size)) return false;
-         struct cs_param_state cst = {0};
+-        struct cs_param_state cst = {0};
++        struct cs_param_state cst = {.bounded_grid = cs_cfg && cs_cfg->bounded_grid};
          uint64_t sh = ((uint64_t)nir->info.shared_size + 15u) & ~15ull;
-@@ -369,6 +385,12 @@
+         if (cs_cfg) {
+             for (unsigned i = 0; i < MF_AIR_MAX_TG_BUFFERS; ++i) {
+@@ -369,6 +391,12 @@ bool mali_air_prepare_nir(struct nir_shader *nir, const struct mali_air_cs_confi
          out_map->total_shared_bytes = (uint32_t)sh;
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_cs_param_loads_cb, nir_metadata_control_flow,
                   &cst);
@@ -93,7 +116,7 @@
          /* Valhall lowers load_local_invocation_index to local_invocation_id + workgroup_size
           * (bifrost_nir_options.lower_cs_local_index_to_id = true); Panfrost expects frontends
           * to run this pass before handing compute NIR to create_compute_state(). */
-@@ -391,9 +413,10 @@
+@@ -391,9 +419,10 @@ bool mali_air_prepare_nir(struct nir_shader *nir, const struct mali_air_cs_confi
      }
  
      /* 4. Optional dispatchThreads() bounds guard for compute shaders. */
@@ -107,7 +130,7 @@
      /* 5. Collect exact texture and sampler bitmasks and refresh nir->info for Panfrost. */
 --- a/mali_air_nir.h
 +++ b/mali_air_nir.h
-@@ -45,9 +45,9 @@
+@@ -45,9 +45,9 @@ struct mali_air_binding_map {
      uint32_t ssbo_write_mask; /* bit i: dense SSBO i may be written by the shader */
  
      /* Bitmasks of bound Metal resource slots (1:1 with Gallium on Valhall). */
@@ -119,7 +142,7 @@
      /* A Gallium image is one mip level, so each level a shader names has an image of its own. */
      struct {
          uint8_t texture, level;
-@@ -65,8 +65,15 @@
+@@ -65,8 +65,15 @@ struct mali_air_cs_config {
      uint32_t tg_len[31];    /* setThreadgroupMemoryLength:atIndex: (bytes) */
      uint32_t imageblock[2]; /* pixels, only with imageblock_pixel_bytes */
      uint32_t imageblock_base, imageblock_pixel_bytes; /* mf_air_info */
@@ -137,7 +160,7 @@
                             size_t err_size);
 --- a/mali_gallium_compute.c
 +++ b/mali_gallium_compute.c
-@@ -27,6 +27,8 @@
+@@ -27,6 +27,8 @@ struct mali_cs_variant {
      uint32_t imageblock[2];
      struct mali_air_binding_map map;
      void *cso; /* Gallium compute shader CSO */
@@ -146,7 +169,7 @@
  };
  
  struct mfcs_pipeline {
-@@ -45,6 +47,13 @@
+@@ -45,6 +47,13 @@ int mfcs_init(uint32_t conn) {
      return mali_ctx_init(conn);
  }
  
@@ -160,7 +183,7 @@
  int mfcs_set_shader_cache_dir(const char *dir) {
      if (!dir || !dir[0]) return 0;
      return setenv("MESA_SHADER_CACHE_DIR", dir, 0) == 0;
-@@ -58,6 +67,16 @@
+@@ -58,6 +67,16 @@ struct mfcs_pipeline *mfcs_pipeline_create_linked(const void *bitcode, size_t si
                                                    const struct mf_air_constants *constants,
                                                    const struct mfrp_linked_function *linked,
                                                    unsigned linked_count, char *err, size_t err_size) {
@@ -177,7 +200,7 @@
      if (!bitcode || !size || !name || (linked_count && !linked)) {
          if (err && err_size) snprintf(err, err_size, "invalid compute AIR arguments");
          return NULL;
-@@ -83,8 +102,15 @@
+@@ -83,8 +102,15 @@ struct mfcs_pipeline *mfcs_pipeline_create_linked(const void *bitcode, size_t si
  
      struct mf_air_info info;
      memset(&info, 0, sizeof(info));
@@ -195,7 +218,7 @@
      free(lf);
      if (!nir) return NULL;
      if (nir->info.stage != MESA_SHADER_COMPUTE) {
-@@ -118,7 +144,7 @@
+@@ -118,7 +144,7 @@ struct mfcs_pipeline *mfcs_pipeline_create_linked(const void *bitcode, size_t si
                          uint32_t slot = nir_src_as_uint(intrin->src[0]);
                          if (slot < MFCS_MAX_TEXTURES) p->tex_write_mask |= 1u << slot;
                      } else {
@@ -204,7 +227,7 @@
                      }
                  }
              }
-@@ -205,6 +231,19 @@
+@@ -205,6 +231,19 @@ uint32_t mfcs_pipeline_imageblock_pixel_bytes(const struct mfcs_pipeline *p) {
  uint32_t mfcs_pipeline_tile_rt_mask(const struct mfcs_pipeline *p) {
      return p ? p->info.tile_rt_mask : 0u;
  }
@@ -224,7 +247,7 @@
  uint32_t mfcs_pipeline_tex_write_mask(const struct mfcs_pipeline *p) {
      return p ? p->tex_write_mask : 0u;
  }
-@@ -238,6 +277,9 @@
+@@ -238,6 +277,9 @@ static struct mali_cs_variant *get_or_compile_variant_locked(struct mali_ctx *ct
          memset(slot, 0, sizeof(*slot));
      }
  
@@ -234,7 +257,7 @@
      nir_shader *clone = nir_shader_clone(NULL, p->tmpl);
      if (!clone) {
          if (err && err_size) snprintf(err, err_size, "out of memory cloning compute NIR");
-@@ -251,6 +293,7 @@
+@@ -251,6 +293,7 @@ static struct mali_cs_variant *get_or_compile_variant_locked(struct mali_ctx *ct
      cfg.local_size[2] = tpg[2];
      cfg.variable_local_size = false;
      cfg.bounded_grid = bounded;
@@ -242,7 +265,7 @@
      memcpy(cfg.tg_len, tg_len, sizeof(cfg.tg_len));
      memcpy(cfg.imageblock, imageblock, sizeof(cfg.imageblock));
      cfg.imageblock_base = p->info.imageblock_shared_base;
-@@ -273,6 +316,20 @@
+@@ -273,6 +316,20 @@ static struct mali_cs_variant *get_or_compile_variant_locked(struct mali_ctx *ct
          if (err && err_size) snprintf(err, err_size, "%s: Panfrost compute compile failed", p->name);
          return NULL;
      }
@@ -263,7 +286,7 @@
  
      slot->local[0] = tpg[0];
      slot->local[1] = tpg[1];
-@@ -400,17 +457,14 @@
+@@ -400,17 +457,14 @@ static int dispatch_locked(struct dispatch *d) {
      }
  
      /* Every kernel can have max_wg_threads; one that needs few registers can have more. */
@@ -288,7 +311,7 @@
  
      /* Populate MF_AIR_IB_PARAM_UBO: uvec3 grid @0, uvec2 imageblock_size @272. */
      uint32_t param_ubo[128];
-@@ -461,9 +515,9 @@
+@@ -461,9 +515,9 @@ static int dispatch_locked(struct dispatch *d) {
      struct pipe_grid_info gi;
      memset(&gi, 0, sizeof(gi));
      gi.work_dim = 3u;
@@ -301,7 +324,7 @@
      gi.grid[0] = threadgroups[0];
      gi.grid[1] = threadgroups[1];
      gi.grid[2] = threadgroups[2];
-@@ -596,15 +650,13 @@
+@@ -596,15 +650,13 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *bind, const uin
  }
  
  void mfcs_bind_depth_plane(struct mfcs_texture *tex) {
@@ -330,7 +353,7 @@
  
  #include <stdio.h>
  #include <stdlib.h>
-@@ -52,6 +53,13 @@
+@@ -52,6 +53,13 @@ uint64_t mali_now_us(void) {
      return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
  }
  
@@ -344,7 +367,7 @@
  static int init_gallium_locked(struct mali_ctx *ctx, int drm_fd, uint32_t conn) {
      if (ctx->initialized) return !ctx->failed;
      if (ctx->failed) return 0;
-@@ -70,35 +78,39 @@
+@@ -70,35 +78,39 @@ static int init_gallium_locked(struct mali_ctx *ctx, int drm_fd, uint32_t conn)
      /* The AIR translator makes array types, and only this creates the table they live in. Kept for the
       * life of the process, as this context is. */
      glsl_type_singleton_init_or_ref();
@@ -392,7 +415,7 @@
      }
  
      ctx->drm_fd = drm_fd;
-@@ -141,7 +153,7 @@
+@@ -141,7 +153,7 @@ static int open_context(void *arg) {
      }
      int fd = conn ? malum_drm_open_conn(conn) : malum_drm_open();
      if (fd < 0) {
@@ -401,7 +424,7 @@
          mali_ctx_unlock(&g_mali);
          return 0;
      }
-@@ -236,7 +248,7 @@
+@@ -236,7 +248,7 @@ struct pipe_resource *mali_wrap_buffer(struct mali_ctx *ctx, uint32_t kernel_han
  
  /* What resource_from_handle() takes: rows and the first byte on 64 bytes (pan_mod_linear_init_slice_layout). */
  static bool fits_in_place(uint8_t kind, uint32_t layers, uint32_t pitch, uint32_t offset) {
@@ -410,7 +433,7 @@
  }
  
  /* The same for a texture with its mipmap levels. An import only says where level 0 is. Mesa puts the others
-@@ -264,21 +276,28 @@
+@@ -264,21 +276,28 @@ static struct pipe_resource *wrap_linear_2d_or_fallback(struct mali_ctx *ctx, ui
      if (!ctx || !ctx->initialized || !kernel_handle || !w || !h) return NULL;
  
      enum pipe_format pf = mali_mtl_to_pipe_format(mtl_pf);
@@ -444,7 +467,7 @@
                  e->width == w && e->height == h && e->pitch == pitch && e->pixel_format == mtl_pf &&
                  e->levels == eff_levels && e->zero_copy && e->res) {
                  e->last_use = ++ctx->use_tick;
-@@ -303,15 +322,19 @@
+@@ -303,15 +322,19 @@ static struct pipe_resource *wrap_linear_2d_or_fallback(struct mali_ctx *ctx, ui
              tmpl.depth0 = 1u;
              tmpl.array_size = 1u;
              tmpl.last_level = (uint8_t)(eff_levels - 1u);
@@ -467,7 +490,7 @@
              wh.offset = offset;
              wh.modifier = DRM_FORMAT_MOD_LINEAR;
  
-@@ -327,7 +350,7 @@
+@@ -327,7 +350,7 @@ static struct pipe_resource *wrap_linear_2d_or_fallback(struct mali_ctx *ctx, ui
                  slot->layers = 1u;
                  slot->levels = eff_levels;
                  slot->pixel_format = mtl_pf;
@@ -476,7 +499,7 @@
                  slot->zero_copy = 1u;
                  slot->last_use = ++ctx->use_tick;
                  pipe_resource_reference(&slot->res, res);
-@@ -337,6 +360,7 @@
+@@ -337,6 +360,7 @@ static struct pipe_resource *wrap_linear_2d_or_fallback(struct mali_ctx *ctx, ui
              }
              malum_drm_drop_unimported_token(prime_tok);
          }
@@ -484,7 +507,7 @@
      }
  
      /* Native Gallium fallback for 3D, Cube, Array, or a layout that an import can't describe. */
-@@ -352,8 +376,10 @@
+@@ -352,8 +376,10 @@ static struct pipe_resource *wrap_linear_2d_or_fallback(struct mali_ctx *ctx, ui
      tmpl.nr_samples = (uint8_t)(eff_samples > 1u ? eff_samples : 0u);
      tmpl.nr_storage_samples = tmpl.nr_samples;
      tmpl.bind = PIPE_BIND_SAMPLER_VIEW |
@@ -497,7 +520,7 @@
      return ctx->screen->resource_create(ctx->screen, &tmpl);
  }
  
-@@ -376,11 +402,12 @@
+@@ -376,11 +402,12 @@ struct pipe_resource *mali_wrap_texture_2d(struct mali_ctx *ctx, const struct mf
                                             bool *out_zero_copy) {
      if (!ctx || !ctx->initialized || !mt || !mt->handle) return NULL;
      const uint64_t extent = calc_tex_bo_extent(mt, mali_mtl_to_pipe_format(mt->pixel_format));
@@ -512,7 +535,7 @@
      return wrap_linear_2d_or_fallback(ctx, mt->handle, mt->offset, mt->width, mt->height, mt->pitch,
                                        mt->pixel_format, mt->kind, mt->layers, mt->levels, samples,
                                        texture_fits_in_place(mt) ? extent : 0u, out_zero_copy);
-@@ -395,7 +422,8 @@
+@@ -395,7 +422,8 @@ struct pipe_resource *mali_wrap_attachment(struct mali_ctx *ctx, const struct mf
      if (stencil_only) pf = PIPE_FORMAT_Z24_UNORM_S8_UINT;
      if (pf == PIPE_FORMAT_NONE ||
          !ctx->screen->is_format_supported(
@@ -522,7 +545,7 @@
              util_format_is_depth_or_stencil(pf) ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET))
          return NULL;
      if (stencil_only) {
-@@ -416,7 +444,8 @@
+@@ -416,7 +444,8 @@ struct pipe_resource *mali_wrap_attachment(struct mali_ctx *ctx, const struct mf
          return ctx->screen->resource_create(ctx->screen, &tmpl);
      }
      uint8_t kind = (layers > 1u) ? MFCS_TEX_2D_ARRAY : (samples > 1u ? MFCS_TEX_2D_MS : MFCS_TEX_2D);
@@ -532,7 +555,7 @@
      return wrap_linear_2d_or_fallback(
          ctx, att->handle, att->offset, att->width, att->height, att->pitch, att->pixel_format, kind,
          layers > 1u ? layers : 1u, 1u, samples > 1u ? samples : 1u,
-@@ -460,7 +489,8 @@
+@@ -460,7 +489,8 @@ static uint64_t calc_tex_bo_extent(const struct mfcs_texture *mt, enum pipe_form
          layers > UINT16_MAX || lvls > MFCS_MAX_LEVELS)
          return 0;
      if ((mt->kind == MFCS_TEX_1D || mt->kind == MFCS_TEX_1D_ARRAY) && mt->height != 1u) return 0;
@@ -542,7 +565,7 @@
      if (mt->kind == MFCS_TEX_CUBE && layers != 6u) return 0;
      if ((mt->kind == MFCS_TEX_CUBE || mt->kind == MFCS_TEX_CUBE_ARRAY) &&
          (mt->width != mt->height || layers % 6u))
-@@ -469,7 +499,9 @@
+@@ -469,7 +499,9 @@ static uint64_t calc_tex_bo_extent(const struct mfcs_texture *mt, enum pipe_form
      uint64_t max_end = 0;
      for (uint32_t l = 0; l < lvls; ++l) {
          uint32_t w = mt->width >> l, h = mt->height >> l;
@@ -553,7 +576,7 @@
          const uint32_t pitch = l ? mt->level_pitch[l] : mt->pitch;
          const uint32_t off = l ? mt->level_offset[l] : mt->offset;
          if (pitch < util_format_get_stride(pf, w ? w : 1u)) return 0;
-@@ -816,7 +848,8 @@
+@@ -816,7 +848,8 @@ bool mali_bind_stage_resources(struct mali_ctx *ctx, mesa_shader_stage stage,
          }
  
          struct pipe_sampler_view tmpl;
@@ -565,7 +588,7 @@
          tmpl.u.tex.last_level = res->last_level;
 --- a/mali_gallium_formats.c
 +++ b/mali_gallium_formats.c
-@@ -165,12 +165,60 @@
+@@ -165,12 +165,60 @@ enum pipe_format mali_mtl_to_pipe_format(uint32_t mtl_pf) {
          return PIPE_FORMAT_ETC2_SRGB8A1;
      case 186u:
          return PIPE_FORMAT_ASTC_4x4_SRGB;
@@ -626,7 +649,7 @@
      /* Depth & Stencil */
      case 250u:
          return PIPE_FORMAT_Z16_UNORM;
-@@ -295,6 +343,10 @@
+@@ -295,6 +343,10 @@ enum pipe_format mali_mtl_vertex_format(uint8_t vf) {
          return PIPE_FORMAT_R16_SNORM;
      case 53u:
          return PIPE_FORMAT_R16_FLOAT;
@@ -639,7 +662,7 @@
      }
 --- a/mali_gallium_pipeline.c
 +++ b/mali_gallium_pipeline.c
-@@ -427,7 +427,7 @@
+@@ -427,7 +427,7 @@ struct mfrp_pipeline *mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, c
          if (err && err_size) snprintf(err, err_size, "missing vertex shader AIR");
          return NULL;
      }
@@ -648,7 +671,7 @@
          if (err && err_size) snprintf(err, err_size, "unsupported sample count or incomplete fragment AIR");
          return NULL;
      }
-@@ -613,6 +613,17 @@
+@@ -613,6 +613,17 @@ int mfrp_pipeline_indirect_texture(const struct mfrp_pipeline *p, unsigned stage
      return 1;
  }
  
@@ -684,7 +707,7 @@
  #include "xf86drm.h"
  
  enum mali_rec_kind { MALI_REC_DRAW = 0, MALI_REC_BARRIER = 1 };
-@@ -83,8 +85,8 @@
+@@ -83,8 +85,8 @@ static void pass_free(struct mfrp_pass *pass) {
  }
  
  struct mfrp_pass *mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, size_t err_size) {
@@ -695,7 +718,7 @@
          if (err && err_size) snprintf(err, err_size, "invalid render pass dimensions");
          return NULL;
      }
-@@ -97,7 +99,8 @@
+@@ -97,7 +99,8 @@ struct mfrp_pass *mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, siz
          if (pf == PIPE_FORMAT_NONE || (i < MFRP_MAX_RTS && util_format_is_depth_or_stencil(pf)) ||
              (i == MFRP_MAX_RTS && !util_format_has_depth(util_format_description(pf))) ||
              (i == MFRP_MAX_RTS + 1u && !util_format_has_stencil(util_format_description(pf))) ||
@@ -705,7 +728,7 @@
              (d->layers > 1u &&
               a->layer_stride < (uint64_t)a->pitch * util_format_get_nblocksy(pf, a->height))) {
              if (err && err_size) snprintf(err, err_size, "invalid or unsupported attachment %u", i);
-@@ -126,8 +129,8 @@
+@@ -126,8 +129,8 @@ int mfrp_pass_set_color_store(struct mfrp_pass *pass, unsigned index, uint8_t st
          if (err && err_size) snprintf(err, err_size, "invalid color attachment %u", index);
          return 0;
      }
@@ -716,7 +739,7 @@
          return 0;
      }
      pass->desc.color[index].store = store;
-@@ -144,6 +147,10 @@
+@@ -144,6 +147,10 @@ int mfrp_pass_set_zs_store(struct mfrp_pass *pass, uint8_t stencil, uint8_t stor
      return 1;
  }
  
@@ -727,7 +750,7 @@
  static struct mali_rec_item *pass_append(struct mfrp_pass *pass) {
      if (pass->item_count == pass->item_cap) {
          if (pass->item_cap > UINT32_MAX / 2u) return NULL;
-@@ -153,8 +160,9 @@
+@@ -153,8 +160,9 @@ static struct mali_rec_item *pass_append(struct mfrp_pass *pass) {
          pass->items = ni;
          pass->item_cap = ncap;
      }
@@ -739,7 +762,7 @@
      for (unsigned i = 0u; i < MFCS_MAX_BUFFERS; ++i) {
          it->vs_bytes_off[i] = SIZE_MAX;
          it->fs_bytes_off[i] = SIZE_MAX;
-@@ -194,6 +202,31 @@
+@@ -194,6 +202,31 @@ void mfrp_pass_abort(struct mfrp_pass *pass) {
      pass_free(pass);
  }
  
@@ -771,7 +794,7 @@
  int mfrp_draw(struct mfrp_pass *pass, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err,
                size_t err_size) {
      if (!pass || !st || !st->pipeline || !dr) {
-@@ -240,7 +273,7 @@
+@@ -240,7 +273,7 @@ int mfrp_draw(struct mfrp_pass *pass, const struct mfrp_draw_state *st, const st
      }
      it->kind = MALI_REC_DRAW;
      it->query_entry = pass->cur_query_entry;
@@ -780,7 +803,7 @@
      it->dr = *dr;
      if (dr->indexed && dr->index.bytes) {
          it->index_bytes_off = pass_arena_copy(pass, dr->index.bytes, dr->index.bytes_len);
-@@ -282,6 +315,48 @@
+@@ -282,6 +315,48 @@ int mfrp_draw(struct mfrp_pass *pass, const struct mfrp_draw_state *st, const st
      return 1;
  }
  
@@ -829,7 +852,7 @@
  static bool replay_draw_locked(struct mali_ctx *ctx, struct mfrp_pass *pass, struct mali_rec_item *it,
                                 char *err, size_t err_size) {
      struct mfrp_pipeline *p = it->st.pipeline;
-@@ -311,8 +386,6 @@
+@@ -311,8 +386,6 @@ static bool replay_draw_locked(struct mali_ctx *ctx, struct mfrp_pass *pass, str
      rast.half_pixel_center = 1u;
      rast.front_ccw = (st->winding == 1u) ? 1u : 0u;
      rast.cull_face = (st->cull_mode == 1u) ? PIPE_FACE_FRONT : (st->cull_mode == 2u) ? PIPE_FACE_BACK : 0u;
@@ -838,7 +861,7 @@
      rast.scissor = st->has_scissor ? 1u : 0u;
      rast.depth_clip_near = st->depth_clamp ? 0u : 1u;
      rast.depth_clip_far = st->depth_clamp ? 0u : 1u;
-@@ -320,6 +393,8 @@
+@@ -320,6 +393,8 @@ static bool replay_draw_locked(struct mali_ctx *ctx, struct mfrp_pass *pass, str
      rast.multisample = (pass->desc.samples > 1u) ? 1u : 0u;
      rast.rasterizer_discard = p->desc.rasterization_enabled ? 0u : 1u;
      rast.point_size_per_vertex = p->vs_info.writes_point_size ? 1u : 0u;
@@ -847,7 +870,7 @@
      rast.point_quad_rasterization = 1u;
      rast.point_size = 1.0f;
      rast.line_width = 1.0f;
-@@ -534,7 +609,21 @@
+@@ -534,7 +609,21 @@ static bool replay_draw_locked(struct mali_ctx *ctx, struct mfrp_pass *pass, str
          }
      }
  
@@ -870,7 +893,7 @@
  
      pipe_resource_reference(&ib_res, NULL);
      mali_unbind_stage_resources(ctx, MESA_SHADER_VERTEX, &vs_bound);
-@@ -563,6 +652,23 @@
+@@ -563,6 +652,23 @@ void mali_batch_prepare(struct mfrp_pass *pass) {
      pass->defer_translation = true;
  }
  
@@ -894,7 +917,7 @@
  static bool note_uses(struct mfrp_pass *pass, char *err, size_t err_size) {
      struct mali_sync_set *s = &pass->job.sync;
      const struct mfrp_pass_desc *d = &pass->desc;
-@@ -573,6 +679,15 @@
+@@ -573,6 +679,15 @@ static bool note_uses(struct mfrp_pass *pass, char *err, size_t err_size) {
          if (!color.alias && pass->has_output && color.handle == pass->output.handle)
              color.alias = pass->output.sid;
          mali_sync_add_attachment(s, &color, d->layers, color.load == 1u, color.store, color.no_post_sync);
@@ -910,7 +933,7 @@
      }
      const bool stencil = d->stencil.pixel_format != 0u;
      const struct mfrp_attachment *za = d->depth.pixel_format ? &d->depth : stencil ? &d->stencil : NULL;
-@@ -677,7 +792,7 @@
+@@ -677,7 +792,7 @@ int mfrp_pass_end_mip(struct mfrp_pass *pass, const struct mfcs_texture *root, u
      pass->job.replay = mali_batch_replay;
      pass->job.done = queued_pass_done;
      pass->job.release = queued_pass_release;
@@ -919,7 +942,7 @@
          mali_batch_record(&pass->job, pass->ticket, pass->batch))
          return 1;
      mali_batch_drain();
-@@ -706,6 +821,32 @@
+@@ -706,6 +821,32 @@ static unsigned count_changes(const struct mfrp_pass *pass) {
      return n;
  }
  
@@ -952,7 +975,7 @@
  static bool mali_batch_replay(struct mfrp_pass *pass, char *err, size_t err_size) {
      return execute_pass(pass, NULL, err, err_size, true);
  }
-@@ -732,14 +873,20 @@
+@@ -732,14 +873,20 @@ static int execute_pass(struct mfrp_pass *pass, uint64_t *gpu_us, char *err, siz
      bool color_zc[MFRP_MAX_RTS] = {0};
      struct pipe_resource *zs_res = NULL;
      bool zs_zc = false;
@@ -974,7 +997,7 @@
              goto fail;
          }
          fb.cbufs[i].texture = color_res[i];
-@@ -750,6 +897,21 @@
+@@ -750,6 +897,21 @@ static int execute_pass(struct mfrp_pass *pass, uint64_t *gpu_us, char *err, siz
          fb.nr_cbufs = (uint8_t)(i + 1u);
      }
  
@@ -996,7 +1019,7 @@
      if (za) {
          zs_res = mali_wrap_attachment(ctx, za, pass->desc.samples, pass->desc.layers, &zs_zc);
          if (!zs_res || (batch && !zs_zc)) {
-@@ -791,7 +953,7 @@
+@@ -791,7 +953,7 @@ static int execute_pass(struct mfrp_pass *pass, uint64_t *gpu_us, char *err, siz
              }
              pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, 0xFFFFFFFFu, 0xFFu, NULL, &col, 0.0, 0);
          } else if (ca->load == 0u && pipe->invalidate_resource) {
@@ -1005,7 +1028,7 @@
          }
      }
      unsigned zs_clear_mask = 0u;
-@@ -839,6 +1001,10 @@
+@@ -839,6 +1001,10 @@ static int execute_pass(struct mfrp_pass *pass, uint64_t *gpu_us, char *err, siz
          ok = replay_draw_locked(ctx, pass, it, err, err_size);
      }
      if (active) ok &= pipe->end_query(pipe, active);
@@ -1016,7 +1039,7 @@
  
      if (batch && ok) mark_output(pass, true);
      if (!batch) mali_queue_submit(ctx, &pass->job, NULL);
-@@ -851,6 +1017,8 @@
+@@ -851,6 +1017,8 @@ static int execute_pass(struct mfrp_pass *pass, uint64_t *gpu_us, char *err, siz
          for (unsigned i = 0u; i < MFRP_MAX_RTS; ++i)
              pipe_resource_reference(&color_res[i], NULL);
          pipe_resource_reference(&zs_res, NULL);
@@ -1025,7 +1048,7 @@
          return ok;
      }
      mali_ctx_unlock(ctx);
-@@ -880,6 +1048,12 @@
+@@ -880,6 +1048,12 @@ static int execute_pass(struct mfrp_pass *pass, uint64_t *gpu_us, char *err, siz
              if (color_res[i] && ca->store && !color_zc[i])
                  ok &= mali_readback_fallback_att(ctx, color_res[i], ca, pass->desc.layers);
          }
@@ -1038,7 +1061,7 @@
          if (zs_res && zs_store && !zs_zc)
              ok &= mali_readback_fallback_att(ctx, zs_res, za, pass->desc.layers);
      }
-@@ -887,6 +1061,8 @@
+@@ -887,6 +1061,8 @@ static int execute_pass(struct mfrp_pass *pass, uint64_t *gpu_us, char *err, siz
      for (unsigned i = 0u; i < MFRP_MAX_RTS; ++i)
          pipe_resource_reference(&color_res[i], NULL);
      pipe_resource_reference(&zs_res, NULL);
@@ -1047,7 +1070,7 @@
      ctx->mfrp_us += mali_now_us() - t1;
      mali_ctx_unlock(ctx);
      ok &= mali_queue_finish(ctx, &pass->job);
-@@ -900,6 +1076,8 @@
+@@ -900,6 +1076,8 @@ fail:
      for (unsigned i = 0u; i < MFRP_MAX_RTS; ++i)
          pipe_resource_reference(&color_res[i], NULL);
      pipe_resource_reference(&zs_res, NULL);

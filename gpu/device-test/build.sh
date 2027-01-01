@@ -36,13 +36,13 @@ for f in "$METAL"/mali_{gallium_{compute,ctx,formats,queue,render,submit,worker}
   clang "${FLAGS[@]}" -c "$f" -o "$o" & pids+=($!)
 done
 clang++ -std=c++17 -O2 -fno-rtti -fno-exceptions -DNDEBUG -c "$RT/air2nir_passes.cpp" -o "$OUT/o/passes.o" & pids+=($!)
-for f in /test/device_test.c /test/samples_test.c /st/run_cases.c /st/shapes.c /replay/replay.c /replay/record.c; do clang "${FLAGS[@]}" -I/test -c "$f" -o "$OUT/o/$(basename "$f" .c).o" & pids+=($!); done
+for f in /test/device_test.c /test/samples_test.c /st/run_cases.c /st/shapes.c /st/edges.c /replay/replay.c /replay/record.c; do clang "${FLAGS[@]}" -I/test -c "$f" -o "$OUT/o/$(basename "$f" .c).o" & pids+=($!); done
 clang "${FLAGS[@]}" -I/test -I/metal/pr107 -I"$METAL/drm" -DPRESENT="\"${PRESENT:-/metal/present.c}\"" -c /test/present_test.c -o "$OUT/o/present_test.o" & pids+=($!)
 for f in /test/device_test.c /test/samples_test.c /st/run_cases.c; do clang "${FLAGS[@]}" -include /replay/record.h -I/test -c "$f" -o "$OUT/o/$(basename "$f" .c)_rec.o" & pids+=($!); done
 for f in job_check hook; do clang "${FLAGS[@]}" -Wall -I/check -c /check/$f.c -o "$OUT/o/$f.o" & pids+=($!); objects+=("$OUT/o/$f.o"); done
 for p in "${pids[@]}"; do wait "$p"; done
 mapfile -t LIBS < <(cd "$B" && find . -name '*.a' ! -name '*clc*' ! -path '*/targets/*' | sort)
-for program in device_test samples_test present_test run_cases shapes replay {device_test,samples_test,run_cases}_rec; do
+for program in device_test samples_test present_test run_cases shapes edges replay {device_test,samples_test,run_cases}_rec; do
   recorder=(); [[ $program != *_rec ]] || recorder=("$OUT/o/record.o")
   (cd "$B" && clang++ -Wl,--wrap=drmIoctl -o "$OUT/$program" "$OUT/o/$program.o" "${recorder[@]}" "${objects[@]}" "$OUT/o/passes.o" \
     -Wl,--start-group "${LIBS[@]}" -Wl,--end-group $(llvm-config --libs --system-libs) -ldrm -lz -lzstd -lexpat -lm -lpthread)
@@ -51,7 +51,7 @@ done
 # Debian on the Astro has an older C library, so the programs bring their own.
 RUN="${OUT:?}/run"; mkdir -p "$RUN/lib"
 ldd "$OUT/device_test" | grep -oE '/[^ ]+' | xargs -I{} cp -L {} "$RUN/lib/"
-for program in device_test samples_test present_test run_cases shapes replay {device_test,samples_test,run_cases}_rec; do strip -o "$RUN/$program" "$OUT/$program"; done
-mkdir -p "$RUN/samples"; for f in /test/samples/*.ll; do llvm-as "$f" -o "$RUN/samples/$(basename "$f" .ll).air"; done
+for program in device_test samples_test present_test run_cases shapes edges replay {device_test,samples_test,run_cases}_rec; do strip -o "$RUN/$program" "$OUT/$program"; done
+mkdir -p "$RUN/samples"; for f in /test/samples/*.ll /st/kernels/size.ll; do llvm-as "$f" -o "$RUN/samples/$(basename "$f" .ll).air"; done
 printf '#!/bin/sh\ncd "$(dirname "$0")"\nexec ./lib/ld-linux-aarch64.so.1 --library-path ./lib ./${PROGRAM:-device_test} "$@"\n' > "$OUT/run/run.sh"
 chmod +x "$OUT/run/run.sh"

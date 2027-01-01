@@ -361,6 +361,7 @@ Under Debian first, then with the RAM disk, then on the desktop. Since 2026-12-3
 | Fault | State |
 |---|---|
 | A dispatch with a depth of 1 runs on one core of four. Three blur kernels with 64 x 64 groups take a quarter of the time when it is split, 60 to 90 ms against 15 to 23 (*measured* under Debian, 564 MHz) | `gpu/shader-check/mesa-tasks.patch`, in the plug-in: a compute job of 1,048,576 checked values takes 36 ms instead of 141 on the desktop. A `task_increment` of 0 hangs the job until the time limit (*measured*: the patch's first version made one for some shapes). Checked since with 1,920 shapes of the grid |
+| A kernel is told the full size of its group in the last one of a row, too: 8 x 8 and not 5 x 3 in a grid of 37 x 19 | Fixed in `mali.patch`, and kept for the new driver. `edges.c`: 286 grids right on the CPU, 121 wrong without it, and all right on the Astro. In the replay only the job of this grid changed |
 | FP32 subnormals are not flushed. In PanVK that gave black blocks in one program; not seen on macOS | Open |
 | One of LLVM's passes takes up to 1.9 s for some small functions of QuartzCore with some constants. Another order takes 0.3 s for all 240. Whether macOS uses such constants is not known | Open |
 | Weak early kill is missing | Open; a gain in speed and not a fault |

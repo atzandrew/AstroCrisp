@@ -10,11 +10,11 @@ print(" ".join(shlex.quote(a) for a in shlex.split(c["command"]) if a.startswith
 eval "DEFS=($DEFS)"
 clang -std=gnu11 -O2 -g -w -D_GNU_SOURCE "${DEFS[@]}" "${INC[@]}" -c /st/on_cpu.c -o "$O/../on_cpu.o"
 objcopy --weaken-symbol=mf_nir_options $O/mali_air_nir.o # llvmpipe has its own
-mapfile -t OBJECTS < <(ls $O/*.o | grep -vE '/(device_test|samples_test|present_test|run_cases|panfrost_bo|mali_air_nir_v9)\.o$')
+mapfile -t OBJECTS < <(ls $O/*.o | grep -vE '/(device_test|samples_test|present_test|run_cases|shapes|edges|replay|record|[a-z_]*_rec|hook|panfrost_bo|mali_air_nir_v9)\.o$')
 ninja -C "$B" src/gallium/winsys/sw/null/libws_null.a src/gallium/drivers/llvmpipe/libllvmpipe.a > /dev/null
 # All else is the same as in the GPU's build: also Panfrost's compiler options and lowering
 mapfile -t LIBS < <(find /w/mesa-build -name '*.a' ! -name '*clc*' ! -path '*/targets/*' | sort)
-for program in run_cases samples_test; do
+for program in run_cases samples_test edges; do
 clang++ -o /w/st/on_cpu.$program "$O/$program.o" "${OBJECTS[@]}" "$O/../on_cpu.o" -Wl,--start-group "$B"/src/gallium/{winsys/sw/null/libws_null,drivers/llvmpipe/libllvmpipe}.a \
   "${LIBS[@]}" -Wl,--end-group $(llvm-config --libs --system-libs) -ldrm -lz -lzstd -lexpat -lm -lpthread
 done
