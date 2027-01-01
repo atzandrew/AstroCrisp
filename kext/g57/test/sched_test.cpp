@@ -10,7 +10,9 @@
  * pass reads in its fragment chain what its first chain has left in the heap, and who uses a surface looks at it twice, so nobody can come between. */
 #include "../g57_sched.hpp"
 #include "test_os.hpp"
+#include <algorithm>
 #include <deque>
+#pragma clang diagnostic ignored "-Wmissing-field-initializers" /* zeros */
 
 using namespace g57test;
 #ifndef THREADS
@@ -28,6 +30,11 @@ struct Os : BaseOs {
     uint64_t slow_pieces = 0;            /* how long the grower takes for one */
     std::atomic<bool> in_piece{false};
     bool refuse_off = false;
+    std::function<void(Object &)> before_destroy;
+    void destroy(Object &o) {
+        if (before_destroy) before_destroy(o);
+        BaseOs::destroy(o);
+    }
     std::function<void()> meanwhile;     /* what another thread does while one is in submit() */
     void surface_begins(SurfaceUse &u) {
         BaseOs::surface_begins(u);
@@ -67,17 +74,24 @@ struct Track {
     g57_queue_page *page = nullptr;
     uint64_t number = 0;
     uint32_t expect = G57_OK, status = 0;
-    bool heap = false, surfaces = false, compare = false, retired = false;
+    bool heap = false, surfaces = false, compare = false, retired = false, continues = false;
     Memory *work = nullptr; /* with a reference of the test's */
     std::vector<Counted> counted;
-    std::vector<std::pair<uint64_t *, uint64_t>> signals;
+    std::vector<std::pair<uint64_t *, uint64_t>> signals, waits; /* waits: of timelines that only go up */
 };
 struct Kit {
     std::vector<Item> items{};
     std::vector<Point> waits{}, signals{};
     std::vector<SurfaceUse> surfaces{};
     std::vector<CacheRange> ranges{};
+    bool continues = false;
 };
+
+static SurfaceUse use(Memory *m, uint32_t access) {
+    SurfaceUse u{};
+    return u.memory = m, u.access = access, u;
+}
+static Point at(Queue *q, uint64_t number, bool admitted = false) { return {reinterpret_cast<Timeline *>(q), number, admitted}; }
 
 struct Program {
     World &w;
@@ -89,7 +103,7 @@ struct Program {
     std::vector<Heap *> heaps;
     std::vector<Memory *> surfaces;
     std::deque<Track> tracks;
-    uint64_t at = 0x10000000;
+    uint64_t place = 0x10000000;
     std::atomic<bool> gone{false};
     bool open = false, closing = false;
 
@@ -107,10 +121,16 @@ struct Program {
     Error submit(Submission *s, uint64_t *number = nullptr);
     /* A submission of one compute chain. Returns its place in `tracks` */
     Track &chain(Queue *q, const Script &s, Kit k = {}, bool cached = false);
-    Error wait(Queue *q, uint64_t number, uint64_t us = ~0ull);
+    Error wait(Queue *q, uint64_t number, uint64_t us = ~0ull, bool admitted = false);
+    /* A timeline that is an event */
+    Timeline *timeline(Os::Shared *e, Error *error = nullptr);
+    /* One without items */
+    uint64_t empty(Queue *q, Kit k = {});
     void done(Track &t, uint64_t us = 60 * kSecond);
+    void close_all_but_left();
     void close(bool late_left = false);
 };
+static Error wait(World &w, Program &p, const Point *points, uint32_t n, bool all, uint64_t us);
 static uint32_t result(const Track &t) { return t.page->record[t.number % G57_RECORDS].result; }
 static const g57_record &record(const Track &t) { return t.page->record[t.number % G57_RECORDS]; }
 
@@ -128,6 +148,7 @@ struct World {
     std::deque<Program> programs;
     std::vector<Memory *> surface_memory;
     std::deque<Surface> surfaces;
+    std::vector<Os::Shared *> events;
     pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER; /* for the deques, which ThreadSanitizer knows */
     bool halted = false;
 
@@ -138,6 +159,9 @@ struct World {
         model.cpu_write(dummy_page, j.data(), sizeof j);
         sched.work.rank = 2;
         MUST(sched.init(all, one, kernel.root(), kKernel, rest));
+        os.before_destroy = [this](Object &o) {
+            if (o.kind == Kind::Timeline) sched.event_close(reinterpret_cast<Timeline &>(o));
+        };
         os.on_connection_gone = [this](Connection &c) {
             MUST(c.left && c.life == Life::Gone && !c.place && !c.serials);
             for (Program &p : programs)
@@ -164,6 +188,7 @@ struct World {
             if (!clean) return;
             for (Program &p : programs)
                 if (p.open) os.wait_for([&] { return p.gone.load(); }, 60 * kSecond, "the end of a connection");
+            os.wait_for([&] { return !os.events_left(); }, kSecond, "the end of the events");
             g57_counters c{};
             sched.counters(c);
             MUST(!c.programs && !c.connections && !c.queues && !c.bytes);
@@ -206,8 +231,8 @@ Timeline *Program::timeline() {
 }
 Memory *Program::memory(uint64_t bytes, uint32_t cpu) {
     Memory *const m = w.os.make_memory(bytes, cpu);
-    MUST(space.reserve(m->range, at, bytes, false) == Error::Ok);
-    at += bytes + kPageBytes; /* a page without anything between all */
+    MUST(space.reserve(m->range, place, bytes, false) == Error::Ok);
+    place += bytes + kPageBytes; /* a page without anything between all */
     const auto pages = w.os.pages_of(m->object);
     if (space.enter(m->range, 0, pages.data(), uint32_t(pages.size()), Access::Write) != Error::Ok) return space.cancel(m->range) ? release(w.os, m->object) : w.os.wake_finisher(), nullptr;
     w.os.belongs(m->range, c);
@@ -215,17 +240,17 @@ Memory *Program::memory(uint64_t bytes, uint32_t cpu) {
 }
 Heap *Program::heap(uint64_t bytes) {
     Heap *const h = w.os.make_heap(bytes);
-    at = (at + 2 * kMB - 1) & ~(2 * kMB - 1);
-    MUST(space.reserve(h->range, at, bytes, true) == Error::Ok);
-    at += bytes;
+    place = (place + 2 * kMB - 1) & ~(2 * kMB - 1);
+    MUST(space.reserve(h->range, place, bytes, true) == Error::Ok);
+    place += bytes;
     w.os.belongs(h->range, c);
     return heaps.push_back(h), h;
 }
 Memory *Program::surface(uint32_t n) {
     Memory *const m = w.os.make<Memory>(Kind::Memory, sizeof(Memory));
     m->type = G57_DATA, m->cpu = G57_NO_CPU, m->gpu_writes = true, m->surface = &w.surfaces[n];
-    MUST(space.reserve(m->range, at, kSurfaceBytes, false) == Error::Ok);
-    at += kSurfaceBytes + kPageBytes;
+    MUST(space.reserve(m->range, place, kSurfaceBytes, false) == Error::Ok);
+    place += kSurfaceBytes + kPageBytes;
     const auto pages = w.os.pages_of(w.surface_memory[n]->object);
     MUST(space.enter(m->range, 0, pages.data(), uint32_t(pages.size()), Access::Write) == Error::Ok);
     w.os.belongs(m->range, c);
@@ -251,7 +276,7 @@ Submission *Program::make(Queue *q, const Kit &k) {
     const uint64_t size = sizeof(Submission) + k.items.size() * sizeof(Item) + (k.waits.size() + k.signals.size()) * sizeof(Point) +
                           k.surfaces.size() * sizeof(SurfaceUse) + k.ranges.size() * sizeof(CacheRange);
     Submission *const s = static_cast<Submission *>(w.os.allocate(size));
-    s->bytes = size, s->connection = &c, s->queue = q;
+    s->bytes = size, s->connection = &c, s->queue = q, s->continues = k.continues;
     s->items = uint32_t(k.items.size()), s->waits = uint32_t(k.waits.size()), s->signals = uint32_t(k.signals.size());
     s->surfaces = uint32_t(k.surfaces.size()), s->ranges = uint32_t(k.ranges.size());
     s->item = reinterpret_cast<Item *>(s + 1), s->wait = reinterpret_cast<Point *>(s->item + s->items), s->signal = s->wait + s->waits;
@@ -299,8 +324,10 @@ struct Writer {
     }
     Error submit(Queue *q, Kit k) {
         if (t.work->cpu == G57_CACHED) k.ranges.push_back({t.work, 0, kWork, G57_READS | G57_WRITES});
-        for (const Point &s : k.signals) t.signals.push_back({const_cast<uint64_t *>(s.timeline->copy), s.value});
-        t.surfaces = !k.surfaces.empty(), t.page = q->page;
+        for (const Point &s : k.signals) t.signals.push_back({s.timeline->event ? &static_cast<Os::Shared *>(s.timeline->event->of)->value : const_cast<uint64_t *>(s.timeline->copy), s.value});
+        for (const Point &s : k.waits)
+            if (s.timeline->object.kind == Kind::Timeline && !s.timeline->event) t.waits.push_back({const_cast<uint64_t *>(s.timeline->copy), s.value});
+        t.surfaces = !k.surfaces.empty(), t.page = q->page, t.continues = k.continues;
         return p.submit(p.make(q, k), &t.number);
     }
     void give_up() { p.drop(t.work), release(p.w.os, t.work->object); }
@@ -311,9 +338,26 @@ Track &Program::chain(Queue *q, const Script &s, Kit k, bool cached) {
     MUST(wr.submit(q, k) == Error::Ok);
     return tracks.emplace_back(std::move(wr.t));
 }
-Error Program::wait(Queue *q, uint64_t number, uint64_t us) {
-    const Point p{reinterpret_cast<Timeline *>(q), number};
-    return w.sched.wait(c, &p, 1, true, us);
+/* The call makes its own copy */
+static Error wait(World &w, Program &p, const Point *points, uint32_t n, bool all, uint64_t us) {
+    std::vector<Point> copy(points, points + n);
+    return w.sched.wait(p.c, copy.data(), n, all, us);
+}
+Error Program::wait(Queue *q, uint64_t number, uint64_t us, bool admitted) {
+    const Point p = at(q, number, admitted);
+    return ::wait(w, *this, &p, 1, true, us);
+}
+Timeline *Program::timeline(Os::Shared *e, Error *error) {
+    Timeline *const t = w.os.make<Timeline>(Kind::Timeline, sizeof(Timeline));
+    const Error r = w.sched.event_open(c, *t, w.os.retain_event(e));
+    if (error) *error = r;
+    if (r != Error::Ok) return release(w.os, t->object), nullptr;
+    return timelines.push_back(t), t;
+}
+uint64_t Program::empty(Queue *q, Kit k) {
+    uint64_t n = 0;
+    MUST(submit(make(q, k), &n) == Error::Ok);
+    return n;
 }
 /* What the record says, and each task once if it went well and at most once if not */
 static void verify(World &w, Track &t, bool good_only = false) {
@@ -321,7 +365,9 @@ static void verify(World &w, Track &t, bool good_only = false) {
     MUST(__atomic_load_n(&r.number, __ATOMIC_ACQUIRE) == t.number);
     w.os.lock(w.sched.work), w.os.unlock(w.sched.work); /* the signals come in the same section, a moment later */
     if (good_only && r.result != t.expect) die("submission %llu ended with %u and not %u", (unsigned long long)t.number, r.result, t.expect);
-    for (const auto &[value, least] : t.signals) MUST(__atomic_load_n(value, __ATOMIC_ACQUIRE) >= least);
+    const bool turn = __atomic_load_n(&t.page->finished, __ATOMIC_ACQUIRE) >= t.number; /* signals wait for the earlier ones */
+    w.os.lock(w.sched.work), w.os.unlock(w.sched.work);
+    for (const auto &[value, least] : t.signals) MUST(!turn || __atomic_load_n(value, __ATOMIC_ACQUIRE) >= least);
     for (const Counted c : t.counted)
         for (uint32_t k = 0; t.work && k < c.tasks; ++k) {
             const uint32_t n = w.os.read<uint32_t>(*t.work, kPageBytes + (c.job * kTasks + k) * 4);
@@ -333,7 +379,7 @@ void Program::done(Track &t, uint64_t us) {
     until(w.os, [&] { return __atomic_load_n(&t.page->finished, __ATOMIC_ACQUIRE) >= t.number; }, us, 200, "the end of a submission");
     verify(w, t, true);
 }
-void Program::close(bool late_left) {
+void Program::close_all_but_left() {
     closing = true;
     w.sched.close(c);
     for (Queue *q : queues) w.sched.queue_close(*q), release(w.os, q->object);
@@ -342,6 +388,9 @@ void Program::close(bool late_left) {
     for (Memory *m : surfaces) retire(m->range);
     for (Heap *h : heaps) retire(h->range);
     queues.clear(), timelines.clear(), memories.clear(), surfaces.clear(), heaps.clear();
+}
+void Program::close(bool late_left) {
+    close_all_but_left();
     if (late_left) w.os.nap(kSecond);
     w.sched.left(c);
 }
@@ -386,7 +435,7 @@ static void cases() {
             uint64_t n = 0;
             MUST(p.submit(p.make(q, {.waits = {{t, 5}}, .signals = {{t, 9}}}), &n) == Error::Ok && n == 3);
             const Point end{t, 9};
-            MUST(w.sched.wait(p.c, &end, 1, true, ~0ull) == Error::Ok);
+            MUST(wait(w, p, &end, 1, true, ~0ull) == Error::Ok);
             MUST(t->value == 9 && *t->copy == 9 && q->page->finished == 3 && q->page->admitted == 3);
             p.done(a), p.done(b);
             MUST(q->page->record[3].number == 3 && q->page->record[3].result == G57_OK);
@@ -611,11 +660,11 @@ static void cases() {
             Memory *x = a.surface(0), *y = d.surface(0);
             Queue *q = a.queue(G57_NORMAL), *hi = d.queue(G57_HIGHEST_PRIORITY);
             for (const uint32_t access : {G57_WRITES, G57_READS}) {
-                Track &t = a.chain(q, work(1 << 20, 1000), {.surfaces = {{nullptr, x, nullptr, access, nullptr, nullptr}}});
+                Track &t = a.chain(q, work(1 << 20, 1000), {.surfaces = {use(x, access)}});
                 t.expect = G57_TOO_LONG;
                 w.os.nap(300'000);
                 const uint64_t from = w.os.now();
-                Track &u = d.chain(hi, work(9, 10), {.surfaces = {{nullptr, y, nullptr, G57_READS | (access ^ 3u), nullptr, nullptr}}});
+                Track &u = d.chain(hi, work(9, 10), {.surfaces = {use(y, G57_READS | (access ^ 3u))}});
                 d.done(u), a.done(t);
                 MUST(record(u).gpu_start - from < 2'020'000 && record(u).gpu_start - from > 1'990'000);
             }
@@ -629,8 +678,8 @@ static void cases() {
             Track &t = a.chain(a.queue(G57_NORMAL), work(9, 10, Script::Endless, 4));
             t.expect = G57_TOO_LONG;
             w.os.nap(1000);
-            Track &v = b.chain(b.queue(G57_NORMAL), work(9, 1000), {.surfaces = {{nullptr, b.surface(0), nullptr, G57_WRITES, nullptr, nullptr}}});
-            Track &u = d.chain(d.queue(G57_HIGHEST_PRIORITY), work(9, 10), {.surfaces = {{nullptr, d.surface(0), nullptr, G57_READS, nullptr, nullptr}}});
+            Track &v = b.chain(b.queue(G57_NORMAL), work(9, 1000), {.surfaces = {use(b.surface(0), G57_WRITES)}});
+            Track &u = d.chain(d.queue(G57_HIGHEST_PRIORITY), work(9, 10), {.surfaces = {use(d.surface(0), G57_READS)}});
             d.done(u, 2'200'000), b.done(v), a.done(t);
         });
     });
@@ -640,9 +689,9 @@ static void cases() {
             Program &a = w.program(), &d = w.program();
             MUST(a.start(1) == Error::Ok && d.start(2) == Error::Ok);
             Timeline *t = a.timeline();
-            Track &x = a.chain(a.queue(G57_NORMAL), work(3, 10), {.waits = {{t, 1}}, .surfaces = {{nullptr, a.surface(0), nullptr, G57_WRITES, nullptr, nullptr}}}, true);
+            Track &x = a.chain(a.queue(G57_NORMAL), work(3, 10), {.waits = {{t, 1}}, .surfaces = {use(a.surface(0), G57_WRITES)}}, true);
             w.os.nap(1000);
-            Track &y = d.chain(d.queue(G57_NORMAL), work(3, 10), {.surfaces = {{nullptr, d.surface(0), nullptr, G57_READS, nullptr, nullptr}}});
+            Track &y = d.chain(d.queue(G57_NORMAL), work(3, 10), {.surfaces = {use(d.surface(0), G57_READS)}});
             d.done(y, 10'000);
             MUST(!x.page->admitted && !record(x).number);
             MUST(w.sched.signal(*t, 1) == Error::Ok);
@@ -734,8 +783,8 @@ static void cases() {
             MUST(a.start(1) == Error::Ok && b.start(2) == Error::Ok);
             Queue *q = a.queue(G57_NORMAL);
             Timeline *t = a.timeline();
-            Track &x = a.chain(q, work(9, 10, Script::Deaf, 4), {.signals = {{t, 3}}, .surfaces = {{nullptr, a.surface(0), nullptr, G57_WRITES, nullptr, nullptr}}});
-            Track &y = b.chain(b.queue(G57_NORMAL), work(9, 10), {.surfaces = {{nullptr, b.surface(0), nullptr, G57_READS, nullptr, nullptr}}});
+            Track &x = a.chain(q, work(9, 10, Script::Deaf, 4), {.signals = {{t, 3}}, .surfaces = {use(a.surface(0), G57_WRITES)}});
+            Track &y = b.chain(b.queue(G57_NORMAL), work(9, 10), {.surfaces = {use(b.surface(0), G57_READS)}});
             Error e = Error::Ok;
             retain(q->object);
             const uint32_t waiter = w.os.spawn("waiter", [&] { e = a.wait(q, 1); });
@@ -765,7 +814,9 @@ static void cases() {
             w.os.nap(1000);
             a.drop(q);
             const Point p{u, 1};
-            MUST(w.sched.wait(a.c, &p, 1, true, 10'000) == Error::Ok && !record(x).number);
+            w.os.nap(10'000);
+            MUST(record(y).number == 2 && !u->value && !record(x).number); /* over at once, but its signal has to wait for the first */
+            MUST(wait(w, a, &p, 1, true, 100'000) == Error::Ok && record(x).number);
             a.done(x), a.done(y), a.done(z);
         });
     });
@@ -805,13 +856,13 @@ static void cases() {
             MUST(a.start(1) == Error::Ok);
             Timeline *t = a.timeline(), *u = a.timeline();
             const Point p[] = {{t, 1}, {u, 1}};
-            MUST(w.sched.wait(a.c, p, 2, false, 0) == Error::TimedOut);
+            MUST(wait(w, a, p, 2, false, 0) == Error::TimedOut);
             const uint64_t from = w.os.now();
-            MUST(w.sched.wait(a.c, p, 2, false, 5000) == Error::TimedOut && w.os.now() - from >= 5000 && w.os.now() - from < 6000);
+            MUST(wait(w, a, p, 2, false, 5000) == Error::TimedOut && w.os.now() - from >= 5000 && w.os.now() - from < 6000);
             Error any = Error::Busy, all = Error::Busy, killed = Error::Busy;
-            const uint32_t one = w.os.spawn("any", [&] { any = w.sched.wait(a.c, p, 2, false, ~0ull); });
-            const uint32_t two = w.os.spawn("all", [&] { all = w.sched.wait(a.c, p, 2, true, ~0ull); });
-            const uint32_t three = w.os.spawn("killed", [&] { killed = w.sched.wait(a.c, p, 2, true, ~0ull); });
+            const uint32_t one = w.os.spawn("any", [&] { any = wait(w, a, p, 2, false, ~0ull); });
+            const uint32_t two = w.os.spawn("all", [&] { all = wait(w, a, p, 2, true, ~0ull); });
+            const uint32_t three = w.os.spawn("killed", [&] { killed = wait(w, a, p, 2, true, ~0ull); });
             w.os.nap(100), w.os.abort(three), w.os.join(three);
             MUST(killed == Error::Aborted);
             MUST(w.sched.signal(*u, 1) == Error::Ok);
@@ -831,18 +882,21 @@ static void cases() {
             Queue *q = a.queue(G57_NORMAL);
             Timeline *t = a.timeline();
             uint64_t n = 0;
-            for (uint32_t k = 0; k < 4; ++k, q = a.queue(G57_NORMAL)) {
+            const uint64_t before = counters(w).bytes;
+            for (uint32_t k = 0; k < kQueues; ++k, q = a.queues.size() < kQueues ? a.queue(G57_BACKGROUND) : q) {
                 for (uint32_t i = 0; i < G57_UNFINISHED; ++i) MUST(a.submit(a.make(q, {.waits = {{t, 1}}}), &n) == Error::Ok && n == i + 1);
                 MUST(a.submit(a.make(q, {})) == Error::NoResources);
             }
-            MUST(a.submit(a.make(q, {})) == Error::NoResources); /* 256 of a program */
+            MUST(counters(w).bytes - before == G57_UNFINISHED_ALL * (sizeof(Submission) + sizeof(Point)));
             MUST(w.sched.signal(*t, 1) == Error::Ok);
-            w.os.wait_for([&] { return a.c.account->submissions == 0; }, kSecond);
+            w.os.wait_for([&] { return counters(w).bytes == before; }, kSecond);
             MUST(a.submit(a.make(q, {})) == Error::Ok);
             while (a.queues.size() < kQueues) MUST(a.queue(G57_BACKGROUND));
             MUST(!a.queue(G57_NORMAL, &e) && e == Error::NoResources);
             for (uint32_t i = 1; i < kConnections; ++i) MUST(w.program().start(1) == Error::Ok);
+            const uint64_t asked = w.os.now();
             MUST(w.program().start(1) == Error::NoResources && w.program().start(2) == Error::Ok);
+            MUST(w.os.now() - asked < 10'000); /* none of them is closing, so nobody waits */
             MUST(w.programs[1].c.account == a.c.account && !w.programs[1].queue(G57_NORMAL));
             const g57_counters c = counters(w);
             MUST(c.programs == 2 && c.connections == 9 && c.queues == 64);
@@ -852,8 +906,44 @@ static void cases() {
             MUST(w.sched.charge(acc, one) == Error::Ok && w.sched.charge(acc, 1) == Error::NoResources && w.sched.charge(other, one) == Error::Ok);
             MUST(w.sched.charge(*w.programs.back().c.account, 1) == Error::NoResources);
             w.sched.discharge(acc, one), w.sched.discharge(other, one);
+            Program &theirs = *std::find_if(w.programs.begin(), w.programs.end(), [](Program &p) { return p.open && p.c.task == 2; });
+            theirs.close_all_but_left();
+            const uint64_t again = w.os.now();
+            MUST(w.program().start(1) == Error::NoResources && w.os.now() - again < 10'000); /* it isn't ours that closes */
+            w.sched.left(theirs.c);
         });
     }, 2);
+    for (const int how : {0, 1, 2, 3, 4})
+        each(how == 0   ? "a connection opens as soon as a closed one is gone"
+             : how == 1 ? "for two threads at once there is only one place"
+             : how == 2 ? "opening ends with the thread"
+             : how == 3 ? "and with the GPU"
+                        : "and after two seconds", [=](World &w) {
+            w.run([&] {
+                for (uint32_t i = 0; i < kConnections; ++i) MUST(w.program().start(1) == Error::Ok);
+                Program &old = w.programs[3], &a = w.program(), &b = w.program();
+                (void)old.chain(old.queue(G57_NORMAL), work(100, 1000));
+                w.os.nap(500);
+                old.close_all_but_left();
+                Error got[2] = {Error::Busy, Error::Busy};
+                const uint64_t began = w.os.now();
+                const uint32_t one = w.os.spawn("opens", [&] { got[0] = a.start(1); }), two = how == 1 ? w.os.spawn("opens too", [&] { got[1] = b.start(1); }) : 0;
+                w.os.nap(30'000);
+                MUST(!a.open && !b.open);
+                if (how < 2) w.sched.left(old.c);
+                if (how == 2) w.os.abort(one);
+                if (how == 3) w.sched.halt();
+                if (how == 1) {
+                    w.os.join(two); /* all eight are open again, and nobody is closing */
+                }
+                w.os.join(one);
+                const uint64_t took = w.os.now() - began;
+                if (how == 1 && got[0] != Error::Ok) std::swap(got[0], got[1]);
+                MUST(got[0] == (how < 2 ? Error::Ok : how == 2 ? Error::Aborted : how == 3 ? Error::Gone : Error::Busy) && (how != 1 || got[1] == Error::NoResources));
+                MUST(how == 4 ? took >= 2'000'000 && took < 2'200'000 : took < 200'000);
+                if (how >= 2) w.sched.left(old.c);
+            });
+        }, 4);
     each("an account stays until its last byte is given back", [](World &w) {
         w.run([&] {
             Program &a = w.program();
@@ -903,7 +993,7 @@ static void cases() {
             Track &x = a.chain(q, work(9, 10, Script::Deaf, 4));
             x.expect = G57_GPU_GONE;
             Error e = Error::Ok;
-            const uint32_t waiter = w.os.spawn("waiter", [&] { const Point p{t, 1}; e = w.sched.wait(a.c, &p, 1, true, ~0ull); });
+            const uint32_t waiter = w.os.spawn("waiter", [&] { const Point p{t, 1}; e = wait(w, a, &p, 1, true, ~0ull); });
             w.os.nap(1000);
             const uint64_t from = w.os.now();
             w.sched.halt();
@@ -994,10 +1084,10 @@ static void cases() {
         w.run([&] {
             Program &a = w.program();
             MUST(a.start(1) == Error::Ok);
-            MUST(w.sched.forget(a.c, a.at, a.at + 99) == Error::Ok);
+            MUST(w.sched.forget(a.c, a.place, a.place + 99) == Error::Ok);
             a.chain(a.queue(G57_NORMAL), work(100, 100));
             w.os.nap(2000);
-            MUST(a.c.place && w.sched.forget(a.c, a.at, a.at + 99) == Error::Ok);
+            MUST(a.c.place && w.sched.forget(a.c, a.place, a.place + 99) == Error::Ok);
         });
     });
     each("twelve programs in seven address spaces, and pages that come and go", [](World &w) {
@@ -1007,6 +1097,483 @@ static void cases() {
                 for (Program &p : w.programs) p.chain(p.queues[0], work(4, 50), {}, round & 1);
                 for (Program &p : w.programs) p.done(p.tracks.back()), p.drop(p.memories[0]);
             }
+        });
+    });
+
+    each("a queue is a point: who waits for a number begins after all before it have ended", [](World &w) {
+        w.make_surfaces(1);
+        w.run([&] {
+            Program &o = w.program(), &p = w.program();
+            MUST(o.start(1) == Error::Ok && p.start(2) == Error::Ok);
+            Queue *q = p.queue(G57_NORMAL), *r = p.queue(G57_NORMAL);
+            Track &other = o.chain(o.queue(G57_NORMAL), work(1000, 1000), {.surfaces = {use(o.surface(0), G57_WRITES)}});
+            Track &c = p.chain(r, work(5, 10), {.waits = {at(q, 2)}}); /* before the queue has given that number */
+            Track &a = p.chain(q, work(50, 1000), {.surfaces = {use(p.surface(0), G57_READS)}});
+            Track &b = p.chain(q, work(5, 10));
+            until(w.os, [&] { return __atomic_load_n(&record(b).number, __ATOMIC_ACQUIRE) == 2; }, kSecond, 200, "the second");
+            w.os.nap(20'000);
+            MUST(!a.page->finished && !c.page->admitted);
+            p.done(c);
+            MUST(record(c).gpu_start >= record(a).gpu_end && record(c).gpu_start >= record(b).gpu_end);
+            p.done(a), p.done(b), o.done(other);
+        });
+    }, 4);
+    each("signals come in the order of the queue, and with them nothing else is held back", [](World &w) {
+        w.make_surfaces(1);
+        w.run([&] {
+            Program &o = w.program(), &p = w.program();
+            MUST(o.start(1) == Error::Ok && p.start(2) == Error::Ok);
+            Queue *q = p.queue(G57_NORMAL);
+            Timeline *t = p.timeline(), *u = p.timeline();
+            Track &other = o.chain(o.queue(G57_NORMAL), work(300, 1000), {.surfaces = {use(o.surface(0), G57_WRITES)}});
+            Track &a = p.chain(q, work(5, 10), {.signals = {{t, 1}}, .surfaces = {use(p.surface(0), G57_READS)}});
+            Track &b = p.chain(q, work(5, 10), {.signals = {{t, 2}, {u, 1}}}), &c = p.chain(q, work(5, 10), {.signals = {{t, 3}}});
+            Memory *const held = b.work;
+            until(w.os, [&] { return __atomic_load_n(&record(c).number, __ATOMIC_ACQUIRE) == 3; }, kSecond, 200, "the third");
+            MUST(record(b).number == 2 && !t->value && !u->value && !a.page->finished);
+            p.drop(held); /* its pages can go already */
+            w.os.nap(20'000);
+            MUST(!record(a).number);
+            uint64_t seen = 0;
+            while (seen < 3) {
+                const Point next{t, seen + 1};
+                MUST(wait(w, p, &next, 1, true, ~0ull) == Error::Ok);
+                w.os.lock(w.sched.work);
+                const uint64_t value = t->value, finished = q->finished;
+                w.os.unlock(w.sched.work);
+                MUST(value > seen && finished >= value);
+                seen = value;
+            }
+            MUST(u->value == 1);
+            p.done(a), p.done(c), o.done(other);
+            MUST(result(b) == G57_OK);
+        });
+    });
+    each("a signal is never there before its submission and all before it are", [](World &w) {
+        w.run([&] {
+            Program &p = w.program();
+            MUST(p.start(1) == Error::Ok);
+            Queue *q = p.queue(G57_NORMAL);
+            Timeline *t = p.timeline();
+            Memory *m = p.memory(8 * kMB, G57_CACHED);
+            Track &a = p.chain(q, work(20, 100), {.signals = {{t, 1}}, .ranges = {{m, 0, 8 * kMB, G57_WRITES}}});
+            Writer wr(p, false);
+            MUST(wr.submit(q, {.items = {compute(wr.chain({work(1, 1)}), 0, true)}, .signals = {{t, 2}}}) == Error::Ok);
+            Track &b = p.tracks.emplace_back(wr.t);
+            const Point one{t, 1};
+            MUST(wait(w, p, &one, 1, true, ~0ull) == Error::Ok && __atomic_load_n(&q->page->finished, __ATOMIC_ACQUIRE) >= 1);
+            p.done(a), p.done(b);
+        });
+    }, 6);
+    each("a submission without items empties the caches of what those before it wrote", [](World &w) {
+        w.make_surfaces(1);
+        w.run([&] {
+            Program &p = w.program();
+            MUST(p.start(1) == Error::Ok);
+            Queue *q = p.queue(G57_NORMAL);
+            Memory *m = p.memory(kPageBytes, G57_CACHED);
+            w.os.write(*m, 192, uint32_t{1});
+            p.empty(q, {.ranges = {{m, 192, 64, G57_READS}}});
+            Script s = work(4, 1000); /* the fourth task writes there */
+            s.write = m->range.first, s.value = 77;
+            Memory *const both = p.surface(0);
+            Track &other = p.chain(p.queue(G57_NORMAL), work(2, 1000), {.surfaces = {use(both, G57_WRITES)}}), &a = p.chain(q, s, {.surfaces = {use(both, G57_READS)}}); /* which has to wait */
+            const uint64_t last = p.empty(q, {.ranges = {{m, 0, kPageBytes, G57_WRITES}}});
+            w.os.nap(500);
+            MUST(w.os.read<uint32_t>(*m, 192) == 1 && a.page->finished < a.number); /* so the CPU has it in its cache again while the GPU works */
+            MUST(p.wait(q, last) == Error::Ok);
+            MUST(w.os.read<uint32_t>(*m, 192) == 80);
+            p.done(other), p.done(a);
+        });
+    });
+    each("waiting until a submission is admitted", [](World &w) {
+        w.run([&] {
+            Program &p = w.program();
+            MUST(p.start(1) == Error::Ok);
+            Queue *q = p.queue(G57_NORMAL);
+            Timeline *t = p.timeline();
+            Track &a = p.chain(q, work(100, 1000)), &b = p.chain(q, work(5, 10), {.waits = {{t, 1}}}), &c = p.chain(q, work(5, 10));
+            MUST(p.wait(q, 1, 0, true) == Error::Ok && p.wait(q, 2, 2000, true) == Error::TimedOut);
+            Error e = Error::Busy;
+            const uint32_t waiter = w.os.spawn("waiter", [&] { e = p.wait(q, 3, ~0ull, true); });
+            w.os.nap(2000);
+            MUST(w.sched.signal(*t, 1) == Error::Ok);
+            w.os.join(waiter);
+            MUST(e == Error::Ok && !a.page->finished);
+            e = Error::Busy; /* and of one that comes later, when nothing else happens */
+            const uint32_t early = w.os.spawn("early", [&] { e = p.wait(q, 4, ~0ull, true); });
+            p.done(a), p.done(b), p.done(c);
+            w.os.nap(2000);
+            MUST(e == Error::Busy);
+            Track &d = p.chain(q, work(100, 1000));
+            w.os.nap(2000);
+            MUST(e == Error::Ok && !record(d).number);
+            w.os.join(early), p.done(d);
+        });
+    });
+    each("a further part begins after the one before it, and a queue's others don't wait for that", [](World &w) {
+        w.make_surfaces(1);
+        w.run([&] {
+            Program &o = w.program(), &p = w.program();
+            MUST(o.start(1) == Error::Ok && p.start(2) == Error::Ok);
+            Queue *q = p.queue(G57_NORMAL);
+            Track &other = o.chain(o.queue(G57_NORMAL), work(300, 1000), {.surfaces = {use(o.surface(0), G57_WRITES)}});
+            Track &a = p.chain(q, work(20, 100), {.surfaces = {use(p.surface(0), G57_READS)}, .continues = true}); /* the first of a queue is a good one */
+            Track &b = p.chain(q, work(20, 100), {.continues = true}), &c = p.chain(q, work(20, 100));
+            p.done(c), p.done(a), p.done(b), o.done(other);
+            MUST(record(b).gpu_start >= record(a).gpu_end && record(c).gpu_start < record(a).gpu_start);
+            Track &d = p.chain(q, work(5, 10), {.continues = true}); /* long after */
+            p.done(d);
+        });
+    });
+    each("what continues one that failed is cancelled, and its signals come all the same", [](World &w) {
+        w.run([&] {
+            Program &p = w.program();
+            MUST(p.start(1) == Error::Ok);
+            Queue *q = p.queue(G57_NORMAL);
+            Timeline *t = p.timeline();
+            Script bad = work(9, 1000);
+            bad.end = 0x42, bad.at = 8;
+            Track &a = p.chain(q, bad), &b = p.chain(q, work(5, 10), {.signals = {{t, 1}}, .continues = true});
+            Track &c = p.chain(q, work(5, 10), {.signals = {{t, 2}}, .continues = true}, true);
+            a.expect = G57_JOB_FAULT, b.expect = c.expect = G57_CANCELLED;
+            p.done(a, 20'000), p.done(b, 1000), p.done(c, 1000);
+            MUST(t->value == 2 && p.wait(q, 3, 0, true) == Error::Ok);
+            Track &d = p.chain(q, work(5, 10), {.signals = {{t, 3}}, .continues = true}), &e = p.chain(q, work(5, 10));
+            d.expect = G57_CANCELLED;
+            p.done(d), p.done(e), p.done(p.chain(q, work(5, 10), {.continues = true}));
+        });
+    });
+    for (const bool gone : {false, true})
+        each(gone ? "what continues one that failed waits for its points all the same, also if that one is long gone" : "what continues one that failed waits for its points all the same", [=](World &w) {
+            w.make_surfaces(1);
+            w.run([&] {
+                Program &p = w.program(), &o = w.program();
+                MUST(p.start(1) == Error::Ok && o.start(2) == Error::Ok);
+                Queue *q = p.queue(G57_NORMAL), *q2 = p.queue(G57_NORMAL);
+                Timeline *first = p.timeline(), *second = p.timeline(), *t = p.timeline();
+                Script bad = work(9, 1000);
+                bad.end = 0x42, bad.at = 8;
+                Track &a = p.chain(q, bad);
+                a.expect = G57_JOB_FAULT;
+                if (gone) p.done(a), w.os.nap(1000);
+                Track &b = p.chain(q, work(5, 10), {.waits = {{first, 1}}, .signals = {{t, 1}}, .surfaces = {use(p.surface(0), G57_WRITES)}, .continues = true}, true);
+                Track &c = p.chain(q, work(5, 10), {.continues = true}), &d = p.chain(q, work(5, 10), {.waits = {{second, 1}}, .signals = {{t, 2}}, .continues = true});
+                Track &after = p.chain(q, work(5, 10)), &other = p.chain(q2, work(5, 10), {.waits = {at(q, b.number)}});
+                b.expect = c.expect = d.expect = G57_CANCELLED;
+                p.done(a), o.done(o.chain(o.queue(G57_NORMAL), work(5, 10), {.surfaces = {use(o.surface(0), G57_WRITES)}}), 20'000); /* who waits has no surface yet */
+                w.os.nap(20'000);
+                MUST(q->page->finished == a.number && q->page->admitted == a.number && !t->value && !record(other).number && !record(after).number);
+                MUST(w.sched.signal(*first, 1) == Error::Ok);
+                p.done(c, 5000), p.done(b), p.done(other);
+                w.os.nap(20'000);
+                MUST(q->page->finished == c.number && q->page->admitted == c.number && t->value == 1 && !record(after).number);
+                MUST(w.sched.signal(*second, 1) == Error::Ok);
+                p.done(d, 5000), p.done(after);
+                MUST(t->value == 2);
+            });
+        });
+    for (const int how : {0, 1, 2})
+        each(how == 0 ? "a connection that closes doesn't wait for what is to be cancelled" : how == 1 ? "nor does a queue" : "nor a GPU that is gone", [=](World &w) {
+            w.make_surfaces(1);
+            w.run([&] {
+                Program &p = w.program();
+                MUST(p.start(1) == Error::Ok);
+                Queue *q = p.queue(G57_NORMAL);
+                Timeline *never = p.timeline();
+                Script bad = work(9, 1000);
+                bad.end = 0x42, bad.at = 8;
+                Track &a = p.chain(q, bad);
+                a.expect = G57_JOB_FAULT, p.done(a);
+                Track &b = p.chain(q, work(5, 10), {.waits = {{never, 1}}, .surfaces = {use(p.surface(0), G57_WRITES)}, .continues = true}, true);
+                Track &c = p.chain(q, work(5, 10), {.continues = true}), &d = p.chain(q, work(5, 10));
+                b.expect = c.expect = G57_CANCELLED, d.expect = how == 2 ? G57_GPU_GONE : G57_CANCELLED;
+                w.os.nap(5000);
+                MUST(q->page->finished == a.number);
+                retain(q->object); /* its page is looked at below */
+                how == 0 ? p.close() : how == 1 ? p.drop(q) : w.sched.halt();
+                if (how == 0) until(w.os, [&] { return p.gone.load(); }, 50'000, 200, "the end of a connection");
+                if (how != 0) p.done(b, 50'000), p.done(c), p.done(d);
+                release(w.os, q->object);
+            });
+        }, 4);
+    each("an event of IOSurface's lets submissions of two programs go on, and wakes who waits in a call", [](World &w) {
+        w.run([&] {
+            Program &a = w.program(), &b = w.program();
+            MUST(a.start(1) == Error::Ok && b.start(2) == Error::Ok);
+            Os::Shared *const e = w.os.make_event();
+            Timeline *x = a.timeline(e), *y = b.timeline(e), *again = a.timeline(e);
+            Track &s = a.chain(a.queue(G57_NORMAL), work(5, 10), {.waits = {{x, 3}}, .signals = {{again, 5}}}, true);
+            Track &r = b.chain(b.queue(G57_NORMAL), work(5, 10), {.waits = {{y, 5}}, .signals = {{y, 6}}});
+            Error got = Error::Busy;
+            const uint32_t waiter = w.os.spawn("waiter", [&] { const Point p{y, 6}; got = wait(w, b, &p, 1, true, ~0ull); });
+            w.os.nap(1000);
+            w.os.event_signal(e, 1), w.os.nap(1000), w.os.event_signal(e, 2), w.os.nap(1000);
+            MUST(!s.page->admitted && !r.page->admitted);
+            w.os.event_signal(e, 3);
+            a.done(s, 10'000), b.done(r, 10'000), w.os.join(waiter);
+            MUST(got == Error::Ok && w.os.event_value(e) == 6);
+            MUST(w.sched.signal(*x, 9) == Error::Ok && w.sched.signal(*x, 7) == Error::Ok && w.os.event_value(e) == 9);
+            const Point there{x, 9}, later{x, 10};
+            MUST(wait(w, a, &there, 1, true, 0) == Error::Ok && wait(w, a, &later, 1, true, 1000) == Error::TimedOut);
+            w.os.drop_event(e);
+        });
+    });
+    each("a program that goes leaves no one waiting for its event, and one that waits for an event can go", [](World &w) {
+        w.run([&] {
+            Program &a = w.program(), &b = w.program();
+            MUST(a.start(1) == Error::Ok && b.start(2) == Error::Ok);
+            Os::Shared *const e = w.os.make_event(), *const f = w.os.make_event();
+            Track &s = a.chain(a.queue(G57_NORMAL), work(5, 10), {.waits = {{a.timeline(e), 3}}});
+            Track &r = b.chain(b.queue(G57_NORMAL), work(5, 10), {.waits = {{b.timeline(f), 3}}});
+            w.os.nap(w.choose.pick(300));
+            b.close();
+            w.os.wait_for([&] { return b.gone.load(); }, kSecond);
+            MUST(result(r) == G57_CANCELLED);
+            w.os.nap(w.choose.pick(300));
+            w.os.drop_event(f), w.os.drop_event(e);
+            a.done(s);
+        });
+    }, 40);
+    each("an event that goes back has still been there", [](World &w) {
+        w.run([&] {
+            Program &a = w.program();
+            MUST(a.start(1) == Error::Ok);
+            Os::Shared *const e = w.os.make_event();
+            Timeline *x = a.timeline(e), *t = a.timeline();
+            Track &s = a.chain(a.queue(G57_NORMAL), work(5, 10), {.waits = {{x, 3}, {t, 1}}});
+            Error got = Error::Busy;
+            const uint32_t waiter = w.os.spawn("waiter", [&] { const Point p[] = {{x, 3}, {t, 1}}; got = wait(w, a, p, 2, true, ~0ull); });
+            w.os.nap(1000), w.os.event_signal(e, 3), w.os.nap(1000);
+            __atomic_store_n(&e->value, 0u, __ATOMIC_RELEASE);
+            MUST(w.sched.signal(*t, 1) == Error::Ok);
+            a.done(s, 10'000), w.os.join(waiter);
+            MUST(got == Error::Ok);
+            w.os.drop_event(e);
+        });
+    });
+    each("no memory to be told of an event: an error at first, and later another try", [](World &w) {
+        w.run([&] {
+            Program &a = w.program();
+            MUST(a.start(1) == Error::Ok);
+            Os::Shared *const e = w.os.make_event();
+            Timeline *x = a.timeline(e);
+            Queue *q = a.queue(G57_NORMAL);
+            const Point p{x, 2};
+            w.os.listens_fail_at = 1;
+            MUST(a.submit(a.make(q, {.waits = {p}})) == Error::NoMemory && !q->accepted);
+            w.os.listens_fail_at = 1;
+            MUST(wait(w, a, &p, 1, true, 1000) == Error::NoMemory);
+            Track &s = a.chain(q, work(5, 10), {.waits = {p}});
+            w.os.nap(1000), w.os.listens_fail_at = 1;
+            w.os.event_signal(e, 1), w.os.nap(1000);
+            MUST(!w.os.listens_fail_at);
+            w.os.event_signal(e, 2);
+            a.done(s, 30'000);
+            w.os.drop_event(e);
+        });
+    });
+    each("one request at a time for an event, however many wait and come and go", [](World &w) {
+        w.run([&] {
+            Program &a = w.program();
+            MUST(a.start(1) == Error::Ok);
+            Os::Shared *const e = w.os.make_event();
+            for (uint32_t i = 0; i < 50; ++i) {
+                Timeline *const x = a.timeline(e);
+                const Point p{x, 100};
+                MUST(wait(w, a, &p, 1, true, 10) == Error::TimedOut);
+                a.timelines.clear(), w.sched.timeline_close(*x), release(w.os, x->object);
+            }
+            MUST(w.os.listens == 1);
+            w.os.drop_event(e);
+        });
+    });
+    for (uint32_t place = 0; place < 4; ++place)
+        each(place == 0   ? "an event that moves while somebody is told of it"
+             : place == 1 ? "an event that moves while the finisher looks after it"
+             : place == 2 ? "an event that moves while a call begins to wait"
+                          : "an event that moves while a submission comes that waits for it", [place](World &w) {
+            w.run([&] {
+                Program &a = w.program();
+                MUST(a.start(1) == Error::Ok);
+                Queue *const q = a.queue(G57_NORMAL);
+                for (uint32_t at = 1; at < 8; ++at) { /* somewhere between all looks. Nothing else comes, so one that is missed is missed for good */
+                    Os::Shared *const e = w.os.make_event();
+                    Timeline *const x = a.timeline(e);
+                    Error got = Error::Busy;
+                    const uint64_t value = place < 2 ? 2 : 1;
+                    if (place >= 2) w.os.move_at = at;
+                    uint32_t waiter = 0;
+                    Track *t = nullptr;
+                    if (place != 2) t = &a.chain(q, work(1, 10), {.waits = {{x, value}}});
+                    if (place != 3) waiter = w.os.spawn("waiter", [&] { const Point p{x, value}; got = wait(w, a, &p, 1, true, ~0ull); });
+                    w.os.nap(1000);
+                    if (place == 0) w.os.move_at = at;
+                    if (place == 1) w.os.listens_fail_at = 1, w.os.listens_fail_more = 1; /* the finisher looks at once, and then only after 10 ms */
+                    if (place < 2) w.os.event_signal(e, 1), w.os.nap(1000);
+                    if (place == 1) MUST(!w.os.listens_fail_at), w.os.move_at = at;
+                    w.os.nap(30'000);
+                    if (w.os.move_at) w.os.move_at = 0, w.os.event_signal(e, value); /* there were not so many looks */
+                    w.os.nap(1000);
+                    MUST(w.os.event_value(e) == value && (place == 3 || got == Error::Ok));
+                    if (t) a.done(*t, 10'000);
+                    if (place != 3) w.os.join(waiter);
+                    w.os.drop_event(e);
+                }
+            });
+        }, 4);
+    each("an event that goes back tells of values below the one that was asked for", [](World &w) {
+        w.run([&] {
+            Program &a = w.program();
+            MUST(a.start(1) == Error::Ok);
+            Os::Shared *const e = w.os.make_event(true);
+            Timeline *x = a.timeline(e);
+            w.os.event_signal(e, 5);
+            Error high = Error::Busy, low = Error::Busy;
+            const uint32_t one = w.os.spawn("waits for 7", [&] { const Point p{x, 7}; high = wait(w, a, &p, 1, true, ~0ull); });
+            w.os.nap(1000), w.os.event_signal(e, 0);
+            const uint32_t two = w.os.spawn("waits for 3", [&] { const Point p{x, 3}; low = wait(w, a, &p, 1, true, ~0ull); });
+            Track &s = a.chain(a.queue(G57_NORMAL), work(5, 10), {.waits = {{x, 3}}});
+            w.os.nap(1000), w.os.event_signal(e, 1), w.os.nap(1000), w.os.event_signal(e, 0), w.os.nap(1000);
+            MUST(low == Error::Busy && high == Error::Busy);
+            w.os.event_signal(e, 3), w.os.nap(1000);
+            MUST(low == Error::Ok && high == Error::Busy);
+            a.done(s, 10'000);
+            w.os.event_signal(e, 7), w.os.nap(1000);
+            MUST(high == Error::Ok);
+            w.os.join(one), w.os.join(two), w.os.drop_event(e);
+        });
+    }, 20);
+    each("setting an event back and forth piles up no requests, and who waits goes on all the same", [](World &w) {
+        w.run([&] {
+            Program &a = w.program();
+            MUST(a.start(1) == Error::Ok);
+            Os::Shared *const e = w.os.make_event(true);
+            Timeline *x = a.timeline(e);
+            for (uint64_t v = 100; v; --v) { /* each time a lower value is wanted than all that were asked for */
+                w.os.event_signal(e, v);
+                const Point p{x, v + 1};
+                MUST(wait(w, a, &p, 1, true, 10) == Error::TimedOut);
+            }
+            MUST(w.os.listens == kAsked && e->asked.size() == kAsked);
+            Error got = Error::Busy;
+            w.os.event_signal(e, 0);
+            const uint32_t waiter = w.os.spawn("waiter", [&] { const Point p{x, 2}; got = wait(w, a, &p, 1, true, ~0ull); });
+            Track &s = a.chain(a.queue(G57_NORMAL), work(5, 10), {.waits = {{x, 2}}});
+            w.os.nap(30'000);
+            MUST(got == Error::Busy);
+            w.os.event_signal(e, 2), w.os.nap(15'000);
+            MUST(got == Error::Ok);
+            w.os.join(waiter), a.done(s, 10'000);
+            w.os.nap(20'000);
+            const uint64_t turns = w.os.finisher_turns;
+            w.os.nap(kSecond);
+            MUST(w.os.finisher_turns - turns < 5); /* nobody waits, so nobody looks */
+            w.os.drop_event(e);
+        });
+    }, 4);
+    each("no memory to be told of an event that is gone soon after: nobody looks for it for ever", [](World &w) {
+        w.run([&] {
+            Program &a = w.program();
+            MUST(a.start(1) == Error::Ok);
+            Os::Shared *const e = w.os.make_event();
+            Timeline *x = a.timeline(e);
+            Error got = Error::Busy;
+            const uint32_t waiter = w.os.spawn("waiter", [&] { const Point p{x, 9}; got = wait(w, a, &p, 1, true, 3000); });
+            w.os.nap(1000), w.os.listens_fail_at = 1, w.os.listens_fail_more = 1, w.os.event_signal(e, 1);
+            w.os.join(waiter);
+            MUST(got == Error::TimedOut && !w.os.listens_fail_at);
+            a.timelines.clear(), w.sched.timeline_close(*x), release(w.os, x->object);
+            w.os.drop_event(e);
+            MUST(!w.os.events_left()); /* before the finisher has looked again */
+            w.os.nap(50'000);
+            const uint64_t turns = w.os.finisher_turns;
+            w.os.nap(kSecond);
+            MUST(w.os.finisher_turns - turns < 5);
+        });
+    }, 4);
+    for (const uint32_t more : {0, 1})
+        each(more ? "an event goes while the finisher asks in vain" : "an event goes while who was told of it asks in vain", [more](World &w) {
+            w.run([&] {
+                Program &a = w.program();
+                MUST(a.start(1) == Error::Ok);
+                Os::Shared *const e = w.os.make_event();
+                Timeline *const x = a.timeline(e);
+                Error got = Error::Busy;
+                const uint32_t waiter = w.os.spawn("waiter", [&] { const Point p{x, 9}; got = wait(w, a, &p, 1, true, ~0ull); });
+                w.os.on_last_failure = [&] {
+                    w.os.abort(waiter), w.os.join(waiter);
+                    a.timelines.clear(), w.sched.timeline_close(*x), release(w.os, x->object);
+                };
+                w.os.nap(1000), w.os.listens_fail_at = 1, w.os.listens_fail_more = more, w.os.event_signal(e, 1);
+                w.os.nap(20'000);
+                MUST(got == Error::Aborted);
+                w.os.on_last_failure = nullptr, w.os.drop_event(e);
+                w.os.nap(1000);
+                MUST(!w.os.events_left()); /* and the driver has nothing of it any more */
+            });
+        }, 4);
+    for (const bool back : {false, true})
+        each(back ? "events that go back and forth while many wait" : "an event that only goes up while many wait", [back](World &w) {
+            w.run([&] {
+                Program &a = w.program(), &b = w.program();
+                MUST(a.start(1) == Error::Ok && b.start(2) == Error::Ok);
+                Os::Shared *const e = w.os.make_event(back);
+                Timeline *t[2] = {a.timeline(e), b.timeline(e)};
+                uint64_t last = 0;
+                for (uint32_t round = 0; round < 30; ++round) {
+                    uint64_t want[3];
+                    Error got[3] = {Error::Busy, Error::Busy, Error::Busy};
+                    uint32_t thread[3];
+                    if (back) w.os.event_signal(e, last = w.choose.pick(20));
+                    for (uint32_t i = 0; i < 3; ++i) {
+                        want[i] = last + 1 + w.choose.pick(6);
+                        thread[i] = w.os.spawn("waiter", [&, i] { const Point p{t[i % 2], want[i]}; got[i] = wait(w, i % 2 ? b : a, &p, 1, true, kSecond); });
+                    }
+                    if (w.choose.pick(6) == 0) w.os.listens_fail_at = 1 + w.choose.pick(4);
+                    const uint64_t top = *std::max_element(want, want + 3);
+                    while (last < top) {
+                        w.os.nap(w.choose.pick(60));
+                        if (back && w.choose.pick(4) == 0) w.os.event_signal(e, last - std::min<uint64_t>(last, w.choose.pick(8)));
+                        w.os.event_signal(e, last += 1 + w.choose.pick(3));
+                    }
+                    for (uint32_t i = 0; i < 3; ++i) w.os.join(thread[i]), MUST(got[i] == Error::Ok || got[i] == Error::NoMemory);
+                    w.os.listens_fail_at = 0;
+                }
+                w.os.drop_event(e);
+            });
+        }, 60);
+    each("256 surfaces: who writes is alone, readers go together, in the order in which they came", [](World &w) {
+        w.make_surfaces(64);
+        w.run([&] {
+            Program *p[3];
+            std::vector<Track *> t;
+            for (uint32_t i = 0; i < 3; ++i) {
+                p[i] = &w.program();
+                MUST(p[i]->start(i + 1) == Error::Ok && p[i]->queue(G57_NORMAL));
+                for (uint32_t k = 0; k < 64; ++k) p[i]->surface(k);
+            }
+            const auto add = [&](uint32_t who, uint32_t access) {
+                Kit k;
+                for (Memory *m : p[who]->surfaces) k.surfaces.push_back(use(m, access));
+                t.push_back(&p[who]->chain(p[who]->queues[0], work(10, 1000), k));
+            };
+            add(0, G57_WRITES), add(1, G57_READS), add(2, G57_READS), add(0, G57_WRITES), add(1, G57_READS), add(2, G57_WRITES);
+            for (uint32_t i = 0; i < 6; ++i) p[i % 3]->done(*t[i]);
+            const auto behind = [&](uint32_t a, uint32_t b) { return record(*t[a]).gpu_start >= record(*t[b]).gpu_end; };
+            MUST(behind(1, 0) && behind(2, 0) && behind(3, 1) && behind(3, 2) && behind(4, 3) && behind(5, 4));
+        });
+    }, 4);
+    each("the memory of submissions is the program's", [](World &w) {
+        w.run([&] {
+            Program &a = w.program();
+            MUST(a.start(1) == Error::Ok);
+            Queue *q = a.queue(G57_NORMAL);
+            MUST(w.sched.charge(*a.c.account, (1ull << 39) - sizeof(Submission)) == Error::Ok);
+            Memory *m = a.memory(kPageBytes, G57_CACHED);
+            MUST(a.submit(a.make(q, {.ranges = {{m, 0, 64, G57_READS}}})) == Error::NoMemory);
+            MUST(a.wait(q, a.empty(q)) == Error::Ok);
+            w.sched.discharge(*a.c.account, (1ull << 39) - sizeof(Submission));
         });
     });
 }
@@ -1026,6 +1593,13 @@ static void judge(World &w, const Rules &r, Track &t, bool closed) {
     const uint32_t got = result(t);
     pthread_mutex_lock(&g_tally_lock), ++g_tally.result[got], pthread_mutex_unlock(&g_tally_lock);
     bool good = got == t.expect;
+    if (const g57_record &before = t.page->record[(t.number - 1) % G57_RECORDS]; t.continues && t.number > 1 && __atomic_load_n(&before.number, __ATOMIC_ACQUIRE) == t.number - 1) { /* its record may come later */
+        if (before.result != G57_OK && got != G57_CANCELLED && !(r.display && got == G57_TOO_LONG && !record(t).gpu_start)) die("submission %llu ended with %u, and it continues one that failed", (unsigned long long)t.number, got);
+        good |= before.result != G57_OK;
+        if (got == G57_OK && record(t).gpu_start) MUST(record(t).gpu_start >= before.gpu_end);
+    }
+    for (const auto &[value, least] : t.waits) /* also if it was cancelled, as later ones count on that. Only who closes and a GPU that is gone don't wait */
+        if (!closed && got != G57_GPU_GONE && !r.halt && !r.resets && !r.commands && __atomic_load_n(value, __ATOMIC_ACQUIRE) < least) die("submission %llu ended and has not waited for its points", (unsigned long long)t.number);
     good |= closed && got == G57_CANCELLED;
     good |= r.display && t.surfaces && got == G57_TOO_LONG;       /* was in the way of the display level */
     good |= r.commands && (got == G57_LOST || got == G57_CANCELLED);
@@ -1050,6 +1624,8 @@ static void live(World &w, Program &p, uint64_t seed, const Rules &r, uint32_t l
     std::vector<uint64_t> next;
     for (uint32_t i = 0; i < 2; ++i)
         if (Timeline *const x = p.timeline()) t.push_back(x), next.push_back(1);
+    if (!w.events.empty()) /* of everybody: what it waits for may come from somebody else */
+        if (Timeline *const x = p.timeline(w.events[below(w.events.size())])) t.push_back(x), next.push_back(1 + below(20));
     for (uint64_t i = 0, n = 1 + below(3); i < n; ++i) new_queue();
     std::vector<Heap *> heaps;
     for (uint64_t i = 0, n = 1 + below(2); i < n; ++i) heaps.push_back(p.heap((1 + below(4)) * 2 * kMB));
@@ -1091,7 +1667,7 @@ static void live(World &w, Program &p, uint64_t seed, const Rules &r, uint32_t l
             b.read = a.write ? a.write : 0;
             if (writes) b.flags = Script::Expect;
             k.items.push_back(compute(wr.chain({a}), 0)), k.items.push_back(compute(wr.chain({b}), 1ull << first));
-            k.surfaces.push_back({nullptr, p.surfaces[n], nullptr, writes ? uint32_t(G57_READS | G57_WRITES) : uint32_t(G57_READS), nullptr, nullptr});
+            k.surfaces.push_back(use(p.surfaces[n], writes ? uint32_t(G57_READS | G57_WRITES) : uint32_t(G57_READS)));
         }
         if (bad < 14) {
             Script s = work(9, 10);
@@ -1103,7 +1679,8 @@ static void live(World &w, Program &p, uint64_t seed, const Rules &r, uint32_t l
             case 5: case 6: s.end = 0x42, tr.expect = G57_JOB_FAULT; break;
             case 7: s.end = 0x60, tr.expect = G57_HEAP_FULL; break;
             case 8: case 9: s.flags = Script::Bus, tr.expect = G57_PAGE_FAULT; break;
-            default: s.read = wr.t.work->range.first + kWork - s.at * kPageBytes, s.step = kPageBytes, tr.expect = G57_PAGE_FAULT, s.at = 99; break;
+            default: s.at %= 3; /* only its own two pages, and then the hole: others may not be clean */
+                s.read = wr.t.work->range.first + kWork - s.at * kPageBytes, s.step = kPageBytes, tr.expect = G57_PAGE_FAULT, s.at = 99; break;
             }
             uint64_t all = (1ull << k.items.size()) - 1;
             k.items.push_back(compute(wr.chain({s}), all)); /* the last, so that the others end well */
@@ -1112,6 +1689,8 @@ static void live(World &w, Program &p, uint64_t seed, const Rules &r, uint32_t l
             if (below(3) == 0) k.waits.push_back({t[i], next[i] > 1 ? next[i] - below(2) : 1});
             if (below(3) == 0) k.signals.push_back({t[i], ++next[i]});
         }
+        if (Queue *const other = p.queues[below(p.queues.size())]; other != q && below(4) == 0) k.waits.push_back(at(other, other->accepted));
+        k.continues = below(5) == 0;
         const Error e = wr.submit(q, k);
         if (e != Error::Ok) return wr.give_up();
         p.tracks.push_back(std::move(tr));
@@ -1123,6 +1702,8 @@ static void live(World &w, Program &p, uint64_t seed, const Rules &r, uint32_t l
         std::erase_if(open, [&](size_t n) {
             Track &x = p.tracks[n];
             if (__atomic_load_n(&record(x).number, __ATOMIC_ACQUIRE) != x.number) return false;
+            /* What it continues may still be cleaning up while it is cancelled already. Only that one's record says why */
+            if (x.continues && __atomic_load_n(&x.page->finished, __ATOMIC_ACQUIRE) + 1 < x.number) return false;
             judge(w, r, x, closed);
             if (!x.retired && !closed) p.drop(x.work);
             return release(w.os, x.work->object), x.work = nullptr, true;
@@ -1136,7 +1717,7 @@ static void live(World &w, Program &p, uint64_t seed, const Rules &r, uint32_t l
         case 13: case 14:
             if (!p.queues.empty()) {
                 Queue *const q = p.queues[below(p.queues.size())];
-                (void)p.wait(q, __atomic_load_n(&q->page->finished, __ATOMIC_ACQUIRE) + below(3), below(50000));
+                (void)p.wait(q, __atomic_load_n(&q->page->finished, __ATOMIC_ACQUIRE) + below(3), below(50000), below(2));
             }
             break;
         case 15: case 16: {
@@ -1153,7 +1734,7 @@ static void live(World &w, Program &p, uint64_t seed, const Rules &r, uint32_t l
                 retain(t[0]->object);
                 waiter = w.os.spawn("waiter", [&w, &p, x = t[0]] {
                     const Point end{x, ~0ull};
-                    const Error e = w.sched.wait(p.c, &end, 1, true, ~0ull);
+                    const Error e = wait(w, p, &end, 1, true, ~0ull);
                     MUST(e == Error::Closed || e == Error::Gone || e == Error::Ok);
                     release(w.os, x->object);
                 });
@@ -1190,6 +1771,7 @@ static void one_world(uint64_t seed) {
     g_repeat = "sched_test random " + std::to_string(seed) + " " + std::to_string(seed + 1);
     w.os.switch_odds = 2 + uint32_t(below(8)), w.os.speed = 50;
     w.make_surfaces(uint32_t(below(3)));
+    for (uint64_t i = below(3); i; --i) w.events.push_back(w.os.make_event());
     const uint32_t n = uint32_t(1 + below(below(3) ? 5 : 12));
     for (uint32_t i = 0; i < n; ++i) w.program();
     if (r.slow) w.os.slow_pieces = below(200'000);
@@ -1206,11 +1788,12 @@ static void one_world(uint64_t seed) {
             w.os.nap(below(40'000));
             if (r.commands) w.model.loud_commands = uint32_t(below(30)), w.model.silent_commands = uint32_t(1 + below(2));
             if (r.resets) w.model.silent_resets[1] = uint32_t(below(3)), w.model.silent_resets[2] = uint32_t(below(3));
-            if (r.pieces) w.os.pieces_fail_at = uint32_t(1 + below(4));
+            if (r.pieces) w.os.pieces_fail_at = uint32_t(1 + below(4)), w.os.listens_fail_at = uint32_t(1 + below(4));
         }
 #endif
         if (r.halt) w.os.nap(below(600'000)), w.sched.halt();
         for (const uint32_t x : all) w.os.join(x);
+        for (Os::Shared *e : w.events) w.os.drop_event(e);
         w.sched.counters(c);
     });
     uint64_t accepted = 0;

@@ -61,6 +61,10 @@ static bool bind(nir_builder *b, nir_instr *instr, void *to) {
     nir_def_replace(&in->def, v);
     return true;
 }
+void mali_frame_shaders_free(struct mali_frame_shaders *all) {
+    for (struct mali_frame_shader *s = all->first, *next; s; s = next) next = s->next, util_dynarray_fini(&s->function.code), free(s);
+    all->first = NULL;
+}
 static struct mali_frame_shader *frame_shader(struct mali_frame_shaders *all, const struct pan_fb_shader_key *key) {
     pthread_mutex_lock(&all->lock);
     struct mali_frame_shader *s = all->first;
@@ -180,7 +184,7 @@ static bool any_always(const struct frame *f, const struct pan_fb_shader_key *k)
     return false;
 }
 
-static bool frame_job(struct mali_chain *c, struct frame *f, uint64_t tiler) {
+static bool frame_job(struct mali_chain *c, struct frame *f, uint64_t tiler, bool second) {
     const struct pan_model *model = pan_get_model(G57_GPU_ID, 0, c->gpu->cores, 0);
     struct pan_fb_layout *const fb = &f->fb;
     fb->render_area_px = fb->tiling_area_px = pan_fb_bbox_from_xywh(0, 0, fb->width_px, fb->height_px);
@@ -224,7 +228,7 @@ static bool frame_job(struct mali_chain *c, struct frame *f, uint64_t tiler) {
     const struct pan_tiler_context context = {.valhall.desc = tiler};
     const struct pan_tls_info none = {0};
     const struct pan_fb_desc_info info = {
-        .fb = fb, .load = &f->load, .store = &f->store, .frame_shaders = shaders, .provoking_vertex_first = true, .tls = &none, .tiler_ctx = &context,
+        .fb = fb, .load = &f->load, .store = &f->store, .frame_shaders = shaders, .provoking_vertex_first = true, .sprite_coord_origin_max_y = true, .tls = &none, .tiler_ctx = &context,
         .sample_pos_array_pointer = c->gpu->sample_positions + pan_sample_positions_offset(pan_sample_pattern(fb->sample_count)),
     };
     const uint64_t tagged = at.gpu | GENX(pan_emit_fb_desc)(&info, &out);
@@ -236,16 +240,20 @@ static bool frame_job(struct mali_chain *c, struct frame *f, uint64_t tiler) {
         p.bound_max_x = (fb->width_px - 1) >> MALI_TILE_SHIFT, p.bound_max_y = (fb->height_px - 1) >> MALI_TILE_SHIFT, p.framebuffer = tagged;
     }
     memcpy(job.cpu, &packed, sizeof(packed));
-    return mali_add(c, job, MALI_JOB_TYPE_FRAGMENT, (const unsigned[2]){c->jobs}, false);
+    /* the second one resolves what the first has stored */
+    mali_add(c, job, MALI_JOB_TYPE_FRAGMENT, second ? 2 : 1, (const unsigned[2]){second}, false);
+    return true;
 }
 
 /* ---- a pass ---- */
 
 bool mali_pass_begin(struct mali_chain *c, struct mali_pass *p) {
-    const struct mali_ptr heap = MALI_TAKE(c->pool, TILER_HEAP), at = MALI_TAKE(c->pool, TILER_CONTEXT);
-    if (!heap.gpu || !at.gpu) return false;
+    _Static_assert(pan_size(TILER_CONTEXT) <= MALI_TILER_BYTES - 64 && pan_size(TILER_HEAP) <= 64 && pan_alignment(TILER_CONTEXT) <= 64, "MALI_TILER_BYTES");
+    const struct mali_ptr at = mali_take(c->pool, MALI_TILER_BYTES, 64), heap = {at.gpu + MALI_TILER_BYTES - 64, (char *)at.cpu + MALI_TILER_BYTES - 64};
+    if (!at.gpu) return false;
+    memset(at.cpu, 0, MALI_TILER_BYTES);
     if (!p->samples) p->samples = 1;
-    memset(&p->last, 0, sizeof(p->last)), p->drawn = false;
+    memset(&p->last, 0, sizeof(p->last)), memset(&p->filler, 0, sizeof(p->filler)), p->drawn = false;
     struct mali_tiler_heap_packed h;
     pan_pack(&h, TILER_HEAP, v) v.size = p->heap.size, v.base = v.bottom = p->heap.gpu, v.top = p->heap.gpu + p->heap.size;
     memcpy(heap.cpu, &h, sizeof(h));
@@ -257,7 +265,7 @@ bool mali_pass_begin(struct mali_chain *c, struct mali_pass *p) {
         v.first_provoking_vertex = true; /* as Metal */
     }
     memcpy(at.cpu, &t, sizeof(t));
-    p->tiler = at.gpu;
+    p->tiler = at.gpu, p->begun = at;
     return true;
 }
 
@@ -308,7 +316,7 @@ bool mali_pass_end(struct mali_chain *draws, struct mali_pass *p, struct mali_wo
     if (p->depth.pixels) f.fb.z_format = p->depth.texture.format, ok &= attach(&f, &p->depth, PAN_FB_RESOLVE_Z, &f.load.z, &f.store.zs, &f.resolve.z);
     if (p->stencil.pixels) f.fb.s_format = p->stencil.texture.format, ok &= attach(&f, &p->stencil, PAN_FB_RESOLVE_S, &f.load.s, &f.store.s, &f.resolve.s);
     late |= p->samples > 1 && ((p->depth.pixels && p->depth.store && p->depth.resolved) || (p->stencil.pixels && p->stencil.store && p->stencil.resolved));
-    if (!ok || !frame_job(&c, &f, p->drawn ? p->tiler : 0)) return false;
+    if (!ok || !frame_job(&c, &f, p->drawn ? p->tiler : 0, false)) return false;
     *work = (struct mali_work){.first = draws->first, .fragment = c.first};
     if (draws->first) work->heap = p->heap;
     if (!late) return true;
@@ -319,5 +327,13 @@ bool mali_pass_end(struct mali_chain *draws, struct mali_pass *p, struct mali_wo
             g.fb.rt_formats[i] = p->target[i].resolve_texture.format, attach_late(&g, &p->target[i], &g.load.rts[i], &g.store.rts[i]);
     if (p->depth.pixels && p->depth.store && p->depth.resolved) g.fb.z_format = p->depth.resolve_texture.format, attach_late(&g, &p->depth, &g.load.z, &g.store.zs);
     if (p->stencil.pixels && p->stencil.store && p->stencil.resolved) g.fb.s_format = p->stencil.resolve_texture.format, attach_late(&g, &p->stencil, &g.load.s, &g.store.s);
-    return frame_job(&c, &g, 0); /* behind the first job, in the same chain */
+    return frame_job(&c, &g, 0, true); /* behind the first job, in the same chain */
+}
+
+bool mali_pass_cut(struct mali_chain *c, struct mali_pass *p, struct mali_work *work) {
+    struct mali_pass part = *p;
+    struct mali_target *const now[10] = {&part.depth, &part.stencil, &part.target[0], &part.target[1], &part.target[2], &part.target[3], &part.target[4], &part.target[5], &part.target[6], &part.target[7]};
+    struct mali_target *const later[10] = {&p->depth, &p->stencil, &p->target[0], &p->target[1], &p->target[2], &p->target[3], &p->target[4], &p->target[5], &p->target[6], &p->target[7]};
+    for (unsigned i = 0; i < 10; i++) now[i]->store = now[i]->pixels, now[i]->resolved = 0, later[i]->clear = false, later[i]->load = later[i]->pixels;
+    return mali_pass_end(c, &part, work);
 }

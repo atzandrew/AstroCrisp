@@ -123,6 +123,22 @@ KernelConnection *new_connection(task_t task, uint32_t rights, Error &e) noexcep
     return nullptr;
 }
 
+/* ---- IOSurface's shared events ---- */
+
+/* On a thread of IOSurface's, without locks of its events. A request can't be taken back: it ends when the value is there, at the latest when the last port
+ * of the event is gone. So it has nothing of ours with it, and the scheduler looks the event up, which it may have forgotten long ago */
+void moved(OSObject *, void *event, uint64_t asked, uint64_t) noexcept { g_driver->scheduler.event_moved(event, asked); }
+
+bool want_listener() noexcept {
+    auto &at = g_driver->listener;
+    if (__atomic_load_n(&at, __ATOMIC_ACQUIRE)) return true;
+    void *const fresh = reinterpret_cast<void *(*)(uint32_t)>(G57_NEW_LISTENER)(1u /* THREAD_CALL_PRIORITY_KERNEL */);
+    if (!fresh) return false;
+    if (void *none = nullptr; !__atomic_compare_exchange_n(&at, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        kpi_OSObject_release(static_cast<const OSObject *>(fresh));
+    return true;
+}
+
 /* ---- Queues and timelines ---- */
 
 Error make_queue(KernelConnection &c, uint64_t priority, uint64_t (&out)[2]) noexcept {
@@ -197,6 +213,33 @@ Error make_timeline(KernelConnection &c, uint64_t (&out)[2]) noexcept {
     e = add_handle(d.os, c.space.lock, c.handles, t->timeline.object, handle);
     if (e != Error::Ok) return free_object(t->timeline.object), e;
     out[0] = handle, out[1] = c.values.program + n * sizeof(uint64_t);
+    return e;
+}
+
+/* One of IOSurface's shared events. `port` is the program's name for it. There is no page with its value, as the event has one itself, so they are charged
+ * like a queue */
+Error make_event_timeline(KernelConnection &c, uint64_t port, uint64_t &out) noexcept {
+    auto &d = *g_driver;
+    uint32_t name = 0u;
+    if (!narrow(port, name)) return Error::NoHandle;
+    /* Looks itself what kind of port it is */
+    void *const event = reinterpret_cast<void *(*)(task_t, uint32_t)>(G57_EVENT_OF_TASK)(reinterpret_cast<task_t>(c.connection.task), name);
+    if (!event) return Error::NoHandle;
+    auto *const t = want_listener() ? static_cast<KernelTimeline *>(d.os.allocate(sizeof(KernelTimeline))) : nullptr;
+    if (!t) return d.os.event_release(event), Error::NoMemory;
+    t->timeline.object = {1u, Kind::Timeline};
+    t->connection = &c;
+    (void)__atomic_fetch_add(&c.references, 1u, __ATOMIC_RELAXED);
+    (void)__atomic_fetch_add(&d.objects, 1u, __ATOMIC_RELAXED);
+    Error e = d.scheduler.charge(*c.connection.account, kObjectCost);
+    if (e != Error::Ok) return d.os.event_release(event), release(d.os, t->timeline.object), e;
+    t->charged = true;
+    e = d.scheduler.event_open(c.connection, t->timeline, event);
+    if (e != Error::Ok) return release(d.os, t->timeline.object), e;
+    uint32_t handle = 0u;
+    e = add_handle(d.os, c.space.lock, c.handles, t->timeline.object, handle);
+    if (e != Error::Ok) return free_object(t->timeline.object), e;
+    out = handle;
     return e;
 }
 
@@ -302,6 +345,8 @@ constexpr Shape kShapes[] = {
     {0, 1, kAny, 0},                                             /* SUBMIT */
     {0, 0, sizeof(g57_wait), 0},                                 /* WAIT */
     {0, 0, 0, sizeof(g57_counters)},                             /* COUNTERS */
+    {0, 0, sizeof(g57_import), sizeof(g57_memory_made)},         /* MEMORY_IMPORT */
+    {1, 1, 0, 0},                                                /* TIMELINE_EVENT */
 };
 static_assert(sizeof kShapes == G57_CALLS * sizeof(Shape));
 bool fits(const Shape &s, const IOExternalMethodArguments &a) noexcept {
@@ -326,9 +371,12 @@ Error dispatch(KernelConnection &c, uint32_t call, const IOExternalMethodArgumen
     switch (call) {
     case G57_GET_INFO: return write(a, g_driver->info), Error::Ok;
     case G57_MEMORY_CREATE:
-    case G57_MEMORY_SURFACE: {
+    case G57_MEMORY_SURFACE:
+    case G57_MEMORY_IMPORT: {
         g57_memory_made made{};
-        e = call == G57_MEMORY_CREATE ? make_memory(c, read<g57_memory>(a), made) : make_surface_memory(c, read<g57_surface_memory>(a), made);
+        e = call == G57_MEMORY_CREATE    ? make_memory(c, read<g57_memory>(a), made)
+            : call == G57_MEMORY_SURFACE ? make_surface_memory(c, read<g57_surface_memory>(a), made)
+                                         : make_import(c, read<g57_import>(a), made);
         if (e == Error::Ok) write(a, made);
         return e;
     }
@@ -342,6 +390,7 @@ Error dispatch(KernelConnection &c, uint32_t call, const IOExternalMethodArgumen
         e = call == G57_QUEUE_CREATE ? make_queue(c, in[0], two) : make_timeline(c, two);
         if (e == Error::Ok) a.scalarOutput[0] = two[0], a.scalarOutput[1] = two[1];
         return e;
+    case G57_TIMELINE_EVENT: return make_event_timeline(c, in[0], a.scalarOutput[0]);
     case G57_SIGNAL: return signal(c, in[0], in[1]);
     case G57_FREE: return free_handle(c, in[0]);
     case G57_SUBMIT:
@@ -397,7 +446,7 @@ bool may_open(task_t task, void *security, uint32_t type) noexcept {
 IOReturn open(void *self, task_t task, void *security, uint32_t type, OSDictionary *properties, IOUserClient **out) noexcept {
     if (!out) return kIOReturnBadArgument;
     *out = nullptr;
-    if (self != g_classes.published || type > G57_MEASURE) return kIOReturnUnsupported;
+    if (self != g_classes.published || (type != G57_DRAW && type != G57_DISPLAY && type != G57_MEASURE)) return kIOReturnUnsupported;
     if (!task || task != kpi_current_task() || !may_open(task, security, type)) return kIOReturnNotPrivileged;
     auto *const node = static_cast<IOService *>(g_driver->os.allocate(g_classes.client_bytes + sizeof(Client)));
     if (!node) return kIOReturnNoMemory;
@@ -448,9 +497,13 @@ void destroy_queue(KernelQueue &q) noexcept {
 void destroy_timeline(KernelTimeline &t) noexcept {
     auto &d = *g_driver;
     KernelConnection &c = *t.connection;
-    d.os.lock(c.lock);
-    c.used[t.place / 64u] &= ~(1ull << t.place % 64u);
-    d.os.unlock(c.lock);
+    if (t.timeline.copy) {
+        d.os.lock(c.lock);
+        c.used[t.place / 64u] &= ~(1ull << t.place % 64u);
+        d.os.unlock(c.lock);
+    }
+    d.scheduler.event_close(t.timeline);
+    if (t.charged) d.scheduler.discharge(*c.connection.account, kObjectCost);
     d.os.release(&t, sizeof(KernelTimeline));
     (void)__atomic_fetch_sub(&d.objects, 1u, __ATOMIC_RELAXED);
     drop_connection(c);
@@ -467,6 +520,14 @@ void drop_connection(KernelConnection &c) noexcept {
     c.~KernelConnection();
     os.release(&c, sizeof(KernelConnection));
 }
+uint64_t KernelOs::event_value(void *event) noexcept { return reinterpret_cast<uint64_t (*)(const void *)>(G57_EVENT_VALUE)(event); }
+void KernelOs::event_signal(void *event, uint64_t value) noexcept { reinterpret_cast<void (*)(void *, uint64_t)>(G57_EVENT_SIGNAL)(event, value); }
+bool KernelOs::event_listen(void *event, uint64_t value) noexcept {
+    using Moved = void (*)(OSObject *, void *, uint64_t, uint64_t) noexcept;
+    return !reinterpret_cast<IOReturn (*)(void *, void *, uint64_t, uint64_t, OSObject *, Moved)>(G57_EVENT_NOTIFY)(event, g_driver->listener, value, 0u, nullptr, moved);
+}
+void KernelOs::event_release(void *event) noexcept { kpi_OSObject_release(static_cast<const OSObject *>(event)); }
+
 void KernelOs::connection_gone(Connection &c) noexcept { drop_connection(reinterpret_cast<KernelConnection &>(c)); }
 void KernelOs::destroy(Object &o) noexcept {
     switch (o.kind) {
@@ -480,18 +541,19 @@ void KernelOs::destroy(Object &o) noexcept {
 
 /* ---- The service ---- */
 
+/* Metal looks for services of class IOAccelerator, which adds nothing to IOService, and then for the two names. Nothing of Apple's GPU family is behind it */
 bool publish_service() noexcept {
     auto &g = g_classes;
-    const uint32_t bytes = kpi_OSMetaClass_getClassSize(&kpi_gMetaClass_IOService), client = kpi_OSMetaClass_getClassSize(&kpi_gMetaClass_IOUserClient);
+    const uint32_t bytes = kpi_OSMetaClass_getClassSize(&kpi_gMetaClass_IOAccelerator), client = kpi_OSMetaClass_getClassSize(&kpi_gMetaClass_IOUserClient);
     IOService *const resources = kpi_IOService_getResourceService();
     if (!resources || !bytes || bytes > 0x1000u || !client || client > 0x1000u) return false;
     g.client_bytes = (client + 15u) & ~15u;
     void *const mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit"); /* a new class has to belong to a kext that macOS knows */
     if (!mod) return false;
-    const bool classes = g.service.init(kService, &kpi_gMetaClass_IOService, bytes, no_object) &&
+    const bool classes = g.service.init(kService, &kpi_gMetaClass_IOAccelerator, bytes, no_object) &&
                          g.client.init(kClient, &kpi_gMetaClass_IOUserClient, g.client_bytes + uint32_t(sizeof(Client)), no_object);
     if (kpi_OSMetaClass_postModLoad(mod) || !classes) return false;
-    uint64_t *const slots = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);
+    uint64_t *const slots = clone_vtable(kpi_vtable_IOAccelerator, kpi::kVtableSlotsIOAccelerator);
     g.client_slots = clone_vtable(kpi_vtable_IOUserClient, kpi::kVtableSlotsIOUserClient);
     auto *const service = slots && g.client_slots ? static_cast<IOService *>(g_driver->os.allocate(bytes)) : nullptr;
     if (!service) return false;
@@ -504,14 +566,21 @@ bool publish_service() noexcept {
     set_vslot(g.client_slots, kpi::kSlotGetMetaClass, client_class);
     set_vslot(g.client_slots, kpi::kSlotUCClientClose, close);
     set_vslot(g.client_slots, kpi::kSlotUCExternalMethod, call);
-    kpi_IOService_ctor(service, g.service.as_meta());
+    kpi_IOAccelerator_ctor(service, g.service.as_meta());
     install_vptr(service, slots);
     kpi_OSMetaClass_instanceConstructed(g.service.as_meta());
     if (!kpi_IOService_init(service, nullptr)) return false;
     kpi_IORegistryEntry_setName(service, kService, nullptr);
     kpi_IORegistryEntry_setPropStr(service, "IOClass", kService);
     kpi_IORegistryEntry_setPropStr(service, "IOUserClientClass", kClient);
+    kpi_IORegistryEntry_setPropStr(service, "IOMatchCategory", "IOAccelerator");
     kpi_IORegistryEntry_setPropStr(service, "model", "Arm Mali-G57");
+    kpi_IORegistryEntry_setPropU64(service, "IOAccelRevision", 2u, 32u); /* CoreDisplay asks for it */
+    kpi_IORegistryEntry_setPropU64(service, "GPUCoreCount", uint64_t(__builtin_popcount(g_driver->info.cores)), 32u);
+    if (uint32_t metal = 0u; kpi_PE_parse_boot_argn("astro_metal", &metal, sizeof(metal)) && metal == 1u) {
+        kpi_IORegistryEntry_setPropStr(service, "MetalPluginName", "AstroG57Metal");
+        kpi_IORegistryEntry_setPropStr(service, "MetalPluginClassName", "AstroG57Device");
+    }
     if (!kpi_IOService_attach(service, resources)) return false;
     g.published = service;
     if (!kpi_IOService_start(service, resources)) return false;

@@ -1,0 +1,55 @@
+any earlier wait stands for this one|submit.c|order|q->waited[place] >= number) return;|q->waited[place]) return;
+a read before the newest is forgotten|submit.c|order|if (*serial && !has_ended(o, *serial, q->id)) VEC|if (false) VEC
+only the first unit waits for earlier submissions (M1)|submit.c|order|d.earlier ? G57_AFTER_EARLIER : 0;|d.earlier && !place ? G57_AFTER_EARLIER : 0;
+a fifth reader takes the place of another|submit.c|cases|    if (free < 4)\n|    if ((free &= 3) < 4)\n
+units without jobs counted as items|submit.c|order|if (!u->jobs \|\| item--) continue;|if (item--) continue;
+a unit in front of a signal that comes before it|submit.c|order|if (p->items == G57_ITEMS \|\| p->signals) new_part|if (p->items == G57_ITEMS) new_part
+a wait for all that stands before it|submit.c|order|if (p->items \|\| p->signals \|\| p->waits == G57_POINTS) new_part|if (p->signals \|\| p->waits == G57_POINTS) new_part
+65 items|submit.c|order|if (p->items == G57_ITEMS \|\| p->signals)|if (p->items > G57_ITEMS \|\| p->signals)
+a wait for another queue also holds up what was before it|submit.c|order|if (p->items && d.points) new_part(q, c), find(q, c, u, &d);|
+a fence is the part's first unit|submit.c|order|all ? ~0ull : 1ull << f->item|all ? ~0ull : 1ull
+parts of a pass without order|submit.c|order|if (u->after_last && p->items)|if (false)
+later parts run after a failure|submit.c|order|o->part.parts ? G57_CONTINUES : 0;|0;
+scheduled with the first part (B5)|submit.c|cases|if (sent(q, q->scheduled + 1)->last) news_scheduled|news_scheduled
+numbers of what is held back don't count (M5)|submit.c|cases|if (k && k->read < k->given && sent|if (k && k->read < k->given && k->sent == k->given && sent
+a queue that is alone forgets what it reads|submit.c|order|            newer_reader(o, q, n->root, &w->reader, &w->items[1], item);|            (void)w;
+results are read after the decision to stop|submit.c|cases|        g57m_queue_look(q);\n        if (o->gone \|\| q->sent == q->given \|\| q->sent - q->read >= G57_UNFINISHED) break;|        if (o->gone \|\| q->sent == q->given \|\| q->sent - q->read >= G57_UNFINISHED) { g57m_queue_look(q); break; }
+nobody is told to raise the signals|submit.c|cases|            c->end.raise = true;\n        }|        }
+no end of the patience with a kernel without memory|submit.c|cases|if (dropped \|\| time - q->full_since < kPatience) break;|break;
+a refused submission is sent again as it is|submit.c|order|bare = dropped ? 2 : 1;|bare = 0, c->dropped = false;
+residency sets count for order (B3)|commands.c|cases|        VEC(c->set, struct g57m_list *)[c->set.count++] = set;|        VEC(c->set, struct g57m_list *)[c->set.count++] = set;\n        for (uint32_t i = 0; i < set->count && g57m_vec_room(&c->need, 1, sizeof(struct g57m_need)); i++)\n            if (c->unit.count && set->resource[i]->tracked) VEC(c->need, struct g57m_need)[c->need.count++] = (struct g57m_need){set->resource[i]->root, 3}, VEC(c->unit, struct g57m_part_unit)[c->unit.count - 1].needs++;
+residency of a unit's use counts for order|commands.c|cases|if (use->resource->tracked && !use->residency)|if (use->resource->tracked)
+what is bound isn't kept (M6)|commands.c|cases|return !c->retains \|\| g57m_commands_keep(c, object);|return true;
+unretained ones keep as well|commands.c|cases|return !c->retains \|\| g57m_commands_keep(c, object);|return g57m_commands_keep(c, object);
+things die with the lock held (M7)|submit.c|cases|            (n->ended ? q->calls->ended : q->calls->scheduled)(c);|            pthread_mutex_lock(&o->lock);\n            (n->ended ? q->calls->ended : q->calls->scheduled)(c);\n            pthread_mutex_unlock(&o->lock);
+the level can still change|submit.c|cases|    while (!(old & G57M_FIXED))\n|    for (;;)\n
+a queue that came meanwhile is not waited for|waiter.c|order|&& o->ids == ids;|;
+a sleeping thread keeps the queues|waiter.c|order|            for (uint32_t i = 0; i < queues; i++) g57m_drop(queue[i]);\n            const enum|            for (uint32_t i = 0; i < queues; i++) (void)queue[i];\n            const enum
+ends before the call is over are lost|submit.c|order|    if (finished > q->sent) finished = q->sent;|
+ranges above 1,024 are left out (B4)|submit.c|sched|        for (uint32_t i = own; i < ranges; i += G57_RANGES) {|        for (uint32_t i = ranges; i < ranges; i += G57_RANGES) {
+what was written there isn't emptied (B4)|submit.c|sched|            if (range[i].access & G57_WRITES) range[written++] = range[i];|            if (false) range[written++] = range[i];
+257 surfaces|submit.c|sched|    return n <= G57_SURFACES;|    return true;
+neighbours lose their last bytes|commands.c|sched|if (r[i].offset + r[i].bytes > end) last->bytes|if (false) last->bytes
+no cleaning for a residency set|submit.c|sched|            add_ranges(p, VEC(c->set_range, struct g57_range), c->set_range.count);|
+handlers on the thread that waits for the GPU|command_buffer.m|metal|    dispatch_async_f(((AstroG57Queue *)c->queue->user)->completion, c->user, what);|    what(c->user);
+a command buffer isn't kept until it has completed|queue.m|metal|= [b[at + i] retain];|= b[at + i];
+it is kept for ever|command_buffer.m|metal|error:astro_end_error(&end)];\n    [b release];|error:astro_end_error(&end)];
+scheduled is never said|command_buffer.m|metal|void astro_commands_scheduled(struct g57m_commands *c) { say(c, say_scheduled); }|void astro_commands_scheduled(struct g57m_commands *c) {}
+signals stay out when the GPU is gone|command_buffer.m|metal|end.raise && i < b->signal_count|false && i < b->signal_count
+a handle for each use of an event|events.m|metal|    objc_setAssociatedObject(e, &key, h, ASTRO_ASSOCIATION_RETAIN);|
+a fence doesn't keep count|events.m|metal|    g57m_drop(event);\n    [owner release];|    g57m_drop(event);
+a set stays in the queue|queue.m|metal|            gone = s->set[k], s->set[k] = s->set[--s->count];|            gone = nil;
+no error below|errors.m|metal|text, nil));|text, nil) ? nil : nil);
+a fault is no error|errors.m|metal|    if (e->result == G57_OK) return nil;|    if (e->result != G57_GPU_GONE) return nil;
+a time limit is ignored|command_buffer.m|metal|    g57m_commands_fail(commands, G57M_UNSUPPORTED, "a wait for an event with a time limit isn't offered");|
+the program's completion queue isn't used|queue.m|metal|    if (q) dispatch_set_target_queue(completion, q);|
+unretained ones keep their events|command_buffer.m|metal|[b retainedReferences] ? [e retain] : e, value|[e retain], value
+what Metal submits together goes backwards|queue.m|metal|[b[at + i] retain]; /* until|[b[n - 1 - at - i] retain]; /* until
+an event's handle doesn't keep the device|events.m|metal|    h->owner = [(id)d->object retain], h->event|    h->owner = nil, h->event
+work that isn't certain to end is waited for|submit.c|cases|    if (!certain(o, id, number)) return;\n|
+what a write did not wait for is forgotten|submit.c|cases|if (number && ((other != q && !certain(o, id, number)) |if (false && ((other != q && !certain(o, id, number)) 
+uncertain work hides what it replaces|submit.c|order| \|\| !certain(o, q->id, q->given + 1))) loose(o)|)) loose(o)
+a signal of uncertain work makes certain|submit.c|order|\|\| p[i].number >= o->stuck[p[i].queue % G57M_QUEUES]) continue;|) continue;
+the last signal counts, not the highest|submit.c|order|if (!h->timeline \|\| h->value < p[i].value) *h|*h
+a signal of the CPU doesn't make certain|submit.c|order|G57_REACHED, p[i].value}, 1, true, 0) == G57K_OK;|G57_REACHED, p[i].value}, 1, true, 0) == G57K_REFUSED;
+it is asked twice what is certain|submit.c|order|    const struct g57m_queue *const other = serial && serial != o->part.serial|    look_at_promises(o, true);\n    const struct g57m_queue *const other = serial && serial != o->part.serial

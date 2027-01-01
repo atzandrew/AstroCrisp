@@ -31,6 +31,7 @@ struct KernelConnection {
     KernelLock lock;      /* the rest, and the stages of memory objects. Innermost, and only for a moment */
     Shown values;         /* of its timelines, made with the first one */
     uint64_t used[G57_PAGE / sizeof(uint64_t) / 64u]; /* a bit for each place there */
+    uint64_t leaving;     /* ranges that it has not forgotten yet. Atomic */
     uint32_t left;        /* ranges that the GPU has forgotten. Also what those sleep on who wait for one */
     uint32_t inside;      /* calls, and the client itself until it closes. The last one to leave finishes the closing */
     bool closing;
@@ -72,7 +73,8 @@ struct KernelQueue {
 struct KernelTimeline {
     Timeline timeline; /* first */
     KernelConnection *connection;
-    uint32_t place; /* of its value in the page */
+    uint32_t place; /* of its value in the page, which an event doesn't have */
+    bool charged;
 };
 struct Here {};
 } // namespace astro::g57
@@ -91,12 +93,13 @@ struct Driver {
     KernelScheduler scheduler;
     KernelSpace space; /* the GPU's own first job runs in it */
     Range range;
-    TablePage dummy;
+    TablePage dummy, zeros; /* `zeros`: what every program reads behind its memory. Nobody writes there */
     malum::DeviceInterrupt gpu, finisher, grower; /* what wakes the three threads */
     malum::IOSimpleLock *power_lock; /* for the handlers: with it held, `powered` stays as it is */
     bool powered, running;
     KernelSurface *surfaces; /* under Scheduler::work */
     uint32_t accelerator;    /* our number for IOSurface's fences */
+    void *listener;          /* to IOSurface's shared events. Made for the first one, and then it stays */
     g57_info info;
     uint64_t log_from, interrupts, objects, retiring;
     uint32_t log_lines, pa_bits;
@@ -110,6 +113,7 @@ bool show(Shown &s, malum::task_t task) noexcept;
 void hide(Shown &s) noexcept;
 Error make_memory(KernelConnection &c, const g57_memory &in, g57_memory_made &out) noexcept;
 Error make_surface_memory(KernelConnection &c, const g57_surface_memory &in, g57_memory_made &out) noexcept;
+Error make_import(KernelConnection &c, const g57_import &in, g57_memory_made &out) noexcept;
 Error make_heap(KernelConnection &c, const g57_heap &in, uint32_t &handle) noexcept;
 Error purge(KernelMemory &m, uint32_t wanted, uint32_t &before) noexcept;
 /* Takes the handle's reference. For memory and heaps; the address is free once the GPU is done with it */

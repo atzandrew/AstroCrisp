@@ -1,0 +1,282 @@
+# SPDX-License-Identifier: MIT
+# See plants.py
+== a serial queue runs two blocks at once
+file: gpu/plugin/test/fake/dispatch.m
+test: fake
+<<<<
+    q->running = true, arrive(w, q->target);
+====
+    arrive(w, q->target);
+>>>>
+
+== a target queue is left out
+file: gpu/plugin/test/fake/dispatch.m
+test: fake
+<<<<
+    q->running = true, arrive(w, q->target);
+====
+    q->running = true, arrive(w, nil);
+>>>>
+
+== somebody is still at work when nothing is pending
+file: gpu/plugin/test/fake/dispatch.m
+test: fake
+<<<<
+    pthread_mutex_unlock(&lock);
+    [q release];
+    pthread_mutex_lock(&lock);
+    if (!--pending) pthread_cond_broadcast(&nothing);
+====
+    if (!--pending) pthread_cond_broadcast(&nothing);
+    pthread_mutex_unlock(&lock);
+    nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL), [q release];
+    pthread_mutex_lock(&lock);
+>>>>
+
+== a command buffer that isn't committed is submitted
+file: gpu/plugin/test/fake/metal.m
+test: fake
+<<<<
+            if (!ready) break;
+====
+>>>>
+
+== the handlers run twice
+file: gpu/plugin/test/fake/metal.m
+test: fake
+<<<<
+    struct handlers all = *h;
+    *h = (struct handlers){0};
+====
+    struct handlers all = *h;
+>>>>
+
+== completing twice isn't seen
+file: gpu/plugin/test/fake/metal.m
+test: fake
+<<<<
+    if (again) fake_wrong("a command buffer completes twice");
+    else if
+====
+    if (again) {}
+    else if
+>>>>
+
+== completing out of order isn't seen
+file: gpu/plugin/test/fake/metal.m
+test: fake
+<<<<
+        if (at) fake_wrong(
+====
+        if (false) fake_wrong(
+>>>>
+
+== the place in the queue never comes back
+file: gpu/plugin/test/fake/metal.m
+test: fake
+<<<<
+    run_handlers(self, &on_completed);
+    give_place(self);
+====
+    run_handlers(self, &on_completed);
+    place = false;
+>>>>
+
+== who waits goes on before the handlers
+file: gpu/plugin/test/fake/metal.m
+test: fake
+<<<<
+    complete_said = true;
+
+====
+    complete_said = completed = true, pthread_cond_broadcast(&c);
+
+>>>>
+
+== an event tells too early
+file: gpu/plugin/test/fake/event.m
+test: fake
+<<<<
+fake_event_listen(e->port, v, reached, t);
+====
+fake_event_listen(e->port, v - 1, reached, t);
+>>>>
+
+== what hangs on an object stays
+file: gpu/plugin/test/fake/foundation.m
+test: fake
+<<<<
+objc_removeAssociatedObjects(self)
+====
+(void)0
+>>>>
+
+== a submission's waits are ignored
+file: gpu/plugin/test/kernel_panfrost.c
+test: panfrost access
+<<<<
+        if (value_of(w->wait[i], false) < w->s.wait[i].value) return false;
+====
+        if (false) return false;
+>>>>
+
+== signals don't come
+file: gpu/plugin/test/kernel_panfrost.c
+test: panfrost access
+<<<<
+raise_to(k, w->signal[i], w->s.signal[i].value), let_go(k, w->signal[i]);
+====
+let_go(k, w->signal[i]);
+>>>>
+
+== addresses come back while the GPU may use them
+file: gpu/plugin/test/kernel_panfrost.c
+test: panfrost access
+<<<<
+        if (address < r->address + r->bytes && r->address < address + bytes) return G57K_BUSY;
+====
+        if (false) return G57K_BUSY;
+>>>>
+
+== two objects at one address
+file: gpu/plugin/test/kernel_panfrost.c
+test: panfrost access
+<<<<
+address < o->address + o->bytes && o->address < address + bytes) return G57K_REFUSED;
+====
+false) return G57K_REFUSED;
+>>>>
+
+== used memory isn't zeroed
+file: gpu/plugin/test/kernel_panfrost.c
+test: panfrost access
+<<<<
+memset(k->cpu + at, 0, G57_PAGE);
+====
+(void)0;
+>>>>
+
+== a record is published too late
+file: gpu/plugin/test/kernel_panfrost.c
+test: panfrost access
+<<<<
+*to = r, __atomic_store_n(&to->number, w->number, __ATOMIC_RELEASE);
+====
+*to = r;
+>>>>
+
+== the importance of a queue is ignored
+file: gpu/plugin/test/kernel_panfrost.c
+test: panfrost access
+<<<<
+q->priority > best->priority || (q->priority == best->priority && q->first->order < best->first->order)
+====
+q->first->order < best->first->order
+>>>>
+
+== the device says YES to what it does not have
+file: gpu/plugin/g57_flags.def
+test: metal claims
+<<<<
+NO(supportsViewportAndScissorArray)
+====
+YES(supportsViewportAndScissorArray, "claims")
+>>>>
+
+== the same, seen without running anything
+file: gpu/plugin/g57_flags.def
+test: claims
+<<<<
+NO(supportsViewportAndScissorArray)
+====
+YES(supportsViewportAndScissorArray, "claims")
+>>>>
+
+== a check loses its name
+file: gpu/metal-test/features.m
+test: claims
+<<<<
+CLAIM("supportsInt64", 
+====
+CHECK(
+>>>>
+
+== a question is missing in claims.def
+file: gpu/metal-test/claims.def
+test: claims
+<<<<
+SHOWN(supportsInt64)
+====
+>>>>
+
+== two samples are taken
+file: gpu/plugin/resources/objects.c
+test: metal refusals
+<<<<
+    if (samples ? l->samples != 4 : l->samples != 1) return "the GPU has
+====
+    if (false) return "the GPU has
+>>>>
+
+== a refusal without a reason
+file: gpu/plugin/refusals.m
+test: metal refusals
+<<<<
+- (id)newBinaryArchiveWithDescriptor:(id)d error:(NSError **)e { return none(e, ARCHIVES); }
+====
+- (id)newBinaryArchiveWithDescriptor:(id)d error:(NSError **)e { return nil; }
+>>>>
+
+== the large program begins one thread too late
+file: gpu/native/mali_recorder.c
+test: large
+<<<<
+threads > d->plain_threads ? d->combined : d->program;
+====
+threads > d->plain_threads + 1 ? d->combined : d->program;
+>>>>
+
+== the large program begins one thread too early
+file: gpu/native/mali_recorder.c
+test: large
+<<<<
+threads > d->plain_threads ? d->combined : d->program;
+====
+threads >= d->plain_threads ? d->combined : d->program;
+>>>>
+
+== always the plain program
+file: gpu/native/mali_recorder.c
+test: large
+<<<<
+        program[p] = d->plain_threads && threads > d->plain_threads ? d->combined : d->program;
+====
+        program[p] = d->program;
+>>>>
+
+== the program is chosen by the whole group, not by this job's
+file: gpu/native/mali_recorder.c
+test: large
+<<<<
+        program[p] = d->plain_threads && threads > d->plain_threads ?
+====
+        program[p] = d->plain_threads && d->group[0] * d->group[1] * d->group[2] > d->plain_threads ?
+>>>>
+
+== the edges have the size of a whole group
+file: gpu/native/mali_recorder.c
+test: large
+<<<<
+system[4 * MALI_SYSTEM_GROUP_SIZE + i] = part[p].group[i],
+====
+system[4 * MALI_SYSTEM_GROUP_SIZE + i] = d->group[i],
+>>>>
+
+== the encoder forgets the large program
+file: gpu/plugin/encoders/encoder.c
+test: large
+<<<<
+d->plain_threads = p->plain_threads;
+====
+d->plain_threads = p->max_threads;
+>>>>

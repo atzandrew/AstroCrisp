@@ -13,7 +13,8 @@ static struct { uint64_t offset, gpu; } bos[8192];
 static uint32_t count;
 static uint64_t file, space = 32ull << 20;
 
-int panfrost_open_node(void) { return memory = memfd_create("gpu", MFD_CLOEXEC); }
+/* Each that opens it has addresses of its own. One at a time here: the one before gets EBADF */
+int panfrost_open_node(void) { return count = 0, file = 0, space = 32ull << 20, memory = memfd_create("gpu", MFD_CLOEXEC); }
 
 int drmIoctl(int fd, unsigned long request, void *arg) {
     if (fd != memory) return errno = EBADF, -1;
@@ -52,3 +53,4 @@ int drmIoctl(int fd, unsigned long request, void *arg) {
 int drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle) { return *handle = 1, 0; }
 int drmSyncobjReset(int fd, const uint32_t *handles, uint32_t n) { return 0; }
 int drmSyncobjWait(int fd, uint32_t *handles, unsigned n, int64_t until, unsigned flags, uint32_t *first) { return 0; }
+int drmSyncobjExportSyncFile(int fd, uint32_t handle, int *file) { return errno = EINVAL, -1; }

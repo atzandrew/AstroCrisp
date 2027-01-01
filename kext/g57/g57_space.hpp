@@ -127,7 +127,8 @@ template <class Os> class Space : public SpaceBase {
     uint64_t root() const noexcept { return tables_.root(); }
 
     /* `r` may be new, or one that came through forgotten(). Busy: something is there that has been freed, and the GPU has not forgotten it yet */
-    Error reserve(Range &r, uint64_t first, uint64_t bytes, bool heap) noexcept {
+    Error reserve(Range &r, uint64_t first, uint64_t bytes, bool heap, bool page_behind = false) noexcept {
+        if (page_behind) bytes += G57_PAGE;
         if (!bytes || (first | bytes) & ((heap ? kPiece : uint64_t{G57_PAGE}) - 1u) || (heap && bytes >= kHeapLimit)) return Error::BadArgument;
         if (first < G57_LOWEST || first >= G57_HIGHEST || bytes > G57_HIGHEST - first) return Error::BadArgument;
         Error e = Error::Ok;
@@ -136,7 +137,7 @@ template <class Os> class Space : public SpaceBase {
         if (there && there->first < first + bytes) e = (there->state & kState) == Living ? Error::BadArgument : Error::Busy;
         else {
             r = {};
-            r.first = first, r.bytes = bytes, r.heap = heap, r.state = Living;
+            r.first = first, r.bytes = bytes, r.heap = heap, r.behind = page_behind ? uint32_t{G57_PAGE} : 0u, r.state = Living;
             insert(r);
         }
         os_->unlock(lock);
@@ -144,12 +145,15 @@ template <class Os> class Space : public SpaceBase {
     }
 
     /* `pages`: physical addresses of `count` pages of 16 KB for the range from `offset` on, which has none there yet. Memory of a heap comes in whole pieces
-     * of 2 MB, one at a time. A heap that was freed can still grow, for the submissions that use it; Closed: not any more. A failure leaves nothing */
-    Error enter(Range &r, uint64_t offset, const uint64_t *pages, uint32_t count, Access access) noexcept {
-        const uint64_t bytes = uint64_t{count} * G57_PAGE;
+     * of 2 MB, one at a time. A heap that was freed can still grow, for the submissions that use it; Closed: not any more. A failure leaves nothing.
+     * `behind`: a page that the GPU may only read, for the place behind these */
+    Error enter(Range &r, uint64_t offset, const uint64_t *pages, uint32_t count, Access access, const uint64_t *behind = nullptr) noexcept {
+        const uint32_t all = count + (behind ? 1u : 0u);
+        const uint64_t bytes = uint64_t{all} * G57_PAGE;
         if (!count || offset & (G57_PAGE - 1u)) return Error::BadArgument;
         for (uint32_t i = 0u; i < count; ++i)
             if (!tables_.reachable(pages[i])) return Error::BadArgument;
+        if (behind && !tables_.reachable(*behind)) return Error::BadArgument;
 
         typename Tables<Os>::Stock more[Tables<Os>::kLevels]{};
         typename Tables<Os>::Need need;
@@ -160,7 +164,7 @@ template <class Os> class Space : public SpaceBase {
             if (state != Living && state != Retiring) e = Error::Closed;
             else if (offset > r.bytes || bytes > r.bytes - offset) e = Error::BadArgument;
             else if (r.heap && (offset % kPiece || bytes != kPiece || access != Access::Write)) e = Error::BadArgument;
-            else if (!tables_.missing(r.first + offset, count, need)) e = Error::BadArgument;
+            else if (!tables_.missing(r.first + offset, all, need)) e = Error::BadArgument;
             if (e != Error::Ok || (need.of[0] <= more[0].count && need.of[1] <= more[1].count)) break;
             os_->unlock(lock);
             for (uint32_t level = 0u; level < Tables<Os>::kLevels && e == Error::Ok; ++level)
@@ -176,7 +180,7 @@ template <class Os> class Space : public SpaceBase {
         /* From here on nothing can fail. The GPU may use an entry as soon as it is written, so there is no way back but retire() */
         const uint64_t va = r.first + offset;
         tables_.take_over(more);
-        tables_.claim(va, count);
+        tables_.claim(va, all);
         r.state |= kSeen;
         const bool few = count <= Tables<Os>::kPiecePages;
         if (!few) {
@@ -184,6 +188,7 @@ template <class Os> class Space : public SpaceBase {
             os_->unlock(lock);
         }
         tables_.enter(va, pages, count, access);
+        if (behind) tables_.enter(va + uint64_t{count} * G57_PAGE, behind, 1u, Access::Read);
         tell(va, va + bytes); /* after the entries: who is told of them has to find them */
         if (!few) {
             os_->lock(lock);

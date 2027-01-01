@@ -1,0 +1,39 @@
+A boolean of 32 bits from further down a loop, for a phi of 16: made narrower in the way that NIR allows
+
+--- a/src/panfrost/compiler/pan_nir_lower_bool_to_bitsize.c
++++ b/src/panfrost/compiler/pan_nir_lower_bool_to_bitsize.c
+@@ -282,10 +282,31 @@
+    }
+ }
+ 
++/* What a phi takes from further below, as in a loop, still had one bit when it
++ * got its conversion. If it has become wider than the phi, the conversion makes
++ * it narrower, and NIR wants u2u for that. All bits of a boolean are the same.
++ */
++static bool
++fix_narrowing_instr(UNUSED nir_builder *b, nir_alu_instr *alu,
++                    UNUSED void *cb_data)
++{
++   if ((alu->op != nir_op_i2i8 && alu->op != nir_op_i2i16) ||
++       nir_src_bit_size(alu->src[0].src) <= alu->def.bit_size)
++      return false;
++
++   alu->op = alu->op == nir_op_i2i8 ? nir_op_u2u8 : nir_op_u2u16;
++   return true;
++}
++
+ bool
+ pan_nir_lower_bool_to_bitsize(nir_shader *shader)
+ {
+-   return nir_shader_instructions_pass(shader, lower_bool_to_bitsize_instr,
+-                                       nir_metadata_control_flow,
+-                                       NULL);
++   bool progress =
++      nir_shader_instructions_pass(shader, lower_bool_to_bitsize_instr,
++                                   nir_metadata_control_flow, NULL);
++
++   if (progress)
++      nir_shader_alu_pass(shader, fix_narrowing_instr, nir_metadata_all, NULL);
++
++   return progress;
+ }

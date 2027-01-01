@@ -13,6 +13,7 @@
 #include "case.h"
 #undef blob
 #include "kernel.h"
+#include "mali_recorder.h"
 
 #include "compiler/glsl_types.h"
 #include "genxml/gen_macros.h"
@@ -42,7 +43,9 @@ static enum pipe_format target_format(uint32_t metal) { return metal == 125 ? PI
 static int run(const struct test_case *t, const char *folder) {
     static uint32_t words[MALI_WORDS + 1];
     static struct mf_air_constants constants;
-    static struct mali_function f;
+    static struct mali_function f, kernels[2]; /* of a kernel, and the one for its larger groups */
+    unsigned functions = 1;
+    uint16_t most, few;
     static unsigned plain = 0, code_flags = MEMORY_CODE, local_flags = MEMORY_GPU_ONLY, read_flags = MEMORY_READ;
     struct mali_pool pool = {gpu_block, &plain}, code = {gpu_block, &code_flags}, local = {gpu_block, &local_flags}, descriptors = {gpu_block, &read_flags};
     struct mali_gpu gpu;
@@ -53,21 +56,26 @@ static int run(const struct test_case *t, const char *folder) {
     clock_gettime(CLOCK_MONOTONIC, &a);
 
     for (uint32_t i = 0; i < t->constants; i++) mf_air_constant_set(&constants, t->constant[i].index, t->constant[i].value, 16);
+    bool tile = false; /* a kernel over a tile, whose size is part of its code */
     struct mali_air_cs_config shape = {.bounded_grid = t->grid[0] != 0};
     memcpy(shape.local_size, t->threads, 12), memcpy(shape.imageblock, t->imageblock, 8);
     for (uint32_t i = 0; i < t->threadgroups; i++) shape.tg_len[t->threadgroup[i].slot] = t->threadgroup[i].size;
-    shape.combine_threads = t->threads[0] * t->threads[1] * t->threads[2] > MALI_COMBINED_THREADS;
     const struct mali_source source = {t->air.data, t->air.size, function, &constants}, corners = {t->vertex_air.data, t->vertex_air.size, "test_vertex"},
                              shows = {t->vertex_air.data, t->vertex_air.size, "test_fragment"};
     const bool points = t->stage == 2;
     enum { ATTRIBUTES = 30 }; /* the buffer that they come from */
-    struct mali_program program;
+    struct mali_program program, combined = {0};
     static struct mali_function vertex;
     struct mali_pipeline pipeline;
     struct mali_fixed fixed = {.samples = 1};
     for (uint32_t i = 0; i < t->targets; i++) fixed.format[t->target[i].index] = target_format(t->target[i].format);
     for (uint32_t i = 0; i < t->results; i++) fixed.blend[t->result[i].target & 255].color_mask = points ? 15 : (1u << t->result[i].components) - 1;
-    if (t->stage ? !mali_compile_pair(points ? &source : &corners, points ? &shows : &source, &fixed, points ? 1u << ATTRIBUTES : 0, &vertex, &f, err, sizeof(err)) : !mali_compile(&source, &shape, &f, err, sizeof(err))) FAIL("%s", err);
+    if (t->stage ? !mali_compile_pair(points ? &source : &corners, points ? &shows : &source, &fixed, points ? 1u << ATTRIBUTES : 0, &vertex, &f, err, sizeof(err))
+        : !mali_compile_kernel(&source, NULL, t->threads[0] * t->threads[1] * t->threads[2], NULL, kernels, &functions, &most, &few, err, sizeof(err)) && !(tile = kernels[0].air.imageblock_pixel_bytes || kernels[0].air.tile_rt_mask)) FAIL("%s", err);
+    if (!t->stage) f = kernels[0];
+    functions = MAX2(functions, 1);
+    if (tile && t->threads[0] * t->threads[1] * t->threads[2] > MALI_MOST_THREADS) FAIL("not for the native driver: an imageblock and %u threads", t->threads[0] * t->threads[1] * t->threads[2]);
+    if (tile && !mali_compile(&source, &shape, &f, err, sizeof(err))) FAIL("%s", err);
     if (!f.code.size) printf("does nothing, ");
     struct mali_pipeline_info info = {.vertex = &vertex, .fragment = &f, .fixed = &fixed, .layout = {[ATTRIBUTES] = {t->stride}}};
     for (uint32_t i = 0; i < t->args && points; i++) {
@@ -75,12 +83,13 @@ static int run(const struct test_case *t, const char *folder) {
         if (t->arg[i].kind == ARG_ATTRIBUTE) info.attribute[t->arg[i].a] = (struct mali_attribute){floats[t->arg[i].components - 1], *(const uint32_t *)t->arg[i].data.data, ATTRIBUTES};
     }
     if (t->stage ? !mali_pipeline_make(&pipeline, &info, &code, &descriptors)
-                 : !mali_program_make(&program, &f, &code, &descriptors)) FAIL("no memory");
+                 : !mali_program_make(&program, &f, &code, &descriptors) || (functions == 2 && !mali_program_make(&combined, &kernels[1], &code, &descriptors))) FAIL("no memory");
 
     struct mali_tables tables;
     if (!mali_tables_make(&tables, &descriptors, gpu_memory(32 * TEXTURES, MEMORY_READ).at, TEXTURES, gpu_memory(32 * SAMPLERS, MEMORY_READ).at, SAMPLERS)) FAIL("no memory");
     const uint64_t nothing = MALI_NULL_ADDRESS;
     for (unsigned i = 0; i < 31; i++) memcpy(&words[MALI_WORD_BUFFER + 2 * i], &nothing, 8);
+    memcpy(&words[MALI_WORD_SYSTEM + 4 * MALI_SYSTEM_STAGE_ORIGIN], &nothing, 8);
     struct memory buffer[MAX_ITEMS], pixels[MAX_ITEMS];
     struct mali_texture texture[MAX_ITEMS];
     struct mali_place place[MAX_ITEMS];
@@ -107,7 +116,7 @@ static int run(const struct test_case *t, const char *folder) {
         next += 2;
         if (t->texture[i].slot < 128) words[MALI_WORD_TEXTURE + t->texture[i].slot] = handle[i];
     }
-    mali_sampler_describe(&tables, &(struct mali_sampler){.normalized = 1, .lod_max = 31}, 0);
+    mali_sampler_describe(&tables, &(struct mali_sampler){.normalized = 1, .mip = 1, .lod_max = 31}, 0);
     for (uint32_t i = 0; i < t->samplers; i++) {
         const uint8_t linear = (uint8_t)t->sampler[i].linear, address = (uint8_t)t->sampler[i].address;
         sampler[i] = mali_sampler_describe(&tables, &(struct mali_sampler){.min_linear = linear, .mag_linear = linear, .address = {address, address, address},
@@ -123,12 +132,13 @@ static int run(const struct test_case *t, const char *folder) {
         const uint64_t value = t->entry[i].what == 0 ? buffer[item].at.gpu : t->entry[i].what == 1 ? handle[item] : sampler[item];
         memcpy((uint8_t *)buffer[t->entry[i].buffer].at.cpu + 8 * t->entry[i].id, &value, 8);
     }
-    mali_words_grid(words, t->groups, t->threads, t->grid[0] ? t->grid : NULL);
+    if (tile) mali_words_grid(words, t->groups, t->threads, t->grid[0] ? t->grid : NULL);
     for (int i = 0; i < 2; i++) words[MALI_WORD_PARAMETER + MF_AIR_IB_PARAM_OFF / 4 + i] = t->imageblock[i];
 
     struct mali_frame_shaders frame = {PTHREAD_MUTEX_INITIALIZER, &code, &descriptors};
-    struct mali_chain chain = {.gpu = &gpu, .pool = &pool, .descriptors = &descriptors, .local = &local, .frame = &frame};
-    const uint32_t stack = MAX2(f.info.tls_size, vertex.info.tls_size);
+    struct mali_recorder recorder = {.chain = {.gpu = &gpu, .pool = &pool, .descriptors = &descriptors, .local = &local, .frame = &frame}, .number = 1, .number_end = MALI_NUMBERS};
+#define chain recorder.chain
+    const uint32_t stack = MAX3(f.info.tls_size, vertex.info.tls_size, functions == 2 ? kernels[1].info.tls_size : 0);
     if (stack) {
         chain.stacks.bytes = stack;
         if (!(chain.stacks.gpu = gpu_memory(mali_stacks_size(&gpu, stack), MEMORY_GPU_ONLY).at.gpu)) FAIL("no memory for stacks");
@@ -159,6 +169,12 @@ static int run(const struct test_case *t, const char *folder) {
         job = mali_draw(&chain, &pass, &(struct mali_draw){.pipeline = &pipeline, .tables = &tables, .vertex_words = points ? words : other, .fragment_words = points ? other : words, .vertex_size = (const uint32_t[31]){[ATTRIBUTES] = t->vertices.size},
                                                           .mode = points ? MESA_PRIM_POINTS : MESA_PRIM_TRIANGLES, .count = points ? t->width : 3, .instances = points ? t->height : 1,
                                                           .viewport = {0, 0, t->width, t->height, 0, 1}, .scissor = {0, 0, t->width, t->height}});
+    } else if (!tile) {
+        struct mali_compute d = {.program = &program, .combined = functions == 2 ? &combined : NULL, .plain_threads = few, .tables = &tables, .words = words,
+                                 .grid = t->grid[0] ? t->grid : NULL, .own_bytes = f.threadgroup_bytes};
+        memcpy(d.groups, t->groups, 12), memcpy(d.group, t->threads, 12);
+        for (uint32_t i = 0; i < t->threadgroups; i++) d.threadgroup[t->threadgroup[i].slot] = t->threadgroup[i].size;
+        job = !mali_record_compute(&recorder, &d) ? MALI_NO_MEMORY : chain.first ? MALI_ADDED : MALI_NOTHING;
     } else {
         struct mali_dispatch d = {.program = &program, .tables = &tables, .words = words};
         memcpy(d.groups, t->groups, 12);

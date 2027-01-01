@@ -29,6 +29,10 @@ static nir_def *param(nir_builder *b, unsigned at, unsigned count) {
 }
 static bool is_group_size_load(const nir_intrinsic_instr *in) { return in->intrinsic == nir_intrinsic_load_workgroup_size; }
 #define is_wg_barrier coarsen_is_wg_barrier /* both files have one */
+#ifdef NATIVE /* the size comes with the dispatch: threads behind it don't run */
+struct nir_def *mali_bindings_threads(struct nir_builder *b);
+#define COARSEN_RUNS(b, i) nir_ult(b, i, mali_bindings_threads(b))
+#endif
 #include "mfcs/coarsen.inc"
 
 /* The size that the kernel is told stays its own */
@@ -51,3 +55,12 @@ bool mali_combine_threads(nir_shader *nir, const uint32_t local[3], bool bounded
     nir->info.workgroup_size[1] = nir->info.workgroup_size[2] = 1;
     return true;
 }
+
+#ifdef NATIVE
+/* For groups of any size above MALI_COMBINED_THREADS and up to 'most'. The kernel asks only for its index (mali_bindings_lower_dispatch) */
+bool mali_combine_up_to(nir_shader *nir, unsigned most) {
+    bool jump_at_barrier = false;
+    (void)cf_list_has_wg_barrier(&nir_shader_get_entrypoint(nir)->body, NULL, false, &jump_at_barrier);
+    return !jump_at_barrier && coarsen_workgroup(nir, (const uint32_t[3]){ALIGN_POT(most, MALI_COMBINED_THREADS), 1, 1}, false);
+}
+#endif

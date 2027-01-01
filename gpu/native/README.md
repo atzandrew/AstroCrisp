@@ -1,8 +1,8 @@
 # The native driver
 
 The GPU driver that will take the place of today's Metal plug-in ([design](../../docs/gpu-driver-design.md)): Metal's calls become the Mali-G57's own jobs and
-descriptors, without OpenGL's model or the Raspberry Pi's in between. These are steps 1 and 2: shaders, compute jobs, draws and render passes, tried on the Astro under Debian ([results](../../docs/gpu-driver-design.md#results-of-step-2)).
-Metal isn't here yet, and macOS doesn't use it.
+descriptors, without OpenGL's model or the Raspberry Pi's in between. This is its lower half: shaders, compute jobs, draws and render passes, tried on the Astro under Debian ([results](../../docs/gpu-driver-design.md#results-of-step-2)).
+Metal's side is in [../plugin](../plugin), the kernel's in [../../kext/g57](../../kext/g57). The desktop doesn't use it yet.
 
 | File | |
 |---|---|

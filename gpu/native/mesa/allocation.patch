@@ -1,0 +1,218 @@
+What fits into no registers is refused and not an assertion, after a bounded time; the memory of each step is freed; and a block that nothing leads to may read a value
+
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -4464,7 +4515,10 @@
+       bi_validate(ctx, "Pre-RA scheduling");
+    }
+ 
+-   bi_register_allocate(ctx);
++   if (!bi_register_allocate(ctx)) {
++      ralloc_free(ctx);
++      return NULL;
++   }
+ 
+    if (likely(optimize))
+       bi_opt_post_ra(ctx);
+@@ -4578,6 +4632,12 @@
+    bi_context *ctx =
+       bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs);
+ 
++   /* It does not fit. No code at all says so to the caller */
++   if (!ctx) {
++      util_dynarray_clear(binary);
++      return;
++   }
++
+    /* A register is preloaded <==> it is live before the first block */
+    bi_block *first_block = list_first_entry(&ctx->blocks, bi_block, link);
+    uint64_t preload = first_block->reg_live_in;
+--- a/src/panfrost/compiler/bifrost/bi_liveness.c
++++ b/src/panfrost/compiler/bifrost/bi_liveness.c
+@@ -97,6 +97,8 @@
+ 
+          if (progress != 0)
+             bi_worklist_push_tail(&worklist, *pred);
++
++         ralloc_free(live);
+       }
+    }
+ 
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -670,7 +670,7 @@
+ 
+          /* Only spill nodes that interfere with the node failing
+           * register allocation. It's pointless to spill anything else */
+-         if (!constraint)
++         if (!constraint || !l->affinity[i])
+             continue;
+ 
+          if (BITSET_TEST(no_spill, i))
+@@ -689,7 +689,7 @@
+       for (unsigned i = 0; i < l->node_count; ++i) {
+          /* Only spill nodes that interfere with the node failing
+           * register allocation. It's pointless to spill anything else */
+-         if (!row[i])
++         if (!row[i] || !l->affinity[i])
+             continue;
+ 
+          if (BITSET_TEST(no_spill, i))
+@@ -1298,14 +1431,17 @@
+    ralloc_free(mctx);
+ }
+ 
+-void
++bool
+ bi_register_allocate(bi_context *ctx)
+ {
+    struct lcra_state *l = NULL;
+    bool success = false;
+ 
+    unsigned iter_count = 0;
+-   unsigned max_iters = 2000;
++   /* A round looks at all pairs of nodes. So much work is some ten seconds on a
++    * fast CPU; who needs more spills most of what it calculates.
++    */
++   const uint64_t max_work = 15000000000;
+    /* Number of bytes of memory we've spilled into */
+    unsigned spill_count = ctx->info.tls_size;
+ 
+@@ -1332,7 +1468,11 @@
+          if (ctx->inputs->is_blend)
+             UNREACHABLE("Blend shaders may not spill");
+ 
+-         bi_spill_ssa(ctx, regs_to_use);
++         /* A little room for what comes after: aligned vectors, and a
++          * register to copy from slot to slot. To make it here costs much less
++          * than a round of the allocator for each node.
++          */
++         bi_spill_ssa(ctx, regs_to_use - 8);
+          spill_count += bi_lower_spill(ctx, spill_count);
+ 
+          /* By default, we use packed TLS addressing on Valhall.
+@@ -1351,6 +1491,11 @@
+ 
+    /* Lower tied operands. SSA is broken from here on. */
+    unsigned first_reg = bi_out_of_ssa(ctx);
++
++   /* Each block has two bytes for each node from here on */
++   if ((uint64_t)ctx->ssa_alloc * ctx->num_blocks > 500000000)
++      return false;
++
+    bi_lower_vector(ctx, first_reg);
+    bi_coalesce_tied(ctx);
+    squeeze_index(ctx);
+@@ -1368,23 +1513,46 @@
+    }
+ 
+    /* Otherwise, use the register file and spill until we succeed */
+-   while (!success && ((iter_count++) < max_iters)) {
++   while (!success && (uint64_t)(iter_count++) * ctx->ssa_alloc * ctx->ssa_alloc < max_work) {
+       l = bi_allocate_registers(ctx, &success, true);
+ 
+       if (success) {
+          ctx->info.work_reg_count = BI_MAX_REGS;
+       } else {
+-         signed spill_node = bi_choose_spill_node(ctx, l);
++         /* Each round computes all interference again. Who still needs more
++          * after a tenth of the work gets several nodes out of each: go on as
++          * if the chosen one were gone.
++          */
++         signed chosen[32], point[32];
++         const uint64_t round = (uint64_t)ctx->ssa_alloc * ctx->ssa_alloc;
++         const unsigned most =
++            iter_count * round < max_work / 10 ? 1 : ARRAY_SIZE(chosen);
++         unsigned count = 0;
++
++         do {
++            signed spill_node = bi_choose_spill_node(ctx, l);
++
++            if (spill_node == -1)
++               break;
+ 
+-         if (spill_node == -1)
+-            UNREACHABLE("Failed to choose spill node\n");
++            chosen[count] = spill_node;
++            point[count++] = l->spill_node;
++            l->solutions[l->spill_node] = ~0;
++            l->solutions[spill_node] = ~0;
++            l->affinity[spill_node] = 0;
++         } while (count < most && !lcra_solve(l));
++
++         if (!count)
++            break;
+ 
+          if (ctx->inputs->is_blend)
+             UNREACHABLE("Blend shaders may not spill");
+ 
+-         spill_count =
+-            bi_spill_register(ctx, bi_get_index(spill_node), spill_count,
+-                              bi_get_index(l->spill_node));
++         for (unsigned i = 0; i < count; ++i) {
++            spill_count =
++               bi_spill_register(ctx, bi_get_index(chosen[i]), spill_count,
++                                 bi_get_index(point[i]));
++         }
+ 
+          lcra_free(l);
+          l = NULL;
+@@ -1395,9 +1563,14 @@
+       }
+    }
+ 
++   if (!success) {
++      if (l)
++         lcra_free(l);
++      return false;
++   }
++
+    compute_spill_cost(ctx);
+ 
+-   assert(success);
+    assert(l != NULL);
+ 
+    if (ctx->arch >= 9)
+@@ -1406,4 +1579,5 @@
+    bi_install_registers(ctx, l);
+ 
+    lcra_free(l);
++   return true;
+ }
+--- a/src/panfrost/compiler/bifrost/bi_repair_ssa.c
++++ b/src/panfrost/compiler/bifrost/bi_repair_ssa.c
+@@ -84,7 +84,21 @@
+    unsigned nr_preds = bi_num_predecessors(block);
+    bi_index val;
+ 
+-   assert(nr_preds > 0);
++   if (nr_preds == 0) {
++      /* Nothing ever gets here, as behind an if that jumps on both sides. Any
++       * value will do.
++       */
++      assert(block != bi_entry_block(ctx->shader));
++      val = bi_temp_like(ctx->shader, node);
++      bi_builder b = bi_init_builder(ctx->shader, bi_before_block(block));
++      const bi_index zero = ctx->shader->arch >= 9 ? va_zero_lut() : bi_zero();
++      if (node.memory)
++         bi_memmov_to(&b, val, bi_mov_i32(&b, zero));
++      else
++         bi_mov_i32_to(&b, val, zero);
++      record_write(ctx, block, node.value, val);
++      return val;
++   }
+ 
+    /* Loop headers are not in the "sealedBlock" set in the paper. To
+     * handle, we insert an incomplete phi to be filled in after the rest of
+--- a/src/panfrost/compiler/bifrost/compiler.h
++++ b/src/panfrost/compiler/bifrost/compiler.h
+@@ -1669,7 +1669,8 @@
+ uint64_t bi_instr_read_mask(bi_instr *I, bool staging_only);
+ uint64_t bi_instr_write_mask(bi_instr *I);
+ void bi_assign_scoreboard(bi_context *ctx);
+-void bi_register_allocate(bi_context *ctx);
++/* False: it does not fit, even with spilling */
++bool bi_register_allocate(bi_context *ctx);
+ void va_optimize(bi_context *ctx);
+ void va_lower_split_64bit(bi_context *ctx);
+ 

@@ -3,6 +3,7 @@
  *
  * Who touches registers: this file at boot, then the GPU thread alone. The interrupt handlers write 0 to the mask of their own source, as its line stays
  * up until the thread has seen to it. They do so only while the GPU has power, since without it an access stops the bus. */
+#include "g57_addresses.h" /* made by build.py */
 #include "g57_driver.hpp"
 #include "../astro_gpu_power.hpp"
 #include "../astro_thermal.hpp"
@@ -93,11 +94,27 @@ void read_info(Driver &d) noexcept {
 /* The first job after each start runs in the kernel's own space, which has nothing but that job. The page comes as one for tables does: out of the
  * CPU's caches */
 bool make_dummy(Driver &d) noexcept {
-    if (!d.space.lock.good() || !d.space.init(d.os, d.pa_bits) || !d.os.table_page(d.dummy)) return false;
+    if (!d.space.lock.good() || !d.space.init(d.os, d.pa_bits) || !d.os.table_page(d.dummy) || !d.os.table_page(d.zeros)) return false;
+    for (uint32_t i = 0u; i < G57_PAGE / 8u; ++i)
+        d.zeros.cpu[i] = 0u;
     write_dummy(reinterpret_cast<volatile uint32_t *>(d.dummy.cpu), G57_LOWEST);
     __asm__ volatile("dsb sy" ::: "memory");
     return d.space.reserve(d.range, G57_LOWEST, G57_PAGE, false) == Error::Ok &&
            d.space.enter(d.range, 0u, &d.dummy.pa, 1u, Access::Read) == Error::Ok;
+}
+
+/* Waits for IOSurface, which starts when it likes, so this is a thread of its own. What a row of a surface has to be a multiple of is said before any program
+ * can find this driver, as Apple's GPU drivers do it. It can't be taken back, and is for surfaces that are made later */
+void publisher_thread(void *) {
+    constexpr uint32_t kRows = 64u, kAsItIs = ~0u;
+    OSDictionary *const match = kpi_IOService_serviceMatching("IOSurfaceRoot", nullptr);
+    IOService *const root = match ? reinterpret_cast<IOService *(*)(OSDictionary *, uint64_t)>(G57_WAIT_FOR_SERVICE)(match, ~0ull) : nullptr;
+    if (match) kpi_OSObject_release(reinterpret_cast<const OSObject *>(match));
+    if (root) {
+        reinterpret_cast<void (*)(IOService *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)>(G57_SURFACE_LIMITS)(root, 0u, kRows - 1u, kAsItIs, kAsItIs, kAsItIs);
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(root));
+    }
+    if (!root || !publish_service()) klog("[ASTRO-G57] no program can use it: %s\n", root ? "macOS does not take its service" : "there is no IOSurface");
 }
 
 /* Null, or why not. What was made until then stays: there is one driver, and it is made once */
@@ -117,7 +134,7 @@ const char *start() noexcept {
     if (!d.scheduler.init(kpi_max_mem / 2u, d.info.memory_limit, d.space.root(), G57_LOWEST, rest ? kRest : ~0ull)) return "no scheduler";
     if (!kpi_IOCreateThread(gpu_thread, nullptr) || !kpi_IOCreateThread(finisher_thread, nullptr) || !kpi_IOCreateThread(grower_thread, nullptr)) return "no threads";
     d.running = true;
-    return publish_service() ? nullptr : "macOS does not take its service";
+    return kpi_IOCreateThread(publisher_thread, nullptr) ? nullptr : "no thread for its service";
 }
 
 } // namespace

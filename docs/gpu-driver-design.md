@@ -394,6 +394,30 @@ Found out, and open:
 - An endless shader that doesn't answer a soft stop holds up everybody for up to 5 s, and the window server for 2 s.
 - Not tried: the highest priority from a program (it needs the window server's right), and the sleep of the whole system.
 
+### Results of step 4
+
+The Metal plug-in, on the Astro in macOS, 2027-01-01, without a desktop:
+
+- **Metal:** `gpu/metal-test` has 384 checks right and none wrong, three times with the bundle loaded by the test itself, and again as the device that macOS gives to every program (boot
+  argument `astro_metal=1`), for arm64 and for arm64e. Root, a user, a program with another name and two in a sandbox get the same device with the same answers.
+- **Shaders:** 1,290 results of 660 functions like a processor's, with linear and with tiled textures. All sizes of a thread group from one compilation (1,026 sizes).
+- **Load:** 12 programs for 60 s, 100 programs killed at work, then 5 minutes of everything at once (`gpu/metal-test/stress.sh`): 17,559 checks right on the final version, none wrong, no restart of the GPU, and
+  the kernel driver holds nothing afterwards. 1,000 programs killed that shared an event with another one, which went on rightly.
+- **A program gets its device** in about 80 ms, with everything that loading the plug-in costs.
+
+Found out:
+
+- **The GPU runs vertices that no draw has.** It takes them in groups of four by their number. Without indices a program compares the number with the draw's. With indices, functions that write
+  get a table of the draw's vertices, made by two small jobs before it. Functions that only read may read up to a page behind a buffer: the kernel driver has a page of zeros there, which can't be written.
+- **Nothing waits for another queue's work unless that is certain to end.** Else two queues could wait for each other for ever.
+- 32-bit numbers below the normal ones are zero, as Metal's compiler asks.
+
+Not there, and the device says so: PVRTC, wide colour formats (XR), sample positions of a program's own, 4 samples of 128 bits, ASTC in 3D textures, writing A8 from a kernel, visible function
+tables, BC formats. Without the first three the device can't claim the families Apple1 and Common1.
+
+Not tried: a desktop and real programs (step 5). Order between jobs is proven only over the stand-in for the kernel, since the GPU runs one chain at a time. An event that is set back before
+anybody has looked can lose a waiter.
+
 ### Questions for step 1, answered
 
 On the Astro under Debian, 2026-12-31, with [gpu/native](../gpu/native/README.md).
@@ -423,7 +447,7 @@ Not seen yet: addresses above 4 GB, since all memory is below that under Debian.
 |---|---|
 | A dispatch with a depth of 1 runs on one core of four. Three blur kernels with 64 x 64 groups take a quarter of the time when it is split, 60 to 90 ms against 15 to 23 (*measured* under Debian, 564 MHz) | `gpu/shader-check/mesa-tasks.patch`, in the plug-in: a compute job of 1,048,576 checked values takes 36 ms instead of 141 on the desktop. A `task_increment` of 0 hangs the job until the time limit (*measured*: the patch's first version made one for some shapes). Checked since with 1,920 shapes of the grid |
 | A kernel is told the full size of its group in the last one of a row, too: 8 x 8 and not 5 x 3 in a grid of 37 x 19 | Fixed in `mali.patch`, and kept for the new driver. `edges.c`: 286 grids right on the CPU, 121 wrong without it, and all right on the Astro. In the replay only the job of this grid changed |
-| FP32 subnormals are not flushed. In PanVK that gave black blocks in one program; not seen on macOS | Open |
+| FP32 subnormals are not flushed. In PanVK that gave black blocks in one program; not seen on macOS | Flushed in the new driver |
 | One of LLVM's passes takes up to 1.9 s for some small functions of QuartzCore with some constants. Another order takes 0.3 s for all 240. Whether macOS uses such constants is not known | Open |
 | Weak early kill is missing | Open; a gain in speed and not a fault |
 

@@ -10,8 +10,10 @@
 #include "genxml/gen_macros.h"
 #include "job_check.h"
 
-enum { MAX_JOBS = 65536 };
+enum { MAX_NUMBERS = 65536, MAX_JOBS = 1 << 22 /* more than anybody draws: the chain is a circle of jobs without numbers */ };
 #define SINK (0x8ull << 60) /* reads give 0 and writes go nowhere from here on */
+
+bool job_check_growing_tables;
 
 struct check {
     const struct job_gpu *gpu;
@@ -116,9 +118,10 @@ static bool check_resources(struct check *c, uint64_t tables) {
         pan_unpack(&packed, RESOURCE, r);
         if (!r.address || !r.size) continue;
         if (r.address % 32 || r.size % 32) return refuse(c, "table %u: %llu bytes at %#llx, not in steps of 32", i, LL(r.size), LL(r.address));
-        if (!inside(c, "a table's descriptors", r.address, r.size)) return false;
+        if (!inside(c, "a table's descriptors", r.address, job_check_growing_tables ? 32 : r.size)) return false;
         if (!r.contains_descriptors) continue;
         for (uint64_t at = r.address; at < r.address + r.size; at += 32) {
+            if (job_check_growing_tables && !find(c, at, 32)) break; /* nothing came behind it yet. What a shader takes from there is a fault, which the GPU tells */
             TAKE(c, "a descriptor", at, DESCRIPTOR_HEADER, h);
             switch (h.type) {
             case MALI_DESCRIPTOR_TYPE_NULL: case MALI_DESCRIPTOR_TYPE_SAMPLER: case MALI_DESCRIPTOR_TYPE_ATTRIBUTE: break;
@@ -298,7 +301,7 @@ static bool check_fragment(struct check *c, uint64_t at) {
 }
 
 static bool check_chain(struct check *c, uint64_t at, bool fragment) {
-    static _Thread_local uint8_t seen[MAX_JOBS / 8]; /* by index */
+    static _Thread_local uint8_t seen[MAX_NUMBERS / 8]; /* by index */
     memset(seen, 0, sizeof(seen));
     c->part = "chain";
     if (!at) return refuse(c, "no jobs");

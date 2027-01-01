@@ -1,0 +1,55 @@
+memory|plugin/resources/memory.c|no gap behind a memory object|const struct range behind = {at + bytes + PAGE, h->to};|const struct range behind = {at + bytes, h->to};
+memory|plugin/resources/memory.c|code over a border of 16 MB|if (window && at / window != (at + bytes - 1) / window) at|if (window > 1ull << 32 && at / window != (at + bytes - 1) / window) at
+memory|plugin/resources/memory.c|a piece comes back at once|m->line[m->line_first].serial <= ended; m->line_count--|m->line[m->line_first].serial <= ended + 1; m->line_count--
+memory|plugin/resources/memory.c|used pieces are not cleared|if (dirty && to->cpu) memset(to->cpu, 0, dirty);|
+memory|plugin/resources/memory.c|half of a used piece is cleared|memset(to->cpu, 0, dirty);|memset(to->cpu, 0, dirty / 2);
+memory|plugin/resources/memory.c|a busy address is tried again and again|if (r != G57K_OK) busy[tries++] = *gpu;|if (r != G57K_OK) { busy[tries++] = 0; pthread_mutex_lock(&m->lock), space_give(region_of(m, *gpu), *gpu, bytes), pthread_mutex_unlock(&m->lock); }
+memory|plugin/resources/memory.c|addresses are lost when the kernel says no|while (tries) tries--, space_give(region_of(m, busy[tries]), busy[tries], bytes);|tries = 0;
+memory|plugin/resources/memory.c|empty slabs stay|if (s->free < s->units \|\| !m->slabs[s->memory.place]->next) return NULL;|return NULL;
+memory|plugin/resources/memory.c|two rights of a surface have two roots|root = any ? g57m_keep(any->resource.root) : &s->resource;|root = &s->resource;
+memory|plugin/resources/memory.c|a surface that is going is found|if (n) return s;|return s;
+memory|plugin/resources/memory.c|taken without the lock|void g57m_late(struct g57m_device *d, enum g57m_late kind, void *slab, uint64_t first, uint64_t count) {\n    pthread_mutex_lock(&d->memory->lock);|void g57m_late(struct g57m_device *d, enum g57m_late kind, void *slab, uint64_t first, uint64_t count) {\n    pthread_mutex_unlock(&d->memory->lock);
+memory|plugin/resources/tables.c|entries over a border of a piece|const uint32_t at = p->free < count ? PIECE : g57m_bits_find(p->taken, PIECE, p->from, count, 1);|const uint32_t at = p->free < count ? PIECE : g57m_bits_find(p->taken, PIECE, p->from, 1, 1);
+memory|plugin/resources/tables.c|entries stay after their texture|memset((uint8_t *)(uintptr_t)p->memory.cpu + at * MALI_ENTRY, 0, count * MALI_ENTRY);|
+memory|plugin/resources/tables.c|the count of texels stays|memset(texels_at(t, first), 0, count * 4);|
+memory|plugin/resources/tables.c|only the first entry says how many texels|v->texels && i < count; i++|v->texels && i < 1; i++
+memory|plugin/resources/tables.c|a full piece is never looked at again|if (first / PIECE < t->hint) t->hint = first / PIECE;|
+memory|plugin/resources/tables.c|a sampler goes with its first user|if (!--t->sampler_users[i]) {|if (t->sampler_users[i]--) {
+memory|plugin/resources/tables.c|each sampler has an entry of its own|while (i && memcmp(sampler_at(t, i), entry, sizeof(entry))) i|while (i) i
+formats|native/mali_texture.c|writes begin one level too low|view.first_level = view.last_level = v->first_level + l;|view.first_level = view.last_level = l;
+formats|native/mali_texture.c|the parts of the levels to write lie on the others|at.cpu = (uint8_t *)at.cpu + bytes * v->levels, at.gpu += bytes * v->levels;|
+formats|native/mali_texture.c|the swizzle has red and blue exchanged|.swizzle = {v->swizzle[0], v->swizzle[1], v->swizzle[2], v->swizzle[3]}|.swizzle = {v->swizzle[2], v->swizzle[1], v->swizzle[0], v->swizzle[3]}
+formats|native/mali_texture.c|a view's first layer is forgotten|.first_layer_or_z_slice = v->first_layer,|.first_layer_or_z_slice = 0,
+formats|native/mali_texture.c|another shape of blocks is allowed|util_format_get_blockheight(v->format) != util_format_get_blockheight(t->format) \|\||
+formats|native/mali_texture.c|copies go to the first layer|+ at[c->level].offset + c->layer * at[c->level].layer_bytes,|+ at[c->level].offset,
+formats|native/mali_texture.c|copies out of line lose the last column|memcpy(r + (uint64_t)c->row_bytes * n, part + n * SIDE * size, (size_t)size * w);|memcpy(r + (uint64_t)c->row_bytes * n, part + n * SIDE * size, (size_t)size * (w - 1));
+formats|native/mali_texture.c|a border of white without alpha|alpha = !zero && s->border;|alpha = !zero && s->border == 1;
+formats|native/mali_formats.c|RG16Float takes 8 bytes|PLAIN(R16G16_FLOAT, R32_UINT, 4, ALL)|PLAIN(R16G16_FLOAT, R32_UINT, 8, ALL)
+formats|native/mali_formats.c|BGRA8 is RGBA8|[80] = PLAIN(B8G8R8A8_UNORM,|[80] = PLAIN(R8G8B8A8_UNORM,
+objects|plugin/resources/objects.c|a heap gives a place twice after makeAliasable|if (f->heap && !atomic_exchange(&f->given, true)) heap_give(f->heap, f->at, f->bytes);\n    g57m_give|if (f->heap) heap_give(f->heap, f->at, f->bytes);\n    g57m_give
+objects|plugin/resources/objects.c|a heap's gaps are not joined|const bool before = i && h->gap[i - 1].to == at, behind|const bool before = false, behind
+objects|plugin/resources/objects.c|a piece of a heap has its own order|if ((r->tracked = h->tracked && w->tracked)) r->root = h;|r->tracked = h->tracked && w->tracked;
+objects|plugin/resources/objects.c|over the end of a buffer|if (w->offset > u->bytes \|\| bytes > u->bytes - w->offset) return false;|
+objects|plugin/resources/objects.c|a view doesn't keep its texture|t->from.under = g57m_keep(u);|
+objects|plugin/resources/objects.c|a view has another root|r->root = u->root, r->gpu = u->gpu,|r->gpu = u->gpu,
+objects|plugin/resources/objects.c|a view of a view forgets the first one's level|p->view.first_level += (uint32_t)levels.first|p->view.first_level = (uint32_t)levels.first
+objects|plugin/resources/objects.c|the swizzle goes round the format's|to[i] = metal[i] < 2 ? 4 + metal[i] : f->swizzle[metal[i] - 2];|to[i] = metal[i] < 2 ? metal[i] : f->swizzle[metal[i] - 2];
+objects|plugin/resources/objects.c|a stencil at no multiple of 128|p->stencil_at = UP(p->bytes, G57M_HEAP_ALIGN);|p->stencil_at = p->bytes + 4;
+objects|plugin/resources/objects.c|regions may stick out on the right|b->width > WHOLE(width, f->block_width) - b->x|b->width > WHOLE(width, f->block_width)
+objects|plugin/resources/objects.c|entries of a texture never come back|if (t->entries) g57m_give_entries(d, t->texture.handle, t->entries);|
+objects|plugin/resources/buffers.m|the program is told another length|static void pages_done(void *context, void *cpu, uint64_t bytes) { |static void pages_done(void *context, void *cpu, uint64_t bytes) { ((struct pages *)context)->bytes /= 2; 
+objects|plugin/resources/buffers.m|a buffer leaks its heap|[heap release], [device release];\n    [super dealloc];|[device release];\n    [super dealloc];
+objects|plugin/resources/buffers.m|a surface is released once too often|if (r) r->surface = (IOSurfaceRef)CFRetain(s);|if (r) r->surface = s;
+objects|plugin/resources/textures.m|a view is as large as its texture|#define LEVEL(n) ((n) >> levels.location ? (n) >> levels.location : 1)|#define LEVEL(n) (n)
+objects|plugin/resources/textures.m|a surface's second plane is the first|if (planes) offset =|if (!planes) offset =
+objects|plugin/resources/heaps.m|a set forgets those that others had pushed further|if (((i - home) & all) >= ((i - hole) & all)) s->place[hole]|if (0) s->place[hole]
+objects|plugin/resources/heaps.m|a list doesn't keep its resources|now->resource[now->count++] = g57m_keep(r);|now->resource[now->count++] = r;
+objects|plugin/resources/heaps.m|a set changes without a lock|pthread_mutex_lock(&lock);\n        const bool is_new = add(self, a[i]);\n        pthread_mutex_unlock(&lock);|const bool is_new = add(self, a[i]);
+objects|plugin/resources/arguments.m|an index in an array without its step|return *offset = s->offset + from / step * s->stride, s;|return *offset = s->offset + from * s->stride, s;
+objects|plugin/resources/arguments.m|another kind is written|if (!s \|\| s->type != type) return|if (!s) return
+objects|plugin/resources/arguments.m|no buffer is address 0|r ? r->gpu + offset : MALI_NULL_ADDRESS|r ? r->gpu + offset : 0
+formats|native/mali_texture.c|anisotropy one step too high|c.maximum_anisotropy = s->anisotropy,|c.maximum_anisotropy = s->anisotropy + 1,
+objects|plugin/resources/objects.c|the stencil is read where the depth is|metal == 261 ? of->texture.stencil_pixels : of->texture.pixels|of->texture.pixels
+objects|plugin/resources/objects.c|the program is never told|if (b->done) b->done(b->context, cpu, b->length);|
+objects|plugin/resources/buffers.m|managed is another memory than shared|(w.place == G57M_PRIVATE) != ([self storageMode] == MTLStorageModePrivate)|ASTRO_STORAGE_MODE([d resourceOptions]) != [self storageMode]
+objects|plugin/resources/heaps.m|an older commit takes a later one's place|if (number > done) old = list,|if (number) old = list,

@@ -26,19 +26,23 @@ struct Account {
     uintptr_t task;
     uint64_t bytes, gpu_us; /* the time decides whose turn it is */
     uint64_t served;        /* when a chain of it last left the GPU. From then on it ages */
-    uint32_t connections, queues, timelines, submissions;
+    uint32_t connections, queues, timelines;
     Account *next;
 };
-inline constexpr uint32_t kConnections = 8, kQueues = 64, kTimelines = 2048, kSubmissions = 256; /* of a task */
+inline constexpr uint32_t kConnections = 8, kQueues = 64, kTimelines = 2048; /* of a task */
+static_assert(kQueues * G57_UNFINISHED == G57_UNFINISHED_ALL);              /* a queue that closes counts until it is empty */
 
 /* A piece of GPU addresses, in Space's tree. What is behind it belongs to the macOS side */
 struct Range {
-    uint64_t first, bytes;
+    uint64_t first, bytes;    /* `behind` included */
     Range *child[2], *parent; /* for Space */
     uint32_t state;           /* for Space */
     bool heap;
     uint64_t after; /* when it was freed: the last submission that was accepted */
     Range *next;
+    uint32_t behind; /* bytes at its end that are not the object's: nothing, or a page of zeros to read */
+
+    uint64_t size() const noexcept { return bytes - behind; }
 };
 
 /* `range` has to stay the first member behind `object` for both kinds */
@@ -47,6 +51,7 @@ struct Memory {
     Range range;
     uint8_t type, cpu; /* g57_kind, g57_cpu */
     bool gpu_writes;
+    bool imported;           /* the pages are the program's own */
     struct Surface *surface; /* if it is an IOSurface's */
     void *backing;           /* the macOS side's */
 };
@@ -56,11 +61,15 @@ struct Heap {
     struct Item *holder; /* under work: the pass that has it, from its first chain to the end of its fragment chain */
 };
 
-/* One for each IOSurface, however many programs have it. Found and counted under work */
+/* One for each IOSurface, however many programs have it. Found and counted under work.
+ *
+ * Its uses are in the order of their admission. Those that may go on are the oldest: one that writes, or any number that only read */
 struct Surface {
     uint32_t references;
     uint32_t id;
-    struct SurfaceUse *users;        /* all admitted ones that have not ended */
+    struct SurfaceUse *newest, *waiting; /* of the uses that have not ended; the oldest of them that has to wait */
+    uint32_t going;
+    bool written; /* by the one that is going */
     void *backing;
 };
 struct SurfaceUse {
@@ -68,8 +77,24 @@ struct SurfaceUse {
     Memory *memory; /* has the reference, and keeps the surface */
     struct Submission *submission;
     uint32_t access;
-    SurfaceUse *next;
+    SurfaceUse *older;
     void *fence; /* the macOS side's: IOSurface's own fence, for one that writes */
+    SurfaceUse *newer;
+    bool waits;
+};
+/* One for each of IOSurface's shared events that a timeline stands for. It has the value itself, and anybody may change it. Most only go up. But a program
+ * can make one that takes every value, also a lower one. Under work. Stays as long as somebody was asked to tell us of a value, as that can't be taken
+ * back. One request is enough until a lower value than that one is wanted. However often a program sets the event back, there are never more than kAsked,
+ * and for the rest the finisher looks now and then */
+inline constexpr uint32_t kAsked = 4;
+struct Event {
+    struct Timeline *timelines;
+    uint32_t waits; /* points that are not reached: of submissions that are not admitted yet, and of calls */
+    uint32_t requests;
+    uint64_t asked[kAsked]; /* their values, all different */
+    bool late;              /* there was no memory to ask, or too much was asked already: the finisher looks */
+    void *of;       /* the macOS side's */
+    Event *next;
 };
 
 enum class ItemState : uint8_t { Blocked, First, Between, Fragment, Ended };
@@ -83,8 +108,9 @@ struct Item {
     uint64_t head;
 };
 struct Point {
-    struct Timeline *timeline;
+    struct Timeline *timeline; /* or a Queue: Object::kind says so */
     uint64_t value;
+    bool admitted;             /* of a queue: that number is admitted, and not finished */
 };
 struct CacheRange {
     Memory *memory;
@@ -93,12 +119,16 @@ struct CacheRange {
 };
 
 enum class SubmissionState : uint8_t { New, Queued, Admitted, Finishing, Done };
-/* One allocation with its lists behind it, made and checked before any lock. Has a reference on every object that it names, until it is done */
+enum class Before : uint8_t { Good, Open, Bad }; /* what a submission that continues another one knows of that */
+/* One allocation with its lists behind it, made and checked before any lock. Has a reference on every object that it names, until it is done. Then only
+ * its signals are left, until all earlier ones of its queue are done as well */
 struct Submission {
     struct Connection *connection;
     struct Queue *queue;
     uint64_t number, serial; /* in its queue, and in its connection */
     SubmissionState state;
+    bool continues;
+    Before before;
     bool clean_late; /* had to wait for a point, so the finisher cleans the caches when that is reached */
     uint32_t items, waits, signals, surfaces, ranges;
     Item *item;
@@ -108,7 +138,7 @@ struct Submission {
     uint64_t gpu_us, gpu_start, gpu_end, blocked_since;
     struct g57_record record;
     uint32_t open_waits;
-    Submission *next, *next_serial, *next_done;
+    Submission *next, *next_serial, *last_serial, *next_done;
     uint32_t at_range; /* how far the finisher is with the CPU's caches: it takes turns between programs */
     uint64_t at_byte;
     uint64_t bytes; /* of this allocation */
@@ -119,17 +149,22 @@ struct Queue {
     struct Connection *connection;
     uint32_t level; /* g57_priority */
     uint64_t accepted, admitted, finished;
-    Submission *first, *last;
-    g57_queue_page *page; /* written by the finisher, and never read back */
+    Submission *first, *last; /* not done */
+    Submission *held;         /* done, but not all before them. In their order */
+    Before newest;            /* how the last accepted one ended */
+    bool broken;              /* some have to end because the one that they continue has failed */
+    g57_queue_page *page;     /* written by the finisher, and never read back */
     bool closing;
     Queue *next;
 };
-/* The value here is what counts. Programs read a copy */
+/* The value here is what counts, and programs read a copy. One that is an event has neither */
 struct Timeline {
     Object object;
     uint64_t value;
     volatile uint64_t *copy;
     struct Connection *connection;
+    Event *event;
+    Timeline *next; /* of the same event */
 };
 
 enum class Life : uint8_t { Open, Dying, Gone };
@@ -142,7 +177,9 @@ struct Connection {
     uint32_t rights;         /* g57_connection */
     uint64_t accepted, done_to; /* submissions: how many, and up to which all have ended and left nothing behind */
     Queue *queues;
-    Submission *serials;     /* unfinished ones, oldest first */
+    Submission *serials, *newest; /* unfinished ones, oldest first */
+    uint32_t for_admission;  /* calls that wait for one */
+    uint64_t told;           /* of which change of an event */
     uint32_t place;          /* its address space in the GPU, 0: none */
     uint64_t used;           /* when its last chain began */
     Connection *next;
@@ -166,6 +203,12 @@ struct Connection {
  *   void clean(Memory &, offset, bytes)      the CPU's caches to memory, before the GPU reads or writes
  *   void forget(Memory &, offset, bytes)     and written back and emptied, after it has written
  *   void surface_begins(SurfaceUse &), surface_ends(SurfaceUse &, bool good)   IOSurface's use count and fence. Finisher or the caller, no lock held
+ *   uint64_t event_value(void *event)        also with `work` held
+ *   void event_signal(void *event, uint64_t) as macOS does it: raises it, if it is lower, or sets it if it is one that can go back. May call others that
+ *                                            wait for it. No lock held
+ *   bool event_listen(void *event, uint64_t) Scheduler::event_moved() will be called once with this value, when the event has reached it or at once, on
+ *                                            a thread of macOS's and not from in here. False: no memory. No lock held
+ *   void event_release(void *event)          no lock held
  *   void destroy(Object &)                   the last reference has gone
  *   void retired(Range &)                    the GPU has forgotten it, and its addresses are free. The handle's reference goes here. Finisher, no lock held
  *   void connection_gone(Connection &)       nothing of it is left anywhere. Finisher, no lock held

@@ -68,7 +68,7 @@ struct Bench {
     std::mutex lock;
     Handles handles{};
     Connection connection{};
-    uint32_t queue, heap, heap2, timeline, timeline2, data, data2, tables, combined, shown, shown2, looked;
+    uint32_t queue, queue2, heap, heap2, timeline, timeline2, data, data2, tables, combined, shown, shown2, looked;
     Surface surface{}, other{};
     std::vector<Object *> all;
 
@@ -83,6 +83,7 @@ struct Bench {
         m->range.bytes = bytes, m->cpu = cpu, m->gpu_writes = writes, m->surface = s;
         return add(m->object);
     }
+    uint32_t add_surface(Surface *s) { return memory(1u << 20, G57_CACHED, true, s); }
     Bench() {
         queue = add(make<Queue>(Kind::Queue)->object);
         heap = add(make<Heap>(Kind::Heap)->object), heap2 = add(make<Heap>(Kind::Heap)->object);
@@ -92,6 +93,7 @@ struct Bench {
         combined = memory(1u << 20, G57_WRITE_COMBINED, true);
         shown = memory(1u << 20, G57_CACHED, true, &surface), shown2 = memory(1u << 20, G57_CACHED, true, &surface);
         looked = memory(1u << 20, G57_CACHED, false, &other);
+        queue2 = add(make<Queue>(Kind::Queue)->object);
     }
     bool balanced() const {
         for (const Object *o : all)
@@ -197,7 +199,7 @@ static void requests() {
 
     expect(b, "right", Ok, [](R) {}, [&](S s) {
         const Item *i = s.item;
-        bool ok = s.connection == &b.connection && s.queue == b.object<Queue>(b.queue) && s.state == SubmissionState::New && !s.clean_late && !s.number;
+        bool ok = s.connection == &b.connection && s.queue == b.object<Queue>(b.queue) && s.state == SubmissionState::New && !s.clean_late && !s.number && !s.continues;
         ok &= s.items == 3 && s.waits == 1 && s.signals == 2 && s.surfaces == 2 && s.ranges == 3;
         ok &= i[0].kind == G57_PASS && i[0].heap == b.object<Heap>(b.heap) && i[0].first == kChain && i[0].fragment == kChain + 128 && !i[0].after && !i[0].after_earlier;
         ok &= i[1].kind == G57_COMPUTE && !i[1].heap && i[1].first == kChain + 256 && i[1].after == 1 && i[1].after_earlier && i[2].after == 3 && !i[2].first;
@@ -220,8 +222,10 @@ static void requests() {
         CHECK(read(b, std::vector<uint8_t>(n), s) == Bad && !s);
     }
     expect(b, "version 0", Bad, [](R r) { r.head.version = 0; });
-    expect(b, "next version", Bad, [](R r) { r.head.version = 2; });
-    expect(b, "reserved in the head", Bad, [](R r) { r.head.zero = 1; });
+    expect(b, "the version before", Bad, [](R r) { r.head.version = G57_VERSION - 1; });
+    expect(b, "next version", Bad, [](R r) { r.head.version = G57_VERSION + 1; });
+    expect(b, "a further part", Ok, [](R r) { r.head.flags = G57_CONTINUES; }, [](S s) { return s.continues; });
+    for (const uint32_t flags : {2u, 3u, 1u << 31}) expect(b, "unknown flags in the head", Bad, [=](R r) { r.head.flags = flags; });
     expect(b, "a byte short", Bad, [](R r) { r.longer = -1; });
     expect(b, "a byte long", Bad, [](R r) { r.longer = 1; });
     expect(b, "no ranges behind the count", Bad, [](R r) { r.counted = false, r.head.ranges = 1, r.items = {}, r.waits = r.signals = {}, r.surfaces = {}, r.ranges = {}; });
@@ -238,12 +242,12 @@ static void requests() {
         r.waits.assign(waits, {b.timeline, 0, 1}), r.signals.assign(signals, {b.timeline, 0, 1});
         r.surfaces.assign(surfaces, {b.shown, G57_READS}), r.ranges.assign(ranges, {b.data, G57_READS, 0, 1});
     };
-    expect(b, "all lists full", Ok, [&](R r) { many(r, 64, 32, 32, 64, 1024); if (r.bytes().size() != kLargestRequest) die("kLargestRequest"); },
+    expect(b, "all lists full", Ok, [&](R r) { many(r, 64, 32, 32, 256, 1024); if (r.bytes().size() != kLargestRequest) die("kLargestRequest"); },
            [](S s) { return s.items == 64 && s.waits == 32 && s.signals == 32 && s.surfaces == 1 && s.ranges == 1; });
     expect(b, "65 items", Bad, [&](R r) { many(r, 65, 0, 0, 0, 0); });
     expect(b, "33 waits", Bad, [&](R r) { many(r, 1, 33, 0, 0, 0); });
     expect(b, "33 signals", Bad, [&](R r) { many(r, 1, 0, 33, 0, 0); });
-    expect(b, "65 surfaces", Bad, [&](R r) { many(r, 1, 0, 0, 65, 0); });
+    expect(b, "257 surfaces", Bad, [&](R r) { many(r, 1, 0, 0, 257, 0); });
     expect(b, "1025 ranges", Bad, [&](R r) { many(r, 1, 0, 0, 0, 1025); });
 
     /* Items */
@@ -287,12 +291,17 @@ static void requests() {
     };
     handle("queue", {b.heap, b.timeline, b.data}, [](R r, uint32_t h) { r.head.queue = h; });
     handle("heap", {b.queue, b.timeline, b.data}, [](R r, uint32_t h) { r.items[0].heap = h; });
-    handle("wait", {b.queue, b.heap, b.data}, [](R r, uint32_t h) { r.waits[0].timeline = h; });
+    handle("wait", {b.heap, b.data}, [](R r, uint32_t h) { r.waits[0].timeline = h; });
     handle("signal", {b.queue, b.heap, b.data}, [](R r, uint32_t h) { r.signals[1].timeline = h; });
     handle("surface", {b.queue, b.heap, b.timeline}, [](R r, uint32_t h) { r.surfaces[1].handle = h; });
     handle("range", {b.queue, b.heap, b.timeline}, [](R r, uint32_t h) { r.ranges[2].handle = h; });
-    expect(b, "reserved in a wait", Bad, [](R r) { r.waits[0].zero = 1; });
-    expect(b, "reserved in a signal", Bad, [](R r) { r.signals[1].zero = 1; });
+    expect(b, "a wait for an admission", Bad, [&](R r) { r.waits[0] = {b.queue2, G57_ADMITTED, 1}; });
+    expect(b, "an unknown kind of point", Bad, [](R r) { r.waits[0].kind = 2; });
+    expect(b, "a kind in a signal", Bad, [](R r) { r.signals[1].kind = 1; });
+    expect(b, "a wait for another queue", Ok, [&](R r) { r.waits.push_back({b.queue2, 0, 7}); }, [&](S s) {
+        return s.waits == 2 && s.wait[1].timeline->object.kind == Kind::Queue && &s.wait[1].timeline->object == b.object<Object>(b.queue2) && s.wait[1].value == 7 && !s.wait[1].admitted;
+    });
+    expect(b, "a wait for its own queue", Bad, [&](R r) { r.waits.push_back({b.queue, 0, 0}); });
 
     /* Surfaces */
     expect(b, "memory that is no surface", Bad, [&](R r) { r.surfaces[1].handle = b.data; });
@@ -304,7 +313,7 @@ static void requests() {
            [&](S s) { return s.surfaces == 2 && s.surface[0].surface == &b.surface && s.surface[0].access == 3 && s.surface[1].surface == &b.other; });
     expect(b, "a surface by two handles", Ok, [&](R r) { r.surfaces = {{b.shown, G57_READS}, {b.shown2, G57_WRITES}, {b.looked, G57_READS}}; },
            [&](S s) { return s.surfaces == 2 && s.surface[0].access == 3 && s.surface[1].surface == &b.other && s.surface[1].submission == &s &&
-                             b.object<Object>(b.shown2)->references == 1; });
+                             b.object<Object>(b.shown)->references + b.object<Object>(b.shown2)->references == 3; /* one of the two stays */ });
 
     /* Ranges */
     const auto range = [&](const char *name, Error want, g57_range g) { expect(b, name, want, [=](R r) { r.ranges[1] = g; }); };
@@ -322,6 +331,30 @@ static void requests() {
     range("writing tables", Not, {b.tables, G57_WRITES, 0, 1});
     range("writing a surface mapped for reading", Not, {b.looked, 3, 0, 1});
     range("memory that is not cached", Bad, {b.combined, G57_READS, 0, 1});
+    /* 256 surfaces in any order, some of them more than once */
+    std::vector<Surface> many_surfaces(200);
+    std::vector<uint32_t> shown;
+    for (Surface &x : many_surfaces) shown.push_back(b.add_surface(&x));
+    std::mt19937 random(3);
+    for (int round = 0; round < 50; ++round) {
+        std::vector<uint32_t> access(200);
+        expect(b, "256 surfaces", Ok, [&](R r) {
+            r.surfaces.clear(), std::fill(access.begin(), access.end(), 0u);
+            for (int i = 0; i < 256; ++i) {
+                const uint32_t k = random() % 200u, a = 1u + random() % 3u;
+                r.surfaces.push_back({shown[k], a}), access[k] |= a;
+            }
+        }, [&](S s) {
+            uint32_t there = 0;
+            for (const uint32_t a : access) there += a != 0u;
+            bool ok = s.surfaces == there;
+            for (uint32_t i = 0; i < s.surfaces; ++i) {
+                const size_t k = size_t(s.surface[i].surface - many_surfaces.data());
+                ok &= k < 200 && s.surface[i].access == access[k] && s.surface[i].submission == &s, access[k] = 0;
+            }
+            return ok;
+        });
+    }
     b.close();
 }
 
@@ -397,6 +430,12 @@ static void small_calls() {
     CHECK(check_heap({low + page, piece}) == Bad && check_heap({low, piece + page}) == Bad && check_heap({low, 0}) == Bad);
     CHECK(check_heap({high - piece, 2 * piece}) == Bad && check_heap({0, piece}) == Bad && check_heap({low, 1ull << 40}) == Bad);
 
+    const uint64_t cpu = 7ull << 40;
+    CHECK(check_import({low, cpu, page, 0, 0}, large) == Ok && check_import({low, cpu, large, 1, 0}, large) == Ok && check_import({low, cpu, large + page, 1, 0}, large) == Error::NoResources);
+    CHECK(check_import({low, cpu, page, 2, 0}, large) == Bad && check_import({low, cpu, page, 1, 1}, large) == Bad && check_import({low, 0, page, 1, 0}, large) == Bad);
+    CHECK(check_import({low, cpu + 4096, page, 1, 0}, large) == Bad && check_import({low, cpu, page + 1, 1, 0}, large) == Bad && check_import({low, cpu, 0, 1, 0}, large) == Bad);
+    CHECK(check_import({low + 1, cpu, page, 1, 0}, large) == Bad && check_import({low, 0 - page, 2 * page, 1, 0}, large) == Bad && check_import({0, cpu, page, 1, 0}, large) == Bad);
+
     CHECK(check_queue(G57_DRAW, G57_NORMAL) == Ok && check_queue(G57_DRAW, G57_BACKGROUND) == Ok && check_queue(G57_DISPLAY, G57_HIGHEST_PRIORITY) == Ok);
     CHECK(check_queue(G57_DRAW, G57_HIGHEST_PRIORITY) == Not && check_queue(G57_DISPLAY, 3) == Bad && check_queue(G57_DISPLAY, 1ull << 32) == Bad);
 
@@ -405,6 +444,8 @@ static void small_calls() {
     CHECK(check_purge(m, G57_PURGE_ASK) == Ok && check_purge(m, G57_PURGE_EMPTY) == Ok && check_purge(m, 4) == Bad && check_purge(m, 1ull << 32) == Bad);
     m.surface = &s;
     CHECK(check_purge(m, G57_PURGE_ASK) == Ok && check_purge(m, G57_PURGE_VOLATILE) == Not);
+    m.surface = nullptr, m.imported = true;
+    CHECK(check_purge(m, G57_PURGE_ASK) == Ok && check_purge(m, G57_PURGE_KEEP) == Not && check_purge(m, G57_PURGE_EMPTY) == Not);
 }
 
 static void waiting() {
@@ -422,9 +463,15 @@ static void waiting() {
         w.point[2].timeline = h;
         CHECK(ask(w) == Error::NoHandle && b.balanced());
     }
-    w.point[2] = {b.timeline, 1, 1};
+    w.point[2] = {b.queue, G57_ADMITTED, 1};
+    CHECK(ask(w) == Error::Ok && out[2].admitted && !out[1].admitted && out[2].timeline == out[1].timeline);
+    drop_points(b.os, out, 3);
+    CHECK(b.balanced());
+    w.point[2] = {b.timeline, G57_ADMITTED, 1}; /* only a queue has that */
+    CHECK(ask(w) == Error::NoHandle && b.balanced());
+    w.point[2] = {b.queue, 2, 1};
     CHECK(ask(w) == Error::BadArgument && b.balanced());
-    w.point[2].zero = 0;
+    w.point[2].kind = 0;
     w.all = 2;
     CHECK(ask(w) == Error::BadArgument && b.balanced());
     w.all = 0;

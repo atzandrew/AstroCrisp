@@ -62,17 +62,17 @@ return (a.access & b.access & G57_WRITES) != 0u;
 == Nobody waits at surfaces
 file: g57_sched.hpp
 <<<<
-const bool free = !s->open_waits && !s->clean_late;
+const bool free = !s->open_waits && !s->clean_late &&
 ====
-const bool free = !s->clean_late;
+const bool free = !s->clean_late &&
 >>>>
 
 == It starts before its caches are clean
 file: g57_sched.hpp
 <<<<
-const bool free = !s->open_waits && !s->clean_late;
+const bool free = !s->open_waits && !s->clean_late &&
 ====
-const bool free = !s->open_waits;
+const bool free = !s->open_waits &&
 >>>>
 
 == A submission is admitted before its points are reached
@@ -129,10 +129,10 @@ const bool all = over || caches(*s, s->ranges, kPiece);
 == The CPU's caches are emptied though the GPU never began
 file: g57_sched.hpp
 <<<<
-        if (over && !s->gpu_start) s->at_range = 2u * s->ranges;
+        if (over && !s->gpu_start && (s->items || s->record.result != G57_OK)) s->at_range = 2u * s->ranges;
 
 ====
-        if (over && !s->gpu_start) s->at_range = s->ranges;
+        if (over && !s->gpu_start && (s->items || s->record.result != G57_OK)) s->at_range = s->ranges;
 
 >>>>
 
@@ -323,19 +323,19 @@ file: g57_sched.hpp
 == A closed queue doesn't cancel
 file: g57_sched.hpp
 <<<<
-if (s->state == SubmissionState::Queued) end(*s, G57_CANCELLED);
+ : s->state == SubmissionState::Queued && q->closing) end(
 ====
-;
+ : false) end(
 >>>>
 
 == No signals after a failure
 file: g57_sched.hpp
 <<<<
-        for (uint32_t i = 0u; i < s.signals; ++i)
-            raise(
+            for (uint32_t i = 0u; i < d->signals; ++i) {
+                raise(
 ====
-        for (uint32_t i = 0u; r.result == G57_OK && i < s.signals; ++i)
-            raise(
+            for (uint32_t i = 0u; d->record.result == G57_OK && i < d->signals; ++i) {
+                raise(
 >>>>
 
 == `finished` goes by the last that ended
@@ -356,7 +356,7 @@ file: g57_sched.hpp
                 if (run_.s || broken_) {
                     os_.lock(work);
                     for (uint32_t i = 0u; run_.s && i < run_.s->surfaces; ++i)
-                        for (SurfaceUse *u = run_.s->surface[i].surface->users; u && u->submission != run_.s; u = u->next)
+                        for (SurfaceUse *u = run_.s->surface[i].newer; u; u = u->newer)
                             u->submission->open_waits = 0u;
                     os_.unlock(work);
                     return false;
@@ -366,12 +366,12 @@ file: g57_sched.hpp
 == The life of the connection isn't looked at where a submission is queued
 file: g57_sched.hpp
 <<<<
-        os_.lock(work);
-        e = may_submit(c, q);
-
+        if (e == Error::Ok) e = may_submit(*s);
+        if (e == Error::Ok) {
+            s->state
 ====
-        os_.lock(work);
-
+        if (e == Error::Ok) {
+            s->state
 >>>>
 
 == Each connection has an account of its own
@@ -406,15 +406,11 @@ file: g57_sched.hpp
 test: sched threads
 says: data race
 <<<<
-        os_.lock(work);
-        const Error e = living(c);
-        if (e == Error::Ok && value > t.value) {
+        } else if (e == Error::Ok && value > t.value) {
             raise(t, value);
 ====
-        const Error e = Error::Ok;
-        if (value > t.value) raise(t, value);
-        os_.lock(work);
-        if (living(c) == Error::Ok) {
+        } else if (e == Error::Ok && value > t.value) {
+            os_.unlock(work), raise(t, value), os_.lock(work);
 >>>>
 
 == Caches are cleaned with the lock held
@@ -428,4 +424,288 @@ says: with a lock held
         last_ = s->connection->account;
         const bool all = caches(*s, over ? 2u * s->ranges : s->ranges, kPiece);
         os_.unlock(work);
+>>>>
+
+== What is to be cancelled doesn't wait for its points
+file: g57_sched.hpp
+<<<<
+n->before == Before::Bad && n->state == SubmissionState::Admitted;)
+====
+n->before == Before::Bad && !ended(*n);)
+>>>>
+
+== Nor if the one before it is long gone
+file: g57_sched.hpp
+<<<<
+if (s->state == SubmissionState::Admitted ? s->before == Before::Bad : 
+====
+if (!ended(*s) && s->before == Before::Bad ? true : 
+>>>>
+
+== What is to be cancelled is forgotten when it is admitted
+file: g57_sched.hpp
+<<<<
+        if (s.before == Before::Bad) q.broken = true;
+====
+        
+>>>>
+
+== A failure goes only to the next one
+file: g57_sched.hpp
+<<<<
+        const Before how = result == G57_OK ? Before::Good : Before::Bad;
+====
+        const Before how = result == G57_OK || result == G57_CANCELLED ? Before::Good : Before::Bad;
+>>>>
+
+== A queue doesn't keep its last result
+file: g57_sched.hpp
+<<<<
+        if (s.number == q.accepted) q.newest = how;
+====
+        if (s.number == q.accepted) q.newest = Before::Good;
+>>>>
+
+== A further part begins beside the one before it
+file: g57_sched.hpp
+<<<<
+ && s->before == Before::Good;
+====
+ && s->before != Before::Bad;
+>>>>
+
+== Signals come when a submission is done and not in the order of the queue
+file: g57_sched.hpp
+<<<<
+        if (q.first != &s) return nullptr;
+====
+        
+>>>>
+
+== A submission without items goes before the others
+file: g57_sched.hpp
+<<<<
+                    if (!s->items && free && !earlier) {
+====
+                    if (!s->items && free) {
+>>>>
+
+== A submission without items leaves the caches alone
+file: g57_sched.hpp
+<<<<
+        if (over && !s->gpu_start && (s->items || s->record.result != G57_OK)) s->at_range
+====
+        if (over && !s->gpu_start) s->at_range
+>>>>
+
+== Who waits for an admission isn't woken
+file: g57_sched.hpp
+<<<<
+        if (q.connection->for_admission) os_.wake(q.connection);
+====
+        
+>>>>
+
+== An event that goes back is asked again
+file: g57_sched.hpp
+<<<<
+            s.wait[i].value = 0u;
+====
+            
+>>>>
+
+== Nobody asks to be told of an event
+file: g57_sched.hpp
+<<<<
+        if (e == Error::Ok && !listen(s->wait, s->waits)) e = Error::NoMemory;
+====
+        
+>>>>
+
+== After the first change nobody asks again
+file: g57_sched.hpp
+<<<<
+            const Ask a = e->waits ? listen(*e, seen) : Ask::Known;
+            if (a >= Ask::Later)
+====
+            const Ask a = Ask::Known;
+            if (a >= Ask::Later)
+>>>>
+
+== No second try to hear of an event
+file: g57_sched.hpp
+<<<<
+            if (a >= Ask::Later) look_later(*e);
+====
+                
+>>>>
+
+== An event is called with the lock held
+file: g57_sched.hpp
+<<<<
+            os_.unlock(work); /* the caller has a reference, so the event stays */
+            os_.event_signal(t.event->of, value);
+            os_.lock(work);
+====
+            os_.event_signal(t.event->of, value);
+>>>>
+
+== The event goes while somebody was asked to tell of it
+file: g57_sched.hpp
+<<<<
+        if (e.timelines || e.requests) return false;
+====
+        if (e.timelines) return false;
+>>>>
+
+== A reader overtakes a writer that waits
+file: g57_sched.hpp
+<<<<
+        if (!f.waiting) f.waiting = &u;
+        ++u.submission->open_waits;
+        go_on(f);
+====
+        if (!f.waiting) f.waiting = &u;
+        ++u.submission->open_waits;
+        if (!(u.access & G57_WRITES) && !f.written && f.waiting != &u) ++f.going, u.waits = false, --u.submission->open_waits, f.newest = u.older, u.older->newer = nullptr;
+        else go_on(f);
+>>>>
+
+== Nobody pays for submissions
+file: g57_sched.hpp
+<<<<
+            a.bytes += s->bytes, bytes_ += s->bytes, ++count_.submissions;
+====
+            a.bytes += 0u * s->bytes, ++count_.submissions, s->bytes += 0u;
+>>>>
+
+== Nobody is told that a connection is gone
+file: g57_sched.hpp
+<<<<
+        os_.wake(&accounts_);
+        const bool last
+====
+        const bool last
+>>>>
+
+== Who waits for a place isn't told that the GPU is gone
+file: g57_sched.hpp
+<<<<
+        os_.wake(&halting_), os_.wake(&accounts_);
+====
+        os_.wake(&halting_);
+>>>>
+
+== One more than allowed after waiting
+file: g57_sched.hpp
+<<<<
+!a || a->connections < kConnections ?
+====
+!a || a->connections < kConnections + (w == Woken::TimedOut) ?
+>>>>
+
+== A closing connection of another program counts
+file: g57_sched.hpp
+<<<<
+while (c && !(c->account == &a && c->life != Life::Open))
+====
+while (c && !(c->account == &a || c->life != Life::Open))
+>>>>
+
+== Opening can't be interrupted
+file: g57_sched.hpp
+<<<<
+: w == Woken::Aborted ? Error::Aborted : Error::Busy;
+====
+: Error::Busy;
+>>>>
+
+== A program with too many connections is refused though one is going
+file: g57_sched.hpp
+<<<<
+: !closing(*a) ? Error::NoResources :
+====
+: a ? Error::NoResources :
+>>>>
+
+== After telling of an event its value is looked at again
+file: g57_sched.hpp
+<<<<
+            const uint64_t seen = os_.event_value(of);
+            tell(*e);
+====
+            tell(*e);
+            const uint64_t seen = os_.event_value(of);
+>>>>
+
+== The finisher tells first and looks then
+file: g57_sched.hpp
+<<<<
+            const uint64_t seen = os_.event_value(v.of);
+            tell(v);
+====
+            tell(v);
+            const uint64_t seen = os_.event_value(v.of);
+>>>>
+
+== Who begins to wait doesn't look again after asking
+file: g57_sched.hpp
+<<<<
+                if (!listen(p, n)) e = Error::NoMemory;
+                continue;
+====
+                if (!listen(p, n)) e = Error::NoMemory;
+                if (e != Error::Busy) continue;
+>>>>
+
+== One request is enough whatever its value
+file: g57_sched.hpp
+<<<<
+            if (e.asked[i] <= value) return true;
+====
+            return true;
+>>>>
+
+== An event set back and forth piles up requests
+file: g57_sched.hpp
+<<<<
+        if (e.requests == kAsked) return Ask::Later;
+====
+        if (e.requests == kAsked) --e.requests;
+>>>>
+
+== Nobody looks for an event with too many requests
+file: g57_sched.hpp
+<<<<
+                if (a == Ask::Later) look_later(*e);
+
+====
+
+>>>>
+
+== The finisher looks for ever after an event that is gone
+file: g57_sched.hpp
+<<<<
+        bool again = false;
+        Event *gone
+====
+        bool again = deaf_ && !events_;
+        Event *gone
+>>>>
+
+== An event that goes while there is no memory to ask is never dropped
+file: g57_sched.hpp
+<<<<
+            if (unused(v)) gone = &v;
+
+====
+
+>>>>
+
+== Nor if who was told of it finds no memory
+file: g57_sched.hpp
+<<<<
+            last = a != Ask::Sent && unused(*e);
+====
+            last = a == Ask::Known && unused(*e);
 >>>>

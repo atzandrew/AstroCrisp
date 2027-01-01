@@ -226,7 +226,12 @@ G57 = {"NEW_MEMORY": "__ZN24IOBufferMemoryDescriptor17inTaskWithOptionsEP4taskjm
        "TASK_DEALLOCATE": "_task_deallocate", "TASK_HAS_ENTITLEMENT": "_IOTaskHasEntitlement", "SURFACE_ROOT": "_gIOSurfaceRoot",
        "SURFACE_USE": "__ZN9IOSurface19increment_use_countEv", "SURFACE_UNUSE": "__ZN9IOSurface19decrement_use_countEv",
        "NEW_FENCE": "__ZN9IOSurface11createFenceEPP7IOFencejjPFvPvS3_PS_iES3_S3_j", "END_FENCE": "__ZN7IOFence8completeEi",
-       "NEW_ACCELERATOR": "__ZN13IOSurfaceRoot27generateUniqueAcceleratorIDEPv"}
+       "NEW_ACCELERATOR": "__ZN13IOSurfaceRoot27generateUniqueAcceleratorIDEPv", "SURFACE_LIMITS": "__ZN13IOSurfaceRoot12updateLimitsEjjjjj",
+       "SURFACE_WRITTEN": "__ZN9IOSurface19deviceUnlockSurfaceEj", "WAIT_FOR_SERVICE": "__ZN9IOService22waitForMatchingServiceEP12OSDictionaryy",
+       "RANGE_OF_TASK": "__ZN18IOMemoryDescriptor16withAddressRangeEyyjP4task", "EVENT_OF_TASK": "__ZN20IOSurfaceSharedEvent14retainFromTaskEP4taskj",
+       "EVENT_VALUE": "__ZNK20IOSurfaceSharedEvent17getCompletedValueEv", "EVENT_SIGNAL": "__ZN20IOSurfaceSharedEvent15signalCompletedEy",
+       "EVENT_NOTIFY": "__ZN20IOSurfaceSharedEvent14notifyListenerEP28IOSurfaceSharedEventListeneryyP8OSObjectPFvS3_PS_yyE",
+       "NEW_LISTENER": "__ZN28IOSurfaceSharedEventListener8listenerE22thread_call_priority_t"}
 
 
 def g57_addresses(symbols: dict[str, int]) -> str:
@@ -250,6 +255,8 @@ def check_g57(folders: tuple[Path, ...]) -> None:
             if old.search(name):
                 raise SystemExit(f"build.py: kext/g57 must not have {name}: {way}")
             found = next((p for d in (file.parent, *folders) if (p := (d / name).resolve()).is_file()), None)
+            if not found and name == "vma2_kpi_slots.hpp":  # only numbers, and Malum's script makes it later
+                continue
             if not found:
                 raise SystemExit(f"build.py: {name} is not there: {way}")
             todo.append((found, f"{way} -> {name}"))

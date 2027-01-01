@@ -5,16 +5,16 @@
 file: g57_submit.hpp
 test: calls
 <<<<
-    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+    if (h.version != G57_VERSION || h.flags & ~uint32_t{G57_CONTINUES} || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
 ====
-    if (h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+    if (h.flags & ~uint32_t{G57_CONTINUES} || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
 >>>>
 
-== A reserved field of the head
+== Unknown flags of the head
 file: g57_submit.hpp
 test: calls
 <<<<
-    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+    if (h.version != G57_VERSION || h.flags & ~uint32_t{G57_CONTINUES} || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
 ====
     if (h.version != G57_VERSION || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
 >>>>
@@ -23,36 +23,36 @@ test: calls
 file: g57_submit.hpp
 test: calls
 <<<<
-    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+    if (h.version != G57_VERSION || h.flags & ~uint32_t{G57_CONTINUES} || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
 ====
-    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS + 1u || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+    if (h.version != G57_VERSION || h.flags & ~uint32_t{G57_CONTINUES} || h.items > G57_ITEMS + 1u || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
 >>>>
 
 == 33 points to wait for
 file: g57_submit.hpp
 test: calls
 <<<<
-    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+    if (h.version != G57_VERSION || h.flags & ~uint32_t{G57_CONTINUES} || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
 ====
-    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS + 1u || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+    if (h.version != G57_VERSION || h.flags & ~uint32_t{G57_CONTINUES} || h.items > G57_ITEMS || h.waits > G57_POINTS + 1u || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
 >>>>
 
 == 33 points to signal
 file: g57_submit.hpp
 test: calls
 <<<<
-    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+    if (h.version != G57_VERSION || h.flags & ~uint32_t{G57_CONTINUES} || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
 ====
-    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS + 1u || h.surfaces > G57_SURFACES ||
+    if (h.version != G57_VERSION || h.flags & ~uint32_t{G57_CONTINUES} || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS + 1u || h.surfaces > G57_SURFACES ||
 >>>>
 
-== 65 surfaces
+== 257 surfaces
 file: g57_submit.hpp
 test: calls
 <<<<
-    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+    if (h.version != G57_VERSION || h.flags & ~uint32_t{G57_CONTINUES} || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
 ====
-    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES + 1u ||
+    if (h.version != G57_VERSION || h.flags & ~uint32_t{G57_CONTINUES} || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES + 1u ||
 >>>>
 
 == 1025 ranges
@@ -91,11 +91,11 @@ test: calls
     if (bytes > ranges_at + h.ranges * sizeof(g57_range)) return Error::BadArgument;
 >>>>
 
-== A reserved field of a point
+== An admission or a kind in a point of a submission
 file: g57_submit.hpp
 test: calls
 <<<<
-        if (at<g57_point>(points, i).zero) return Error::BadArgument;
+        if (at<g57_point>(points, i).kind != G57_REACHED) return Error::BadArgument;
 ====
         (void)0;
 >>>>
@@ -259,27 +259,27 @@ test: calls
 file: g57_submit.hpp
 test: calls
 <<<<
-        if (r.memory->cpu != G57_CACHED || r.offset > r.memory->range.bytes || r.bytes > r.memory->range.bytes - r.offset)
+        if (r.memory->cpu != G57_CACHED || r.offset > r.memory->range.size() || r.bytes > r.memory->range.size() - r.offset)
 ====
-        if (r.offset > r.memory->range.bytes || r.bytes > r.memory->range.bytes - r.offset)
+        if (r.offset > r.memory->range.size() || r.bytes > r.memory->range.size() - r.offset)
 >>>>
 
 == Offset behind the end
 file: g57_submit.hpp
 test: calls
 <<<<
-        if (r.memory->cpu != G57_CACHED || r.offset > r.memory->range.bytes || r.bytes > r.memory->range.bytes - r.offset)
+        if (r.memory->cpu != G57_CACHED || r.offset > r.memory->range.size() || r.bytes > r.memory->range.size() - r.offset)
 ====
-        if (r.memory->cpu != G57_CACHED || r.bytes > r.memory->range.bytes - r.offset)
+        if (r.memory->cpu != G57_CACHED || r.bytes > r.memory->range.size() - r.offset)
 >>>>
 
 == Offset and size overflow
 file: g57_submit.hpp
 test: calls
 <<<<
-        if (r.memory->cpu != G57_CACHED || r.offset > r.memory->range.bytes || r.bytes > r.memory->range.bytes - r.offset)
+        if (r.memory->cpu != G57_CACHED || r.offset > r.memory->range.size() || r.bytes > r.memory->range.size() - r.offset)
 ====
-        if (r.memory->cpu != G57_CACHED || r.offset > r.memory->range.bytes || r.offset + r.bytes > r.memory->range.bytes)
+        if (r.memory->cpu != G57_CACHED || r.offset > r.memory->range.size() || r.offset + r.bytes > r.memory->range.size())
 >>>>
 
 == Writing tables by a range
@@ -306,7 +306,7 @@ test: calls
 file: g57_submit.hpp
 test: calls
 <<<<
-            s->surface[k].access |= u.access;
+            last->access |= u.access;
 ====
             
 >>>>
@@ -315,26 +315,26 @@ test: calls
 file: g57_submit.hpp
 test: calls
 <<<<
-            s->surface[k].access |= u.access;
+            last->access |= u.access;
             release(os, u.memory->object);
 ====
-            s->surface[k].access |= u.access;
+            last->access |= u.access;
 >>>>
 
 == One surface by two handles
 file: g57_submit.hpp
 test: calls
 <<<<
-        while (k < s->surfaces && s->surface[k].surface != u.memory->surface)
+        if (last && last->surface == u.surface) {
 ====
-        while (k < s->surfaces && s->surface[k].memory != u.memory)
+        if (last && last->memory == u.memory) {
 >>>>
 
 == Ranges are not sorted
 file: g57_submit.hpp
 test: calls
 <<<<
-    sort(s->range, h.ranges);
+    sort(s->range, h.ranges, [](const CacheRange &a, const CacheRange &b) noexcept { return a.memory != b.memory ? a.memory < b.memory : a.offset < b.offset; });
 ====
 
 >>>>
@@ -470,7 +470,7 @@ test: calls
 file: g57_submit.hpp
 test: calls
 <<<<
-    return m.surface && state != G57_PURGE_ASK ? Error::NotAllowed : Error::Ok;
+    return (m.surface || m.imported) && state != G57_PURGE_ASK ? Error::NotAllowed : Error::Ok;
 ====
     return false ? Error::NotAllowed : Error::Ok;
 >>>>
@@ -493,11 +493,11 @@ test: calls
     if (!n || in.all > 1u) return Error::BadArgument;
 >>>>
 
-== A reserved field of a point of wait
+== An unknown kind of a point of wait
 file: g57_submit.hpp
 test: calls
 <<<<
-        if (in.point[i].zero) return Error::BadArgument;
+        if (in.point[i].kind > G57_ADMITTED) return Error::BadArgument;
 ====
         ;
 >>>>
@@ -628,4 +628,98 @@ test: calls threads
 ====
         s->range[i] = {reinterpret_cast<Memory *>(take(in.handle, Kind::Memory)), in.offset, in.bytes, in.access};
     }
+>>>>
+
+== Surfaces are not sorted
+file: g57_submit.hpp
+test: calls
+<<<<
+    sort(s->surface, h.surfaces, [](const SurfaceUse &a, const SurfaceUse &b) noexcept { return a.surface < b.surface; });
+====
+    
+>>>>
+
+== The sort leaves out the last one
+file: g57_submit.hpp
+test: calls
+<<<<
+    while (n > 1u) {
+====
+    while (n > 2u) {
+>>>>
+
+== A submission that waits for its own queue
+file: g57_submit.hpp
+test: calls
+<<<<
+        if (&s->wait[i].timeline->object == &s->queue->object) e = Error::BadArgument;
+====
+        {}
+>>>>
+
+== A queue as a point to signal
+file: g57_submit.hpp
+test: calls
+<<<<
+        Object *o = i < h.waits ? handles.take(in.timeline, Kind::Queue) : nullptr;
+====
+        Object *o = handles.take(in.timeline, Kind::Queue);
+>>>>
+
+== A timeline is admitted
+file: g57_submit.hpp
+test: calls
+<<<<
+        Object *o = admitted ? nullptr : handles.take(in.point[i].timeline, Kind::Timeline);
+====
+        Object *o = handles.take(in.point[i].timeline, Kind::Timeline);
+>>>>
+
+== CONTINUES is forgotten
+file: g57_submit.hpp
+test: calls
+<<<<
+    s->continues = h.flags & G57_CONTINUES;
+====
+    
+>>>>
+
+== Purging a program's own pages
+file: g57_submit.hpp
+test: calls
+<<<<
+    return (m.surface || m.imported) && state !=
+====
+    return m.surface && state !=
+>>>>
+
+== An import that isn't at a page
+file: g57_submit.hpp
+test: calls
+<<<<
+!in.cpu || in.cpu % G57_PAGE || in.cpu > ~in.bytes
+====
+!in.cpu || in.cpu > ~in.bytes
+>>>>
+
+== An import around the end of the addresses
+file: g57_submit.hpp
+test: calls
+<<<<
+!in.cpu || in.cpu % G57_PAGE || in.cpu > ~in.bytes
+====
+!in.cpu || in.cpu % G57_PAGE
+>>>>
+
+== An import larger than one piece may be
+file: g57_submit.hpp
+test: calls
+<<<<
+in.cpu > ~in.bytes) return Error::BadArgument;
+    const Error e = check_place(in.address, in.bytes);
+    return e == Error::Ok && in.bytes > largest ? Error::NoResources : e;
+====
+in.cpu > ~in.bytes) return Error::BadArgument;
+    const Error e = check_place(in.address, in.bytes);
+    return (void)largest, e;
 >>>>

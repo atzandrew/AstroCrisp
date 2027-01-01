@@ -1,0 +1,19 @@
+the view's first level is forgotten|.texture = p.texture, .level = t->view.first_level + (uint32_t)level,|.texture = p.texture, .level = (uint32_t)level,
+the view's first slice is forgotten|t->view.first_layer + (uint32_t)slice},|(uint32_t)slice},
+the stencil is taken for the depth|return stencil ? (struct plane){&t->stencil, t->stencil_pixels}|return 0 ? (struct plane){&t->stencil, t->stencil_pixels}
+rows of two planes at once|(two && (!which \|\| which == 3))|0
+slices beyond the view|slice >= t->view.layers \|\| o.z|o.z
+levels beyond the view|level >= t->view.levels \|\| (volume|(volume
+64 bits are cut to 32|return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;|return (uint32_t)n;
+a fill beyond the buffer|if (!r \|\| range.length > to.bytes) {|if (!r) {
+a copy beyond the target|size > from.bytes \|\| size > to.bytes|size > from.bytes
+offsets beyond the buffer|if (!r \|\| offset > length) return NULL;|if (!r) return NULL;
+down is up|else if (up) [self copy|else if (1) [self copy
+only the first plane is copied|stencil < (a->stencil.format ? 2 : 1)|stencil < 1
+a volume goes on into the next slices|if (n[2] > 1 && volumes != (slices > 1 ? 0 : 2)) {|if (0) {
+whole textures begin at the first level|const uint32_t left[2] = {levels[0] - skip[0], levels[1] - skip[1]};|const uint32_t left[2] = {levels[0] - skip[0], levels[1] - skip[1]}; skip[0] = skip[1] = 0;
+levels of other sizes are copied|if (size[0][0] != size[1][0] \|\| size[0][1] != size[1][1] \|\| size[0][2] != size[1][2])|if (0)
+mipmaps of every format|!(f->can & MALI_CAN_FILTER) \|\| f->depth \|\| f->compressed|0
+a full unit is the end|i_ < 3; i_++|i_ < 1; i_++
+the command buffer is kept for ever|    g57m_drop(e.commands);|
+the memory's end is taken for the buffer's|const NSUInteger length = [b length];|const NSUInteger length = r ? r->bytes : 0;

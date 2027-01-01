@@ -1,0 +1,196 @@
+A phi in memory is copied from slot to slot. Through registers all of a block were live at the same time, and what was spilled before came back
+
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -1056,6 +1056,140 @@
+ }
+ 
+ /*
++ * Lower the phis whose value is in memory: copy from slot to slot along each
++ * edge, one after the other. Through registers, all of a block's would be live
++ * at the same time, as many as there are, and what the spilling in SSA form
++ * has won would be lost.
++ *
++ * A slot can be read by another phi of the same block, which wants what was in
++ * it before. So a copy waits until nobody needs its destination any more. Where
++ * they wait for each other in a circle, one destination goes to a register.
++ *
++ * The block's other phis have to be lowered already, as they may read a slot
++ * that is written here.
++ */
++static void
++bi_lower_memory_phis(bi_context *ctx, bi_block *block)
++{
++   unsigned count = 0;
++
++   /* The moves of the other phis are between them */
++   bi_foreach_instr_in_block(block, I)
++      count += I->op == BI_OPCODE_PHI;
++
++   if (!count)
++      return;
++
++   bi_instr **phis = calloc(count, sizeof(*phis));
++   bi_index *from = calloc(count, sizeof(*from));
++   bool *done = calloc(count, sizeof(*done));
++   struct hash_table_u64 *readers = _mesa_hash_table_u64_create(NULL);
++
++   const unsigned preds = bi_num_predecessors(block);
++   count = 0;
++   bi_foreach_instr_in_block(block, I) {
++      if (I->op == BI_OPCODE_PHI)
++         phis[count++] = I;
++   }
++
++   bi_foreach_predecessor(block, pred) {
++      unsigned p = bi_predecessor_index(block, *pred), left = count;
++      assert(bi_num_successors(*pred) == 1 || preds == 1 && "critical edge");
++      bi_builder b = bi_init_builder(ctx, bi_num_successors(*pred) == 1
++                                             ? bi_after_block_logical(*pred)
++                                             : bi_before_block(block));
++
++      /* How many wait to read a slot. Slots begin at 0, keys at 1 */
++      _mesa_hash_table_u64_clear(readers);
++
++      for (unsigned i = 0; i < count; ++i) {
++         from[i] = phis[i]->src[p];
++         done[i] = from[i].memory && from[i].value == phis[i]->dest[0].value;
++         left -= done[i];
++
++         if (from[i].memory && !done[i]) {
++            uint64_t key = (uint64_t)from[i].value + 1;
++            uintptr_t n =
++               (uintptr_t)_mesa_hash_table_u64_search(readers, key);
++            _mesa_hash_table_u64_insert(readers, key, (void *)(n + 1));
++         }
++      }
++
++      while (left) {
++         bool progress = false;
++
++         for (unsigned i = 0; i < count; ++i) {
++            const unsigned to = phis[i]->dest[0].value;
++
++            if (done[i] ||
++                _mesa_hash_table_u64_search(readers, (uint64_t)to + 1))
++               continue;
++
++            const unsigned words = phis[i]->table ? phis[i]->table : 1;
++            bi_index value = from[i];
++
++            if (from[i].memory) {
++               value = bi_temp(ctx);
++               bi_load_tl(&b, words * 32, value, from[i].value);
++
++               uint64_t key = (uint64_t)from[i].value + 1;
++               uintptr_t n =
++                  (uintptr_t)_mesa_hash_table_u64_search(readers, key);
++               if (n > 1)
++                  _mesa_hash_table_u64_insert(readers, key, (void *)(n - 1));
++               else
++                  _mesa_hash_table_u64_remove(readers, key);
++            } else if (from[i].type != BI_INDEX_NORMAL) {
++               value = bi_temp(ctx);
++               for (unsigned w = 0; w < words; ++w) {
++                  bi_index word = value;
++                  word.offset += w;
++                  /* MOV of immediate needs lowering on Valhall */
++                  if (ctx->arch >= 9 && from[i].type == BI_INDEX_CONSTANT)
++                     bi_iadd_imm_i32_to(&b, word,
++                                        bi_fau(BIR_FAU_IMMEDIATE | 0, false),
++                                        w == 0 ? from[i].value : 0);
++                  else
++                     bi_mov_i32_to(&b, word, from[i]);
++               }
++            }
++
++            bi_store_tl(&b, words * 32, value, to);
++            done[i] = progress = true;
++            left--;
++         }
++
++         if (progress)
++            continue;
++
++         /* A circle. Who reads this slot takes the register from now on */
++         unsigned first = 0;
++         while (done[first])
++            first++;
++
++         const unsigned slot = phis[first]->dest[0].value;
++         const unsigned words = phis[first]->table ? phis[first]->table : 1;
++         bi_index kept = bi_temp(ctx);
++         bi_load_tl(&b, words * 32, kept, slot);
++
++         for (unsigned i = 0; i < count; ++i) {
++            if (!done[i] && from[i].memory && from[i].value == slot)
++               from[i] = kept;
++         }
++         _mesa_hash_table_u64_remove(readers, (uint64_t)slot + 1);
++      }
++   }
++
++   for (unsigned i = 0; i < count; ++i)
++      bi_remove_instruction(phis[i]);
++
++   _mesa_hash_table_u64_destroy(readers);
++   free(phis);
++   free(from);
++   free(done);
++}
++
++/*
+  * Brainless out-of-SSA pass. The eventual goal is to go out-of-SSA after RA and
+  * coalesce implicitly with biased colouring in a tree scan allocator. For now,
+  * this should be good enough for LCRA.
+@@ -1065,7 +1199,6 @@
+ {
+    bi_index zero = bi_fau(BIR_FAU_IMMEDIATE | 0, false);
+    unsigned first_reg = ctx->ssa_alloc;
+-   bool allow_propagate;
+ 
+    /* Trivially lower phis */
+    bi_foreach_block(ctx, block) {
+@@ -1073,6 +1206,9 @@
+          if (I->op != BI_OPCODE_PHI)
+             break;
+ 
++         if (I->dest[0].memory)
++            continue;
++
+          unsigned words = I->table ? I->table : 1;
+          assert(words >= 1 && words <= 4);
+ 
+@@ -1108,13 +1244,8 @@
+          }
+ 
+          /* Replace the phi with a move */
+-         allow_propagate = true;
+          bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
+-         if (I->dest[0].memory) {
+-            /* dest was spilled to memory */
+-            bi_store_tl(&b, words * 32, reg, I->dest[0].value);
+-            allow_propagate = false;
+-         } else if (ctx->arch >= 9 && reg.type == BI_INDEX_CONSTANT)
++         if (ctx->arch >= 9 && reg.type == BI_INDEX_CONSTANT)
+             /* MOV of immediate needs lowering on Valhall */
+             bi_iadd_imm_i32_to(&b, I->dest[0], zero, reg.value);
+          else
+@@ -1127,7 +1258,7 @@
+           * possible in the next pass.
+           */
+          bi_foreach_instr_in_block_rev(block, prop) {
+-            if (prop->op == BI_OPCODE_PHI || !allow_propagate)
++            if (prop->op == BI_OPCODE_PHI)
+                break;
+ 
+             bi_foreach_src(prop, s) {
+@@ -1137,6 +1268,8 @@
+             }
+          }
+       }
++
++      bi_lower_memory_phis(ctx, block);
+    }
+ 
+    /* Try to locally propagate the moves we created. We need to be extra

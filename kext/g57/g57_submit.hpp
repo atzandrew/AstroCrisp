@@ -42,10 +42,15 @@ inline Error check_queue(uint32_t rights, uint64_t priority) noexcept {
     if (priority > G57_HIGHEST_PRIORITY) return Error::BadArgument;
     return priority == G57_HIGHEST_PRIORITY && rights != G57_DISPLAY ? Error::NotAllowed : Error::Ok;
 }
-/* A surface's pages belong to all who have it, and IOSurface has a state of its own for them */
+inline Error check_import(const g57_import &in, uint64_t largest) noexcept {
+    if (in.zero || in.writes > 1u || !in.cpu || in.cpu % G57_PAGE || in.cpu > ~in.bytes) return Error::BadArgument;
+    const Error e = check_place(in.address, in.bytes);
+    return e == Error::Ok && in.bytes > largest ? Error::NoResources : e;
+}
+/* A surface's pages belong to all who have it, and IOSurface has a state of its own for them. Imported ones are the program's own */
 inline Error check_purge(const Memory &m, uint64_t state) noexcept {
     if (state > G57_PURGE_EMPTY) return Error::BadArgument;
-    return m.surface && state != G57_PURGE_ASK ? Error::NotAllowed : Error::Ok;
+    return (m.surface || m.imported) && state != G57_PURGE_ASK ? Error::NotAllowed : Error::Ok;
 }
 
 template <class Os> void drop_points(Os &os, const Point *p, uint32_t n) noexcept {
@@ -57,13 +62,14 @@ template <class Os, class Lock> Error read_wait(Os &os, Handles &handles, Lock &
     const uint32_t n = in.points;
     if (!n || n > G57_WAIT_POINTS || in.all > 1u) return Error::BadArgument;
     for (uint32_t i = 0u; i < n; ++i)
-        if (in.point[i].zero) return Error::BadArgument;
+        if (in.point[i].kind > G57_ADMITTED) return Error::BadArgument;
     bool good = true;
     os.lock(lock);
     for (uint32_t i = 0u; i < n; ++i) {
-        Object *o = handles.take(in.point[i].timeline, Kind::Timeline);
+        const bool admitted = in.point[i].kind == G57_ADMITTED; /* which only a queue has */
+        Object *o = admitted ? nullptr : handles.take(in.point[i].timeline, Kind::Timeline);
         if (!o) o = handles.take(in.point[i].timeline, Kind::Queue);
-        out[i] = {reinterpret_cast<Timeline *>(o), in.point[i].value};
+        out[i] = {reinterpret_cast<Timeline *>(o), in.point[i].value, admitted};
         good &= o != nullptr;
     }
     os.unlock(lock);
@@ -91,28 +97,41 @@ inline bool item(const g57_item &i, uint32_t n) noexcept {
     return i.kind == G57_PASS && chain(i.fragment) && (i.first ? chain(i.first) && i.heap : !i.heap);
 }
 
-/* By memory and offset. Programs list up to 1,024, mostly in order already */
-inline void sort(CacheRange *r, uint32_t n) noexcept {
-    for (uint32_t i = 1u; i < n; ++i) {
-        const CacheRange v = r[i];
-        uint32_t k = i;
-        for (; k && (r[k - 1u].memory > v.memory || (r[k - 1u].memory == v.memory && r[k - 1u].offset > v.offset)); --k)
-            r[k] = r[k - 1u];
-        r[k] = v;
+/* A heap sort, as a program chooses the order and the time must not depend on it */
+template <class T, class Less> void sort(T *list, uint32_t n, Less less) noexcept {
+    const auto sink = [&](uint32_t at, uint32_t end) noexcept {
+        const T v = list[at];
+        for (uint32_t k; (k = 2u * at + 1u) < end; list[at] = list[k], at = k) {
+            if (k + 1u < end && less(list[k], list[k + 1u])) ++k;
+            if (!less(v, list[k])) break;
+        }
+        list[at] = v;
+    };
+    for (uint32_t i = n / 2u; i--;)
+        sink(i, n);
+    while (n > 1u) {
+        const T v = list[--n];
+        list[n] = list[0], list[0] = v;
+        sink(0u, n);
     }
 }
 } // namespace request
 
+/* All that the GPU has used. Without a lock */
+template <class Os> void let_go(Os &os, Submission &s) noexcept {
+    for (uint32_t i = 0u; i < s.items; ++i)
+        if (s.item[i].heap) release(os, s.item[i].heap->object);
+    drop_points(os, s.wait, s.waits);
+    for (uint32_t i = 0u; i < s.surfaces; ++i)
+        if (s.surface[i].memory) release(os, s.surface[i].memory->object);
+    for (uint32_t i = 0u; i < s.ranges; ++i)
+        if (s.range[i].memory) release(os, s.range[i].memory->object);
+    s.items = s.waits = s.surfaces = s.ranges = 0u;
+}
 /* Gives references and memory back. Without a lock. Also for one that is only half made */
 template <class Os> void drop_submission(Os &os, Submission *s) noexcept {
-    for (uint32_t i = 0u; i < s->items; ++i)
-        if (s->item[i].heap) release(os, s->item[i].heap->object);
-    drop_points(os, s->wait, s->waits);
+    let_go(os, *s);
     drop_points(os, s->signal, s->signals);
-    for (uint32_t i = 0u; i < s->surfaces; ++i)
-        if (s->surface[i].memory) release(os, s->surface[i].memory->object);
-    for (uint32_t i = 0u; i < s->ranges; ++i)
-        if (s->range[i].memory) release(os, s->range[i].memory->object);
     if (s->queue) release(os, s->queue->object);
     os.release(s, s->bytes);
 }
@@ -126,7 +145,7 @@ Error read_submission(Os &os, Handles &handles, Lock &lock, Connection &connecti
     if (bytes < kSmallestRequest) return Error::BadArgument;
     const auto *const base = static_cast<const uint8_t *>(copy);
     const auto h = at<g57_submit>(base, 0u);
-    if (h.version != G57_VERSION || h.zero || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
+    if (h.version != G57_VERSION || h.flags & ~uint32_t{G57_CONTINUES} || h.items > G57_ITEMS || h.waits > G57_POINTS || h.signals > G57_POINTS || h.surfaces > G57_SURFACES ||
         h.ranges > G57_RANGES)
         return Error::BadArgument;
     /* The counts are small now, so nothing overflows. Pointers only after the size is right */
@@ -138,7 +157,7 @@ Error read_submission(Os &os, Handles &handles, Lock &lock, Connection &connecti
     for (uint32_t i = 0u; i < h.items; ++i)
         if (!item(at<g57_item>(items, i), i)) return Error::BadArgument;
     for (uint32_t i = 0u; i < h.waits + h.signals; ++i)
-        if (at<g57_point>(points, i).zero) return Error::BadArgument;
+        if (at<g57_point>(points, i).kind != G57_REACHED) return Error::BadArgument;
     for (uint32_t i = 0u; i < h.surfaces; ++i)
         if (!access(at<g57_surface>(surfaces, i).access)) return Error::BadArgument;
     for (uint32_t i = 0u; i < h.ranges; ++i)
@@ -149,6 +168,7 @@ Error read_submission(Os &os, Handles &handles, Lock &lock, Connection &connecti
     auto *const s = static_cast<Submission *>(os.allocate(size));
     if (!s) return Error::NoMemory;
     s->bytes = size;
+    s->continues = h.flags & G57_CONTINUES;
     s->connection = &connection;
     s->items = h.items, s->waits = h.waits, s->signals = h.signals, s->surfaces = h.surfaces, s->ranges = h.ranges;
     s->item = reinterpret_cast<Item *>(s + 1);
@@ -176,7 +196,9 @@ Error read_submission(Os &os, Handles &handles, Lock &lock, Connection &connecti
     }
     for (uint32_t i = 0u; i < h.waits + h.signals; ++i) {
         const auto in = at<g57_point>(points, i);
-        s->wait[i] = {reinterpret_cast<Timeline *>(take(in.timeline, Kind::Timeline)), in.value};
+        Object *o = i < h.waits ? handles.take(in.timeline, Kind::Queue) : nullptr;
+        if (!o) o = take(in.timeline, Kind::Timeline);
+        s->wait[i] = {reinterpret_cast<Timeline *>(o), in.value, false};
     }
     for (uint32_t i = 0u; i < h.surfaces; ++i) {
         const auto in = at<g57_surface>(surfaces, i);
@@ -191,6 +213,8 @@ Error read_submission(Os &os, Handles &handles, Lock &lock, Connection &connecti
 
     Error e = found ? Error::Ok : Error::NoHandle;
     const auto may = [](const Memory &m, uint32_t access) noexcept { return !(access & G57_WRITES) || m.gpu_writes; };
+    for (uint32_t i = 0u; i < h.waits && e == Error::Ok; ++i) /* its own queue would never get there */
+        if (&s->wait[i].timeline->object == &s->queue->object) e = Error::BadArgument;
     for (uint32_t i = 0u; i < h.surfaces && e == Error::Ok; ++i) {
         const Memory &m = *s->surface[i].memory;
         if (!m.surface)
@@ -200,7 +224,7 @@ Error read_submission(Os &os, Handles &handles, Lock &lock, Connection &connecti
     }
     for (uint32_t i = 0u; i < h.ranges && e == Error::Ok; ++i) {
         const CacheRange &r = s->range[i];
-        if (r.memory->cpu != G57_CACHED || r.offset > r.memory->range.bytes || r.bytes > r.memory->range.bytes - r.offset)
+        if (r.memory->cpu != G57_CACHED || r.offset > r.memory->range.size() || r.bytes > r.memory->range.size() - r.offset)
             e = Error::BadArgument;
         else if (!may(*r.memory, r.access))
             e = Error::NotAllowed;
@@ -211,23 +235,23 @@ Error read_submission(Os &os, Handles &handles, Lock &lock, Connection &connecti
     }
 
     /* One surface can be there by several handles */
+    for (uint32_t i = 0u; i < h.surfaces; ++i)
+        s->surface[i].surface = s->surface[i].memory->surface;
+    sort(s->surface, h.surfaces, [](const SurfaceUse &a, const SurfaceUse &b) noexcept { return a.surface < b.surface; });
     s->surfaces = 0u;
     for (uint32_t i = 0u; i < h.surfaces; ++i) {
         const SurfaceUse u = s->surface[i];
-        uint32_t k = 0u;
-        while (k < s->surfaces && s->surface[k].surface != u.memory->surface)
-            ++k;
-        if (k < s->surfaces) {
-            s->surface[k].access |= u.access;
+        SurfaceUse *const last = s->surfaces ? &s->surface[s->surfaces - 1u] : nullptr;
+        if (last && last->surface == u.surface) {
+            last->access |= u.access;
             release(os, u.memory->object);
-            continue;
+        } else {
+            SurfaceUse &to = s->surface[s->surfaces++];
+            to = u;
+            to.submission = s;
         }
-        SurfaceUse &to = s->surface[s->surfaces++];
-        to = u;
-        to.surface = u.memory->surface;
-        to.submission = s;
     }
-    sort(s->range, h.ranges);
+    sort(s->range, h.ranges, [](const CacheRange &a, const CacheRange &b) noexcept { return a.memory != b.memory ? a.memory < b.memory : a.offset < b.offset; });
     s->ranges = 0u;
     for (uint32_t i = 0u; i < h.ranges; ++i) {
         const CacheRange r = s->range[i];

@@ -8,6 +8,9 @@ under Debian. There a job takes milliseconds to try again, with another version 
   sizes, formats, states) it records the first.
 - `replay.c` does each job of a recording in a process of its own, and compares every byte. `-v` tells about each, `-u N` does one,
   `-p 0/4` every fourth.
+- `old_to_native.c` gives the same recordings to the new driver's native layer (`../native`): its compiler, draws and passes, with textures in the GPU's own
+  layout. `../native/test/build.sh` builds it. Without a GPU (`NO_GPU=1 fake/old_to_native FILE...`) it says whether the shaders compile and the jobs are in
+  order; on the phone under Debian (`run/run.sh old_to_native -v FILE...`) it compares the pictures with the first driver's, which are a clue and not the truth.
 - `format.h`: the file.
 
 In macOS: build the plug-in with `RECORD=1 ../metal/compile.sh`, then

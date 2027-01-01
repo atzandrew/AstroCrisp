@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# run.sh SSH [TEST...]: runs metal_test in macOS, each test (or those named) as a program of its own. SSH is a command that runs its argument there.
-set -uo pipefail
-cd "$(dirname "$0")/../.."; SSH=$1; shift
-"$SSH" 'cat > /tmp/metal_test && chmod +x /tmp/metal_test' < build/metal-test/metal_test
-"$SSH" "for t in ${*:-\$(/tmp/metal_test)}; do /tmp/metal_test \$t & p=\$!; ( sleep 60; kill -9 \$p 2>/dev/null ) & w=\$!; wait \$p; s=\$?; kill \$w 2>/dev/null; [ \$s -le 1 ] || echo \"OFF \$t: ended with status \$s\"; done"
+# SPDX-License-Identifier: MIT
+# run.sh SSH [-d FOLDER] [OPTION ...] [TEST ...]: copies metal_test to a Mac and runs it there. SSH is a command that runs its argument in the Mac's shell. -d: where build.py has put the program, if not
+# in build/metal-test. Options and tests are metal_test's own, e.g. --bundle /tmp/AstroG57Metal.bundle. Ends with its status: 0 only if all is right
+set -euo pipefail
+SSH=${1:?}; shift; D=$(cd "$(dirname "$0")/../.." && pwd)/build/metal-test
+if [ "${1:-}" = -d ]; then D=$2; shift 2; fi
+"$SSH" 'cat > /tmp/metal_test && chmod +x /tmp/metal_test' < "$D/metal_test"
+"$SSH" "/tmp/metal_test$(for a; do printf ' %q' "$a"; done)"

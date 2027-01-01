@@ -23,32 +23,129 @@ static unsigned slots(const struct glsl_type *type, bool bindless) {
     return glsl_count_attribute_slots(type, false);
 }
 
-nir_shader *mali_to_nir(const void *air, size_t size, const char *name, const struct mf_air_constants *constants, struct mf_air_varyings *varyings,
-                        const struct mali_air_cs_config *shape, struct mali_function *out, char *err, size_t err_size) {
+static bool refused(char *err, size_t err_size, const char *why) { return snprintf(err, err_size, "%s", why), false; }
+
+static nir_shader *translate(const struct mali_source *s, struct mf_air_varyings *varyings, struct mali_function *out, char *err, size_t err_size) {
+    struct mf_air_varyings *own = varyings ? NULL : calloc(1, sizeof(*own));
+    struct mf_air_linked_function *linked = calloc(s->linked_count + 1, sizeof(*linked));
+    nir_shader *nir = NULL;
+    if (!(varyings || (varyings = own)) || !linked) refused(err, err_size, "no memory");
+    else {
+        if (!varyings->null_address) varyings->null_address = MALI_NULL_ADDRESS;
+        for (unsigned i = 0; i < s->linked_count; i++) linked[i] = (struct mf_air_linked_function){s->linked[i].name, s->linked[i].air, s->linked[i].size};
+        nir = mf_air_to_nir_linked(NULL, s->air, s->size, s->name, s->constants, linked, s->linked_count, varyings, &out->air, err, err_size);
+    }
+    free(own), free(linked);
+    /* as Metal says: numbers below the normal ones are 0 in float, and stay what they are in half */
+    if (nir) nir->info.float_controls_execution_mode = FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32 | FLOAT_CONTROLS_DENORM_PRESERVE_FP16;
+    return nir;
+}
+
+/* What is special about kernels: barriers, imageblocks, and the size of a group */
+static bool prepare_kernel(nir_shader *nir, struct mali_air_cs_config *cs, unsigned most, struct mali_function *out, char *err, size_t err_size) {
+    const uint16_t fixed[3] = {cs->local_size[0], cs->local_size[1], cs->local_size[2]};
+    if (fixed[0]) memcpy(out->group, fixed, sizeof(fixed));
+    mali_bindings_lower_dispatch(nir, fixed[0] ? fixed : NULL, most);
+    out->threadgroup_bytes = align(nir->info.shared_size, 16);
+    if (out->air.tg_buffer_mask && !nir->info.shared_size) nir->info.shared_size = 16; /* so that the compiler knows that there is some */
+    if (!fixed[0]) cs->variable_local_size = true;
+    if (!most) return true;
+    if (!mali_combine_up_to(nir, most)) return refused(err, err_size, "the kernel wants more threads in a group than the GPU has, and its barriers don't allow to do it with fewer");
+    cs->variable_local_size = false, cs->local_size[0] = out->group[0] = MALI_COMBINED_THREADS;
+    cs->local_size[1] = cs->local_size[2] = out->group[1] = out->group[2] = 1;
+    return out->combined = true;
+}
+
+/* The G57 runs vertices in groups of four next to each other, so also some that the draw doesn't have. What these would do to memory must not happen, and they
+ * should not read where the draw has nothing. Here they get the number of the first vertex, and write nothing. A draw without indices has as many as it says.
+ * With indices, a function that writes looks itself up in a table (struct mali_drawn), which is made for it. One that only reads doesn't have that: a vertex
+ * next to those drawn reads next to what they read, and behind each buffer there is a page to read from. */
+static bool touches_memory(const nir_intrinsic_instr *in, bool *writes) {
+    switch (in->intrinsic) {
+    case nir_intrinsic_store_global: case nir_intrinsic_global_atomic: case nir_intrinsic_global_atomic_swap:
+    case nir_intrinsic_image_store: case nir_intrinsic_bindless_image_store: return *writes = true;
+    case nir_intrinsic_load_global: case nir_intrinsic_load_global_constant: return true;
+    default: return false;
+    }
+}
+static nir_def *is_in_table(nir_builder *b, nir_def *index) {
+    nir_def *table[3];
+    mali_bindings_drawn(b, table);
+    nir_def *const shift = table[1], *const key = nir_iadd_imm(b, index, 1), *const all = nir_imm_true(b); /* made here: nothing may stand before a phi */
+    nir_push_if(b, nir_ine_imm(b, table[2], 0));
+    nir_variable *const at = nir_local_variable_create(b->impl, glsl_uint_type(), "place"), *const there = nir_local_variable_create(b->impl, glsl_uint_type(), "there");
+    nir_store_var(b, at, nir_ushr(b, nir_imul_imm(b, index, MALI_DRAWN_FACTOR), shift), 1);
+    nir_loop *loop = nir_push_loop(b);
+    nir_def *const word = nir_load_global(b, 1, 32, nir_iadd(b, table[0], nir_ishl_imm(b, nir_u2u64(b, nir_load_var(b, at)), 2)), .align_mul = 4);
+    nir_store_var(b, there, word, 1);
+    nir_break_if(b, nir_ior(b, nir_ieq_imm(b, word, 0), nir_ieq(b, word, key)));
+    nir_store_var(b, at, nir_iand(b, nir_iadd_imm(b, nir_load_var(b, at), 1), nir_ushr(b, nir_imm_int(b, -1), shift)), 1);
+    nir_pop_loop(b, loop);
+    nir_def *const found = nir_ine_imm(b, nir_load_var(b, there), 0);
+    nir_pop_if(b, NULL);
+    return nir_if_phi(b, found, all);
+}
+static void leave_out_others(nir_shader *nir) {
+    nir_function_impl *const impl = nir_shader_get_entrypoint(nir);
+    bool any = false, writes = false;
+    nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
+        if (instr->type == nir_instr_type_intrinsic) any |= touches_memory(nir_instr_as_intrinsic(instr), &writes);
+    if (!any) return;
+    nir_builder b = nir_builder_at(nir_before_impl(impl));
+    nir_def *const vertex = nir_load_vertex_id(&b), *const first = nir_load_first_vertex(&b);
+    nir_def *const index = nir_isub(&b, vertex, first);
+    nir_def *drawn = nir_ult(&b, index, nir_load_num_vertices(&b));
+    if (writes) drawn = nir_iand(&b, drawn, is_in_table(&b, index));
+    nir_def *const number = nir_bcsel(&b, drawn, vertex, first);
+    nir_foreach_block_safe(block, impl) nir_foreach_instr_safe(instr, block) {
+        nir_intrinsic_instr *const in = instr->type == nir_instr_type_intrinsic ? nir_instr_as_intrinsic(instr) : NULL;
+        if (!in) continue;
+        if (in->intrinsic == nir_intrinsic_load_vertex_id && &in->def != vertex) { nir_def_replace(&in->def, number); continue; }
+        writes = false;
+        if (!touches_memory(in, &writes) || !writes) continue;
+        b.cursor = nir_before_instr(instr);
+        const bool gives = nir_intrinsic_infos[in->intrinsic].has_dest;
+        nir_def *const nothing = gives ? nir_undef(&b, in->def.num_components, in->def.bit_size) : NULL;
+        nir_if *const there = nir_push_if(&b, drawn);
+        nir_instr *const copy = nir_instr_clone(nir, instr);
+        nir_builder_instr_insert(&b, copy);
+        nir_pop_if(&b, there);
+        if (gives) nir_def_rewrite_uses(&in->def, nir_if_phi(&b, &nir_instr_as_intrinsic(copy)->def, nothing));
+        nir_instr_remove(instr);
+    }
+    nir_progress(true, impl, nir_metadata_none);
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+}
+
+nir_shader *mali_to_nir(const struct mali_source *s, struct mf_air_varyings *varyings, const struct mali_air_cs_config *shape, unsigned most,
+                        struct mali_function *out, char *err, size_t err_size) {
     memset(out, 0, sizeof(*out));
     util_dynarray_init(&out->code, NULL);
-    struct mf_air_varyings *own = varyings ? NULL : calloc(1, sizeof(*own));
-    if (!varyings && !(varyings = own)) return NULL;
-    if (!varyings->null_address) varyings->null_address = MALI_NULL_ADDRESS;
-    nir_shader *nir = mf_air_to_nir(NULL, air, size, name, constants, varyings, &out->air, err, err_size);
-    free(own);
+    nir_shader *nir = translate(s, varyings, out, err, err_size);
     if (!nir) return NULL;
-
-    struct mali_air_cs_config cs = shape ? *shape : (struct mali_air_cs_config){.local_size = {8, 8, 1}};
-    if (!cs.imageblock[0]) cs.imageblock[0] = cs.imageblock[1] = 32;
-    cs.imageblock_base = out->air.imageblock_shared_base;
-    cs.imageblock_pixel_bytes = out->air.imageblock_pixel_bytes;
-    for (int i = 0; i < 31; i++)
-        if (out->air.tg_buffer_mask >> i & 1 && !cs.tg_len[i]) cs.tg_len[i] = out->air.tg_buffer_size[i] ? out->air.tg_buffer_size[i] : 256;
+    struct mali_air_cs_config cs = {.local_size = {0}};
+    if (shape) memcpy(cs.local_size, shape->local_size, sizeof(cs.local_size)), memcpy(cs.imageblock, shape->imageblock, sizeof(cs.imageblock));
     struct mali_air_binding_map map; /* the old driver's; here only the parameter block is left in it */
     const bool compute = nir->info.stage == MESA_SHADER_COMPUTE;
     bool ok = true;
     if (compute) { /* first, as it makes writes to textures. Only once: it takes shared memory for itself */
-        mali_meet_at_barriers(nir);
-        ok = mali_lower_imageblock(nir, &cs, err, err_size);
+        if (!mali_meet_at_all_barriers(nir)) ok = refused(err, err_size, "a barrier that not every thread of the group comes to");
+        if (!cs.imageblock[0]) cs.imageblock[0] = cs.imageblock[1] = 32;
+        cs.imageblock_base = out->air.imageblock_shared_base;
+        cs.imageblock_pixel_bytes = out->air.imageblock_pixel_bytes;
+        if ((cs.imageblock_pixel_bytes || out->air.tile_rt_mask) && !cs.local_size[0] && ok) ok = refused(err, err_size, "an imageblock, which this GPU does not have");
+        ok = ok && mali_lower_imageblock(nir, &cs, err, err_size);
         cs.imageblock_pixel_bytes = 0;
     }
-    if (ok && mali_bindings_lower(nir, &out->bindings, err, err_size) &&
+    if (ok) {
+        NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){.lower_txd_clamp = true}); /* a gradient with a least level: the hardware takes one of them */
+        NIR_PASS(_, nir, nir_opt_constant_folding);
+        NIR_PASS(_, nir, nir_opt_dce);
+        mali_bindings_uses(nir, &out->uses);
+    }
+    ok = ok && mali_bindings_lower(nir, &out->bindings, err, err_size);
+    if (ok && nir->info.stage == MESA_SHADER_VERTEX) leave_out_others(nir);
+    if (ok && (!compute || prepare_kernel(nir, &cs, most, out, err, err_size)) &&
         mali_air_prepare_nir(nir, compute ? &cs : NULL, &map, err, err_size))
         return nir;
     ralloc_free(nir);
@@ -57,7 +154,15 @@ nir_shader *mali_to_nir(const void *air, size_t size, const char *name, const st
 
 /* ---- from NIR to code ---- */
 
-static bool refused(char *err, size_t err_size, const char *why) { return snprintf(err, err_size, "%s", why), false; }
+/* A pass has one layer: pipelines and passes with more are refused. So its number is 0, and nobody needs to hear it from the vertex function */
+static bool one_layer(nir_builder *b, nir_intrinsic_instr *i, void *unused) {
+    const bool load = b->shader->info.stage == MESA_SHADER_FRAGMENT; /* of other functions, inputs and outputs with this number are something else */
+    if (i->intrinsic != (load ? nir_intrinsic_load_input : nir_intrinsic_store_output) || nir_intrinsic_io_semantics(i).location != VARYING_SLOT_LAYER) return false;
+    b->cursor = nir_before_instr(&i->instr);
+    if (load) nir_def_replace(&i->def, nir_imm_zero(b, i->def.num_components, i->def.bit_size));
+    else nir_instr_remove(&i->instr);
+    return true;
+}
 
 /* Inputs and outputs become numbers that say where they are */
 static void prepare(nir_shader *nir) {
@@ -65,29 +170,34 @@ static void prepare(nir_shader *nir) {
     if (nir->info.stage == MESA_SHADER_COMPUTE || nir->info.io_lowered) return;
     NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees, nir_var_shader_in | nir_var_shader_out, UINT32_MAX);
     NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out, slots, nir_lower_io_use_interpolated_input_intrinsics);
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, one_layer, nir_metadata_control_flow, NULL);
     NIR_PASS(_, nir, nir_opt_constant_folding);
     NIR_PASS(_, nir, nir_opt_dce);
 }
 
+enum { MOST_INSTRUCTIONS = 100000 }; /* of NIR. The largest useful ones of macOS have some ten thousand */
 /* 'layout': where a fragment function finds its inputs. 'flat_on_screen': the inputs without perspective, for a vertex function */
 static bool generate(nir_shader *nir, const struct pan_varying_layout *layout, uint32_t flat_on_screen, struct mali_function *out, char *err, size_t err_size) {
     const struct pan_model *model = pan_get_model(G57_GPU_ID, 0, 4, 0);
     if (!model) return refused(err, err_size, "Mesa does not know the G57");
-    memcpy(out->group, nir->info.workgroup_size, sizeof(out->group));
+    if (nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.workgroup_size_variable) memcpy(out->group, nir->info.workgroup_size, sizeof(out->group));
     struct pan_compile_inputs inputs = {.arch = PAN_ARCH, .model = model, .varying_layout = layout};
     if (nir->info.stage == MESA_SHADER_VERTEX) {
         pan_varying_collect_formats(&out->varyings, nir, PAN_ARCH);
         pan_build_varying_layout_compact(&out->varyings, nir, PAN_ARCH);
         inputs.varying_layout = &out->varyings;
     }
+    unsigned instructions = 0;
+    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) instructions += exec_list_length(&block->instr_list);
+    if (instructions > MOST_INSTRUCTIONS) return snprintf(err, err_size, "%u instructions, which would take minutes and gigabytes to compile", instructions), false;
     mali_bindings_lower_late(nir);
     pan_postprocess_nir(nir, &inputs, &out->info);
     if (nir->info.stage == MESA_SHADER_VERTEX) NIR_PASS(_, nir, nir_inline_sysval, nir_intrinsic_load_noperspective_varyings_pan, flat_on_screen);
     if (!mali_bindings_finish(nir, &out->bindings, err, err_size)) return false;
     inputs.fau.reserved = out->bindings.registers;
     inputs.fau.promote_immediates = true;
-    if (getenv("PRINT_NIR")) nir_print_shader(nir, stderr);
     pan_shader_compile(nir, &inputs, &out->code, &out->info);
+    if (!out->info.work_reg_count) return refused(err, err_size, "it needs more registers than the GPU has, and more memory in their place than makes sense");
     return true;
 }
 
@@ -99,8 +209,37 @@ bool mali_finish(nir_shader *nir, struct mali_function *out, char *err, size_t e
 }
 
 bool mali_compile(const struct mali_source *s, const struct mali_air_cs_config *shape, struct mali_function *out, char *err, size_t err_size) {
-    nir_shader *nir = mali_to_nir(s->air, s->size, s->name, s->constants, NULL, shape, out, err, err_size);
+    nir_shader *nir = mali_to_nir(s, NULL, shape, 0, out, err, err_size);
     return nir && mali_finish(nir, out, err, err_size);
+}
+
+static bool one_kernel(const struct mali_source *s, const struct mf_air_stage_input *stage_input, unsigned most, struct mali_function *out, char *err, size_t err_size) {
+    struct mf_air_varyings *v = calloc(1, sizeof(*v));
+    if (!v) return refused(err, err_size, "no memory");
+    if (stage_input) v->stage_input = *stage_input;
+    nir_shader *nir = mali_to_nir(s, v, NULL, most, out, err, err_size);
+    free(v);
+    if (!nir) return false;
+    if (nir->info.stage != MESA_SHADER_COMPUTE) return ralloc_free(nir), refused(err, err_size, "not a kernel");
+    return mali_finish(nir, out, err, err_size);
+}
+bool mali_compile_kernel(const struct mali_source *s, const struct mf_air_stage_input *stage_input, unsigned max_threads, const uint16_t required[3],
+                         struct mali_function out[2], unsigned *functions, uint16_t *most, uint16_t *plain, char *err, size_t err_size) {
+    *functions = 0;
+    if (!one_kernel(s, stage_input, 0, &out[0], err, err_size)) return false;
+    *functions = 1;
+    const unsigned has = out[0].info.work_reg_count <= 32 ? MALI_MOST_THREADS : MALI_MOST_THREADS / 2;
+    const uint64_t exactly = required ? (uint64_t)required[0] * required[1] * required[2] : 0;
+    uint64_t wants = out[0].air.max_threads;
+    if (max_threads && (!wants || max_threads < wants)) wants = max_threads;
+    if (exactly && wants && exactly > wants) return refused(err, err_size, "the required size of a group has more threads than the function allows");
+    if (exactly) wants = exactly;
+    if (wants > MALI_MOST_COMBINED) return snprintf(err, err_size, "%llu threads in a group, and the GPU can do %u", (unsigned long long)wants, MALI_MOST_COMBINED), false;
+    *most = wants ? wants : has, *plain = MIN2(*most, has);
+    if (*most <= has) return true;
+    if (!one_kernel(s, stage_input, *most, &out[1], err, err_size)) return false;
+    *functions = 2;
+    return true;
 }
 
 /* ---- a vertex and a fragment function together ---- */
@@ -191,6 +330,14 @@ static void cover_in_code(nir_shader *nir) {
     nir_store_output(&b, keep, nir_imm_int(&b, 0), .src_type = nir_type_uint32, .write_mask = 1, .io_semantics = {.location = FRAG_RESULT_SAMPLE_MASK, .num_slots = 1});
     nir_progress(true, impl, nir_metadata_control_flow);
 }
+/* The second colour of a fragment is only for equations that take it, and the hardware has none of these. nir_lower_blend expects four channels */
+static bool second_color(nir_builder *b, nir_intrinsic_instr *in, void *blends) {
+    if (in->intrinsic != nir_intrinsic_store_output || !nir_intrinsic_io_semantics(in).dual_source_blend_index) return false;
+    b->cursor = nir_before_instr(&in->instr);
+    if (*(const bool *)blends) nir_src_rewrite(&in->src[0], nir_pad_vector_imm_int(b, in->src[0].ssa, 0, 4)), in->num_components = 4;
+    else nir_instr_remove(&in->instr);
+    return true;
+}
 static void blend_in_code(nir_shader *nir, const struct mali_fixed *fixed) {
     nir_lower_blend_options o = {0};
     bool any = false;
@@ -205,6 +352,7 @@ static void blend_in_code(nir_shader *nir, const struct mali_fixed *fixed) {
                                            .alpha = {e.alpha_func, e.alpha_src_factor, e.alpha_dst_factor}, .colormask = e.color_mask};
         any = true;
     }
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, second_color, nir_metadata_control_flow, &any);
     if (!any) return;
     NIR_PASS(_, nir, nir_lower_blend, &o);
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, write_all, nir_metadata_all, &o);
@@ -216,9 +364,9 @@ bool mali_compile_pair(const struct mali_source *vertex, const struct mali_sourc
     if (!names) return refused(err, err_size, "no memory");
     names->vertex_buffers = vertex_buffers;
     memset(f_out, 0, sizeof(*f_out));
-    nir_shader *v = mali_to_nir(vertex->air, vertex->size, vertex->name, vertex->constants, names, NULL, v_out, err, err_size), *f = NULL;
+    nir_shader *v = mali_to_nir(vertex, names, NULL, 0, v_out, err, err_size), *f = NULL;
     bool ok = v;
-    if (ok && fragment) ok = f = mali_to_nir(fragment->air, fragment->size, fragment->name, fragment->constants, names, NULL, f_out, err, err_size);
+    if (ok && fragment) ok = f = mali_to_nir(fragment, names, NULL, 0, f_out, err, err_size);
     free(names);
     const unsigned planes = ok ? v_out->air.clip_distances : 0;
     if (planes && !f) { /* clipping takes a fragment function, even where nobody wants colours */

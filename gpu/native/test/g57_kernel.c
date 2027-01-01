@@ -125,6 +125,11 @@ const char *gpu_run(const struct mali_work *work, unsigned ms) {
     if (r) return snprintf(text, sizeof(text), "refused: %#x", (unsigned)r), text;
     /* longer than the kernel's own limit, so that it is the kernel that says what has become of it */
     r = g57_wait_for(gpu, &(struct g57_point){.timeline = queue, .value = number}, 1, true, (ms + 10000ull) * 1000);
+    if (r == kIOReturnTimeout) { /* with other programs it gets only its share of the GPU. A minute more tells slow from stuck */
+        fprintf(stderr, "  info   not done after %u ms\n", ms + 10000);
+        r = g57_wait_for(gpu, &(struct g57_point){.timeline = queue, .value = number}, 1, true, 60000000);
+        if (!r) { const struct g57_record d = g57_record_of(page, number); fprintf(stderr, "  info   it ended, %.1f ms from its start to its end on the GPU: %s\n", (double)(d.gpu_end - d.gpu_start) / 1e3, g57_result_name(d.result)); }
+    }
     if (r) return snprintf(text, sizeof(text), "did not end: %#x", (unsigned)r), text;
     const struct g57_record record = g57_record_of(page, number);
     if (record.number != number) return snprintf(text, sizeof(text), "the record of %llu is that of %llu", (unsigned long long)number, (unsigned long long)record.number), text;

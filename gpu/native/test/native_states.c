@@ -366,6 +366,10 @@ static float factor(enum pipe_blendfactor f, const float *s, const float *d, int
     case PIPE_BLENDFACTOR_INV_CONST_COLOR: return 1 - constant[c];
     case PIPE_BLENDFACTOR_INV_CONST_ALPHA: return 1 - constant[3];
     case PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE: return c == 3 ? 1 : MIN2(s[3], 1 - d[3]);
+    case PIPE_BLENDFACTOR_SRC1_COLOR: return s[(const int[4]){3, 2, 0, 1}[c]]; /* two_colors.ll: color.wzxy */
+    case PIPE_BLENDFACTOR_INV_SRC1_COLOR: return 1 - factor(PIPE_BLENDFACTOR_SRC1_COLOR, s, d, c);
+    case PIPE_BLENDFACTOR_SRC1_ALPHA: return s[1];
+    case PIPE_BLENDFACTOR_INV_SRC1_ALPHA: return 1 - s[1];
     default: DIE("factor %d", f);
     }
 }
@@ -385,7 +389,8 @@ static px e_blended(int x, int y, int s) {
 static void blending(void) {
 #define F(x) PIPE_BLENDFACTOR_##x
 #define EQ(name, op, s, d, aop, as, ad, mask) {name, {.blend_enable = 1, .rgb_func = PIPE_BLEND_##op, .rgb_src_factor = F(s), .rgb_dst_factor = F(d), .alpha_func = PIPE_BLEND_##aop, .alpha_src_factor = F(as), .alpha_dst_factor = F(ad), .color_mask = mask}}
-    static const struct { const char *name; struct pan_blend_equation e; bool pair; /* the shader gives only two channels */ } cases[] = {
+#define TWO(name, op, s, d, aop, as, ad) {name, {.blend_enable = 1, .rgb_func = PIPE_BLEND_##op, .rgb_src_factor = F(s), .rgb_dst_factor = F(d), .alpha_func = PIPE_BLEND_##aop, .alpha_src_factor = F(as), .alpha_dst_factor = F(ad), .color_mask = 15}, "two_colors"}
+    static const struct { const char *name; struct pan_blend_equation e; const char *shader; /* NULL: paint */ } cases[] = {
         EQ("over", ADD, ONE, INV_SRC_ALPHA, ADD, ONE, INV_SRC_ALPHA, 15),
         EQ("over, not premultiplied", ADD, SRC_ALPHA, INV_SRC_ALPHA, ADD, ONE, INV_SRC_ALPHA, 15),
         EQ("under", ADD, INV_DST_ALPHA, ONE, ADD, INV_DST_ALPHA, ONE, 15),
@@ -398,13 +403,18 @@ static void blending(void) {
         EQ("only green and alpha", ADD, ONE, INV_SRC_ALPHA, ADD, ONE, INV_SRC_ALPHA, 10),
         EQ("only red, no blending", ADD, ONE, ZERO, ADD, ONE, ZERO, 1),
         {"only blue, blending off", {.rgb_src_factor = F(ONE), .rgb_dst_factor = F(ZERO), .alpha_src_factor = F(ONE), .alpha_dst_factor = F(ZERO), .color_mask = 4}},
-        {"two channels of a shader that has two", {.rgb_src_factor = F(ONE), .rgb_dst_factor = F(ZERO), .alpha_src_factor = F(ONE), .alpha_dst_factor = F(ZERO), .color_mask = 3}, true},
+        {"two channels of a shader that has two", {.rgb_src_factor = F(ONE), .rgb_dst_factor = F(ZERO), .alpha_src_factor = F(ONE), .alpha_dst_factor = F(ZERO), .color_mask = 3}, "pair"},
         EQ("min", MIN, ONE, ONE, MIN, ONE, ONE, 15),
         EQ("max, over", MAX, ONE, ONE, ADD, ONE, INV_SRC_ALPHA, 15),
         EQ("a constant colour", ADD, CONST_COLOR, INV_CONST_COLOR, ADD, CONST_ALPHA, INV_CONST_ALPHA, 15),
         EQ("a constant alpha", ADD, CONST_ALPHA, INV_CONST_ALPHA, ADD, CONST_ALPHA, INV_CONST_ALPHA, 15),
         EQ("saturated", ADD, SRC_ALPHA_SATURATE, ONE, ADD, ONE, ONE, 15),
         EQ("both factors different", ADD, DST_COLOR, SRC_ALPHA, ADD, ONE, INV_SRC_ALPHA, 15),
+        /* two colours for one target */
+        TWO("text with a coverage for each channel", ADD, ONE, INV_SRC1_COLOR, ADD, ONE, INV_SRC1_ALPHA),
+        TWO("times the second, plus what is there", ADD, SRC1_COLOR, ONE, ADD, SRC1_ALPHA, ONE),
+        TWO("the second's alpha between both", ADD, SRC1_ALPHA, INV_SRC1_ALPHA, ADD, SRC1_ALPHA, INV_SRC1_ALPHA),
+        TWO("what is there times the second", REVERSE_SUBTRACT, ZERO, SRC1_COLOR, ADD, ZERO, SRC1_ALPHA),
     };
     static const struct { enum pipe_format format; const char *name; float limit; bool clamps; int samples; } formats[] = {
         {PIPE_FORMAT_B8G8R8A8_UNORM, "BGRA8", 1.6f / 255, true, 1}, {PIPE_FORMAT_B8G8R8A8_UNORM, "4x BGRA8", 1.6f / 255, true, 4}, {PIPE_FORMAT_R16G16B16A16_FLOAT, "RGBA16F", .003f, false, 1},
@@ -427,7 +437,7 @@ static void blending(void) {
             const struct mali_fixed fixed = {.samples = 1, .format = {formats[k].format}, .blend = {equation}};
             const bool code_ = mali_blends_in_code(formats[k].format, mali_blend_equation(&fixed, 0));
             snprintf(name, sizeof(name), "%s: %s%s", formats[k].name, cases[i].name, code_ ? " (in the shader)" : "");
-            struct shape s = {big, .25f, cases[i].pair ? "pair" : "paint", ink, .blend = equation};
+            struct shape s = {big, .25f, cases[i].shader ? cases[i].shader : "paint", ink, .blend = equation};
             memcpy(s.constant, constant, 16);
             if (run(name, (struct mali_pass){.samples = formats[k].samples, .targets = 1, .target = {to(&m, 1, true, back)}}, &s, 1)) look(name, &m, e_blended, formats[k].samples, formats[k].limit);
         }
@@ -481,6 +491,126 @@ static void alpha(void) {
     }
 }
 
+/* ---- a pass with other targets than the pipeline is made for ---- */
+static px e_clear_two(int x, int y, int s) { return two; }
+static px e_same(int x, int y, int s) { return inside(big, x, y, s) ? one : back; }
+static void other_targets(void) {
+    struct picture m = make(PIPE_FORMAT_B8G8R8A8_UNORM, 1), n = make(PIPE_FORMAT_R16G16B16A16_FLOAT, 1);
+    struct mali_source v = source(folder, "place"), f[2] = {source(folder, "two_targets"), source(folder, "paint")};
+    for (int k = 0; k < 2; k++) { /* the pipeline has a second target and the pass none; the other way around */
+        static struct mali_function code_of[2][2];
+        const struct mali_fixed fixed = {.samples = 1, .format = {PIPE_FORMAT_B8G8R8A8_UNORM, k ? 0 : PIPE_FORMAT_R16G16B16A16_FLOAT}, .blend = {{.color_mask = 15}, {.color_mask = k ? 0 : 15}}};
+        const char *const name = k ? "a target that the pipeline doesn't know" : "a target of the pipeline that isn't there";
+        char err[1024] = "";
+        struct mali_pipeline pipe;
+        if (!mali_compile_pair(&v, &f[k], &fixed, 0, &code_of[k][0], &code_of[k][1], err, sizeof(err))) { wrong(name, err); return; }
+        NEED(mali_pipeline_make(&pipe, &(struct mali_pipeline_info){.vertex = &code_of[k][0], .fragment = &code_of[k][1], .fixed = &fixed}, &code, &descriptors));
+        if (pipe.written != (k ? 1 : 3)) wrong(name, "the pipeline doesn't write what it should");
+        NEED(mali_pipeline_fit(&pipe, k ? 3 : 1, &descriptors));
+        struct mali_pass p = {.width = W, .height = H, .targets = k ? 2 : 1, .target = {to(&m, 2, true, back), to(&n, 2, true, two)}};
+        samples = 1, pass_start(&p);
+        float at_[3][4];
+        for (int i = 0; i < 3; i++) memcpy(at_[i], (float[4]){big[i][0] / W * 2 - 1, 1 - big[i][1] / H * 2, .5f, 1}, 16);
+        uint32_t *vw = words_new(), *fw = words_new();
+        set_buffer(vw, 0, copied(at_, sizeof(at_)).gpu), set_buffer(fw, 0, copied(&one, sizeof(one)).gpu);
+        NEED(mali_draw(&chain, &pass, &(struct mali_draw){.pipeline = &pipe, .tables = &tables, .vertex_words = vw, .fragment_words = fw, .mode = MESA_PRIM_TRIANGLES, .count = 3, .instances = 1,
+            .viewport = {0, 0, W, H, 0, 1}, .scissor = {0, 0, W, H}}));
+        const char *fault = pass_run();
+        if (!fault && pipe.written != 1) fault = "a target is written that only one of both has";
+        if (!fault && k && pipe.kills) fault = "what is below may be left out, but the second target needs it";
+        if (fault) { wrong(name, fault); continue; }
+        if (dry) { printf("  dry    %s\n", name); continue; }
+        look(name, &m, e_same, 1, .0045f);
+        if (k) look("  it keeps its colour", &n, e_clear_two, 1, .0045f);
+    }
+}
+
+/* ---- as many attributes as Metal has ---- */
+static px tint_should;
+static px e_tint(int x, int y, int s) { return inside(big, x, y, s) ? tint_should : back; }
+static void all_attributes(void) {
+    struct mali_source v = source(folder, "many_in"), f = source(folder, "tint");
+    const struct mali_fixed fixed = {.samples = 1, .format = {PIPE_FORMAT_R32G32B32A32_FLOAT}, .blend = {{.color_mask = 15}}};
+    static struct mali_function made[2];
+    char err[1024] = "";
+    if (!mali_compile_pair(&v, &f, &fixed, 0x7fffffff, &made[0], &made[1], err, sizeof(err))) { wrong("31 attributes", err); return; }
+    for (int k = 0; k < 2; k++) { /* each from a buffer of its own; all from one */
+        struct mali_pipeline_info info = {.vertex = &made[0], .fragment = &made[1], .fixed = &fixed, .attribute = {{PIPE_FORMAT_R32G32B32A32_FLOAT, 0, 0}}};
+        struct mali_pipeline pipe;
+        uint32_t *vw = words_new(), *fw = words_new(), size[31] = {0};
+        float data[31][3][36] = {{{0}}};
+        tint_should = (px){{0, 0, 0, 1}};
+        for (int a = 0; a < 31; a++) {
+            const int b = k ? 0 : a;
+            info.layout[b].stride = sizeof(data[0][0]), size[b] = sizeof(data[0]);
+            if (a) info.attribute[a] = (struct mali_attribute){PIPE_FORMAT_R32_FLOAT, (k ? 3 + a : a % 7) * 4, (uint8_t)b}, tint_should.c[(a - 1) / 10] += a * (a * 7 % 31 / 8.f);
+            for (int i = 0; i < 3; i++) {
+                if (a) data[b][i][info.attribute[a].offset / 4] = a * 7 % 31 / 8.f;
+                else memcpy(data[0][i], (float[4]){big[i][0] / W * 2 - 1, 1 - big[i][1] / H * 2, .5f, 1}, 16);
+            }
+        }
+        for (int b = 0; b < 31; b++) set_buffer(vw, b, size[b] ? copied(data[b], sizeof(data[b])).gpu : MALI_NULL_ADDRESS);
+        NEED(mali_pipeline_make(&pipe, &info, &code, &descriptors));
+        const char *const name = k ? "31 attributes from one buffer" : "31 attributes from 31 buffers";
+        if (pipe.attributes != 31 || pipe.buffers != (k ? 1 : 31)) wrong(name, "the pipeline doesn't have them all");
+        struct picture p = make(PIPE_FORMAT_R32G32B32A32_FLOAT, 1);
+        samples = 1, pass_start(&(struct mali_pass){.width = W, .height = H, .targets = 1, .target = {to(&p, 2, true, back)}});
+        NEED(mali_draw(&chain, &pass, &(struct mali_draw){.pipeline = &pipe, .tables = &tables, .vertex_words = vw, .fragment_words = fw, .vertex_size = size, .mode = MESA_PRIM_TRIANGLES, .count = 3, .instances = 1,
+            .viewport = {0, 0, W, H, 0, 1}, .scissor = {0, 0, W, H}}));
+        const char *fault = pass_run();
+        if (fault) wrong(name, fault);
+        else if (dry) printf("  dry    %s\n", name);
+        else look(name, &p, e_tint, 1, 1e-3f);
+    }
+}
+
+/* ---- may the GPU change the order of triangles? ---- */
+/* The same draws with and without the bit that allows it: the same picture, and how long both take. Only this test can switch it */
+static void reordering(void) {
+    enum { N = 30000, TIMES = 5 };
+    struct picture m = make(PIPE_FORMAT_B8G8R8A8_UNORM, 1), z = make(PIPE_FORMAT_Z32_FLOAT, 1);
+    struct mali_pass p = {.width = W, .height = H, .samples = 1, .targets = 1, .target = {to(&m, 2, true, back)}, .depth = to(&z, 2, false, (px){{1}})};
+    const struct shape shape = {big, .25f, "paint", one, &nearer};
+    struct mali_pipeline *const pipe = pipeline("reordering", &p, &shape);
+    if (!pipe) return;
+    if (!pipe->reorders) { wrong("reordering", "this pipeline should allow it"); return; }
+    float (*const v)[4] = malloc(N * sizeof(*v));
+    uint32_t luck = 1;
+    for (unsigned i = 0; i < N; i++) {
+        static float x, y;
+        float move[3];
+        for (int k = 0; k < 3; k++) luck = luck * 1664525 + 1013904223, move[k] = (float)(luck >> 8) / (1 << 24);
+        if (i % 3 == 0) x = move[0] * 2 - 1, y = move[1] * 2 - 1;
+        v[i][0] = x + (move[0] - .5f) * (i % 3 ? .5f : 0), v[i][1] = y + (move[1] - .5f) * (i % 3 ? .5f : 0), v[i][2] = .1f + .8f * move[2], v[i][3] = 1;
+    }
+    const struct mali_ptr corners = copied(v, N * sizeof(*v));
+    static uint8_t picture[2][W * H * 4];
+    double ms[2] = {1e9, 1e9};
+    bool bit[2];
+    const char *fault = NULL;
+    for (unsigned i = 0; i < 2 * TIMES && !fault; i++) {
+        pipe->reorders = i % 2, pass_start(&p);
+        for (unsigned c = 0; c < 4; c++) { /* four colours over one another: depth alone decides */
+            uint32_t *vw = words_new(), *fw = words_new();
+            const px color = {{c / 3.f, 1 - c / 3.f, .5f, 1}};
+            set_buffer(vw, 0, corners.gpu), set_buffer(fw, 0, copied(&color, sizeof(color)).gpu);
+            NEED(mali_draw(&chain, &pass, &(struct mali_draw){.pipeline = pipe, .tables = &tables, .vertex_words = vw, .fragment_words = fw, .mode = MESA_PRIM_TRIANGLES, .count = N / 4 / 3 * 3, .first = N / 4 * c,
+                .instances = 1, .viewport = {0, 0, W, H, 0, 1}, .scissor = {0, 0, W, H}, .depth = &nearer}));
+        }
+        const struct mali_malloc_vertex_job_packed *const job = (const void *)chain.last;
+        pan_section_unpack(job, MALLOC_VERTEX_JOB, DRAW, d);
+        bit[i % 2] = d.flags_0.allow_primitive_reorder;
+        const double from = now_ms();
+        fault = pass_run(), ms[i % 2] = MIN2(ms[i % 2], now_ms() - from);
+        if (!dry) picture_move(&m, picture[i % 2], 0, false);
+    }
+    if (!fault && (bit[0] || !bit[1])) fault = "the bit isn't as it should be";
+    if (!fault && !dry && memcmp(picture[0], picture[1], sizeof(picture[0]))) fault = "another picture with the bit";
+    if (fault) wrong("10,000 triangles in any order", fault);
+    else printf("  %s 10,000 triangles: the same picture in order (%.2f ms) and in any order (%.2f ms)\n", dry ? "dry   " : "ok    ", ms[0], ms[1]);
+    free(v);
+}
+
 static void counting(void) {
     for (int n = 1; n <= 4; n += 3) {
         struct picture m = make(PIPE_FORMAT_B8G8R8A8_UNORM, n), z = make(PIPE_FORMAT_Z32_FLOAT, n);
@@ -505,7 +635,7 @@ int main(int argc, char **argv) {
     folder = argv[1];
     glsl_type_singleton_init_or_ref();
     int failed = 0;
-    static void (*const tests_[])(void) = {four_samples, depth_and_stencil, inputs, attributes, blending, alpha, counting};
+    static void (*const tests_[])(void) = {four_samples, depth_and_stencil, inputs, attributes, blending, alpha, counting, other_targets, all_attributes, reordering};
     const char *only_ = getenv("ONLY"); /* linear or tiles */
     for (int t = 0; t < 2; t++) {
         if (only_ && (only_[0] == 't') != t) continue;

@@ -18,6 +18,8 @@ struct job_gpu {
 };
 struct job_counts { uint32_t jobs, compute, draws, fragment, unlisted /* uses of such memory */; };
 
+/* A test whose jobs name tables in full while their memory comes piece by piece sets this at its start. Otherwise all of a table has to be there */
+extern bool job_check_growing_tables;
 /* True if nothing is wrong. Otherwise 'why' has the first fault and where it is */
 bool job_check(const struct job_gpu *gpu, const struct job_memory *memory, size_t memories, uint64_t chain, bool fragment, struct job_counts *counts,
                char *why, size_t size);

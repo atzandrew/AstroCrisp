@@ -563,6 +563,33 @@ static uint32_t g_cases;
         CHECK(w.space->reserve(r, GB, 4u * K16, false) == Error::Ok && w.enter(t, 0u, 4u) == Error::Ok);
         w.chain(), w.check_all(), w.drain(), w.close();
     }
+    CASE("the page behind") { /* belongs to the range, can only be read, and comes and goes with it */
+        for (const uint32_t pages : {1u, 127u, 128u, 300u, 512u}) { /* up to the end of a table, and over several. 512 fill the four tables that come at once. Each in a new space: no tables are left over */
+            World w(8u);
+            Range r;
+            std::vector<uint64_t> p(pages);
+            for (auto &x : p)
+                x = w.page();
+            const uint64_t zeros = w.page(), end = GB + uint64_t{pages} * K16;
+            CHECK(w.space->reserve(r, GB, uint64_t{pages} * K16, false, true) == Error::Ok && r.size() == uint64_t{pages} * K16 && r.bytes == r.size() + K16);
+            Range other;
+            CHECK(w.space->reserve(other, end, K16, false) == Error::BadArgument);
+            CHECK(w.space->enter(r, K16, p.data(), pages, Access::Write, &zeros) == Error::BadArgument); /* it would be one page too far */
+            const uint64_t odd = zeros + 8u;
+            CHECK(w.space->enter(r, 0u, p.data(), pages, Access::Write, &odd) == Error::BadArgument);
+            CHECK(w.space->enter(r, 0u, p.data(), pages, Access::Write, &zeros) == Error::Ok);
+            for (uint32_t i = 0u; i < pages; ++i)
+                CHECK(w.gpu->walk(GB + i * K16, false) == (p[i] | flags_of(Access::Write)));
+            CHECK(w.gpu->walk(end, false) == (zeros | flags_of(Access::Read)) && !w.gpu->walk(end + K16, false));
+            uint64_t a, b;
+            Range *list;
+            w.space->retire(r, 0u);
+            CHECK(w.space->due(0u, a, b, list) && list == &r && a <= GB && b >= end + K16 - 1u && !w.gpu->walk(end, false));
+            w.gpu->forget(a, b), w.space->forgotten(list);
+            CHECK(w.space->reserve(other, end, K16, false) == Error::Ok && w.space->cancel(other));
+            w.drain(), w.close();
+        }
+    }
     CASE("a freed heap still grows until nobody uses it") {
         World w(6u);
         Thing &h = *w.create(4u * GB, 8u * MB, true);

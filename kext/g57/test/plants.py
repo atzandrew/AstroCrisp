@@ -23,7 +23,7 @@ import argparse, concurrent.futures, os, pathlib, re, shutil, subprocess, sys, t
 
 HERE = pathlib.Path(__file__).resolve().parent
 PART = HERE.parent
-OUT = PART.parent.parent / 'build/g57/plants'
+OUT = pathlib.Path(os.environ.get('OUT', PART.parent.parent / 'build/g57')).resolve() / 'plants'
 FLAGS = '-std=c++20 -O1 -g -Wall -Wextra -Wno-unused'.split()
 KIND = {'': ['-fsanitize=address,undefined', '-fno-sanitize-recover=all'], 'threads': ['-DTHREADS', '-fsanitize=thread']}
 

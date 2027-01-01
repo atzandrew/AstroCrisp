@@ -1,8 +1,16 @@
-/* The part of Metal's interface that metal_test.m calls, written down from Apple's documentation, as the program is compiled on Linux */
+/* SPDX-License-Identifier: MIT */
+/* The part of Metal's interface that the tests call, written down from Apple's documentation, as the program is compiled on Linux */
 #pragma once
+#include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 typedef unsigned long NSUInteger;
 typedef long NSInteger;
@@ -14,6 +22,10 @@ typedef struct { double red, green, blue, alpha; } MTLClearColor;
 typedef struct { double x, y, width, height, znear, zfar; } MTLViewport;
 typedef struct { NSUInteger x, y, width, height; } MTLScissorRect;
 typedef struct { NSUInteger location, length; } NSRange;
+typedef struct { NSUInteger size, align; } MTLSizeAndAlign;
+typedef struct { uint64_t _impl; } MTLResourceID;
+typedef struct { float x, y; } MTLSamplePosition;
+typedef struct { uint8_t red, green, blue, alpha; } MTLTextureSwizzleChannels; /* 0 zero, 1 one, 2 red ... 5 alpha */
 
 __attribute__((objc_root_class)) @interface NSObject
 + (id)alloc;
@@ -32,6 +44,9 @@ __attribute__((objc_root_class)) @interface NSObject
 /* every selector once: the test talks to objects of type id */
 @interface NSObject (Metal)
 + (id)array;
+- (id)functionNames;
+- (id)bitcodeData;
+- (_Bool)writeToFile:(id)path atomically:(_Bool)a;
 + (id)arrayWithObjects:(const id *)o count:(NSUInteger)n;
 - (id)localizedDescription;
 - (NSUInteger)count;
@@ -57,6 +72,7 @@ __attribute__((objc_root_class)) @interface NSObject
 - (_Bool)areRasterOrderGroupsSupported;
 - (_Bool)isDepth24Stencil8PixelFormatSupported;
 - (_Bool)supportsTileShaders;
+- (_Bool)supportsTessellation;
 - (_Bool)supportsSIMDShuffleAndFill;
 - (_Bool)supportsSIMDGroup;
 - (_Bool)supportsSIMDReduction;
@@ -209,19 +225,187 @@ __attribute__((objc_root_class)) @interface NSObject
 - (void)setTAddressMode:(NSUInteger)m;
 - (void)setCompareFunction:(NSUInteger)f;
 - (void)setAccess:(NSUInteger)a;
+/* what the tests beside metal_test.m call */
++ (id)new;
+- (id)autorelease;
+- (NSUInteger)retainCount;
++ (id)bundleWithPath:(id)p;
+- (_Bool)loadAndReturnError:(id *)e;
+- (Class)principalClass;
+- (id)initWithAcceleratorPort:(unsigned)p;
+- (id)initFileURLWithPath:(id)p;
++ (id)fileURLWithPath:(id)p;
+- (id)objectAtIndex:(NSUInteger)i;
+- (NSInteger)code;
+- (id)domain;
+- (id)label;
+- (void)setLabel:(id)l;
+- (id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)n;
+- (id)commandBufferWithUnretainedReferences;
+- (id)commandBufferWithDescriptor:(id)d;
+- (void)setErrorOptions:(NSUInteger)o;
+- (void)setRetainedReferences:(_Bool)y;
+- (void)enqueue;
+- (void)waitUntilScheduled;
+- (void)addScheduledHandler:(void (^)(id))b;
+- (void)addCompletedHandler:(void (^)(id))b;
+- (double)GPUStartTime;
+- (double)GPUEndTime;
+- (double)kernelStartTime;
+- (double)kernelEndTime;
+- (id)newFence;
+- (id)newEvent;
+- (void)updateFence:(id)f;
+- (void)waitForFence:(id)f;
+- (void)updateFence:(id)f afterStages:(NSUInteger)s;
+- (void)waitForFence:(id)f beforeStages:(NSUInteger)s;
+- (id)computeCommandEncoderWithDispatchType:(NSUInteger)t;
+- (void)memoryBarrierWithScope:(NSUInteger)s;
+- (void)memoryBarrierWithResources:(const id *)r count:(NSUInteger)n;
+- (void)memoryBarrierWithScope:(NSUInteger)s afterStages:(NSUInteger)a beforeStages:(NSUInteger)b;
+- (id)parallelRenderCommandEncoderWithDescriptor:(id)d;
+- (id)renderCommandEncoder;
+- (_Bool)waitUntilSignaledValue:(uint64_t)v timeoutMS:(uint64_t)ms;
+- (void)notifyListener:(id)l atValue:(uint64_t)v block:(void (^)(id, uint64_t))b;
+- (unsigned)eventPort;
+- (id)newSharedEventWithMachPort:(unsigned)p;
+- (id)newBufferWithBytes:(const void *)b length:(NSUInteger)n options:(NSUInteger)o;
+- (id)newBufferWithBytesNoCopy:(void *)b length:(NSUInteger)n options:(NSUInteger)o deallocator:(void (^)(void *, NSUInteger))d;
+- (id)newBufferWithLength:(NSUInteger)n options:(NSUInteger)o offset:(NSUInteger)at;
+- (id)newTextureWithDescriptor:(id)d offset:(NSUInteger)at;
+- (id)newTextureWithDescriptor:(id)d offset:(NSUInteger)at bytesPerRow:(NSUInteger)r;
+- (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p;
+- (id)newTextureViewWithPixelFormat:(NSUInteger)f textureType:(NSUInteger)t levels:(NSRange)l slices:(NSRange)s;
+- (id)newTextureViewWithPixelFormat:(NSUInteger)f textureType:(NSUInteger)t levels:(NSRange)l slices:(NSRange)s swizzle:(MTLTextureSwizzleChannels)w;
+- (void)setSwizzle:(MTLTextureSwizzleChannels)s;
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)n options:(NSUInteger)o;
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(id)d;
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)f;
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)a;
+- (NSUInteger)usedSize;
+- (NSUInteger)size;
+- (NSUInteger)heapOffset;
+- (id)heap;
+- (void)makeAliasable;
+- (_Bool)isAliasable;
+- (NSUInteger)setPurgeableState:(NSUInteger)s;
+- (void)setType:(NSInteger)t;
+- (void)setHazardTrackingMode:(NSUInteger)m;
+- (void)setResourceOptions:(NSUInteger)o;
+- (NSUInteger)allocatedSize;
+- (NSUInteger)currentAllocatedSize;
+- (uint64_t)gpuAddress;
+- (MTLResourceID)gpuResourceID;
+- (id)newResidencySetWithDescriptor:(id)d error:(id *)e;
+- (void)addAllocation:(id)a;
+- (void)removeAllocation:(id)a;
+- (void)requestResidency;
+- (void)useResidencySet:(id)s;
+- (void)addResidencySet:(id)s;
+- (void)removeResidencySet:(id)s;
+- (void)useResources:(const id *)r count:(NSUInteger)n usage:(NSUInteger)u;
+- (void)useHeap:(id)h stages:(NSUInteger)s;
+- (void)copyFromBuffer:(id)a sourceOffset:(NSUInteger)o toBuffer:(id)b destinationOffset:(NSUInteger)p size:(NSUInteger)n;
+- (void)copyFromTexture:(id)a toTexture:(id)b;
+- (void)copyFromTexture:(id)a sourceSlice:(NSUInteger)s sourceLevel:(NSUInteger)l toTexture:(id)b destinationSlice:(NSUInteger)t destinationLevel:(NSUInteger)m sliceCount:(NSUInteger)n levelCount:(NSUInteger)c;
+- (void)synchronizeResource:(id)r;
+- (void)getBytes:(void *)b bytesPerRow:(NSUInteger)n fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)l;
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)l withBytes:(const void *)b bytesPerRow:(NSUInteger)n;
+- (NSUInteger)width;
+- (NSUInteger)storageMode;
+- (NSUInteger)pixelFormat;
+- (NSUInteger)bufferBytesPerRow;
++ (id)numberWithUnsignedLongLong:(unsigned long long)n;
++ (id)dictionaryWithObjects:(const id *)o forKeys:(const id *)k count:(NSUInteger)n;
+- (id)newIOCommandQueueWithDescriptor:(id)d error:(id *)e;
+- (id)newIOFileHandleWithURL:(id)u error:(id *)e;
+- (void)loadBuffer:(id)b offset:(NSUInteger)o size:(NSUInteger)n sourceHandle:(id)h sourceHandleOffset:(NSUInteger)s;
+- (void)loadTexture:(id)t slice:(NSUInteger)s level:(NSUInteger)l size:(MTLSize)z sourceBytesPerRow:(NSUInteger)r sourceBytesPerImage:(NSUInteger)i destinationOrigin:(MTLOrigin)o sourceHandle:(id)h sourceHandleOffset:(NSUInteger)p;
+- (void)loadBytes:(void *)b size:(NSUInteger)n sourceHandle:(id)h sourceHandleOffset:(NSUInteger)s;
+- (void)signalEvent:(id)e value:(uint64_t)v;
+- (void)waitForEvent:(id)e value:(uint64_t)v;
+- (void)newLibraryWithSource:(id)s options:(id)o completionHandler:(void (^)(id, id))h;
+- (void)newComputePipelineStateWithFunction:(id)f completionHandler:(void (^)(id, id))h;
+- (void)newRenderPipelineStateWithDescriptor:(id)d completionHandler:(void (^)(id, id))h;
+- (id)newComputePipelineStateWithFunction:(id)f options:(NSUInteger)o reflection:(id *)r error:(id *)e;
+- (id)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(id *)e;
+- (id)newLibraryWithData:(id)d error:(id *)e;
+- (id)bindings;
+- (id)vertexBindings;
+- (id)fragmentBindings;
+- (NSUInteger)index;
+- (NSUInteger)type;
+- (_Bool)isUsed;
+- (NSUInteger)bufferDataSize;
+- (void)setMaxTotalThreadsPerThreadgroup:(NSUInteger)n;
+- (void)setRequiredThreadsPerThreadgroup:(MTLSize)s;
+- (void)setLanguageVersion:(NSUInteger)v;
+- (void)setMathMode:(NSInteger)m;
+- (void)setFastMathEnabled:(_Bool)y;
+- (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i;
+- (void)setBuffers:(const id *)b offsets:(const NSUInteger *)o withRange:(NSRange)r;
+- (void)setTextures:(const id *)t withRange:(NSRange)r;
+- (void)setSamplerState:(id)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i;
+- (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i;
+- (void)setVertexTexture:(id)t atIndex:(NSUInteger)i;
+- (void)setVertexSamplerState:(id)t atIndex:(NSUInteger)i;
+- (void)setVertexDescriptor:(id)d;
+- (void)setStepRate:(NSUInteger)n;
+- (void)setDepthClipMode:(NSUInteger)m;
+- (void)setDepthStoreAction:(NSUInteger)a;
+- (void)setStencilStoreAction:(NSUInteger)a;
+- (void)setColorStoreAction:(NSUInteger)a atIndex:(NSUInteger)i;
+- (void)setDepthResolveFilter:(NSUInteger)f;
+- (void)setStencilResolveFilter:(NSUInteger)f;
+- (void)setResolveSlice:(NSUInteger)s;
+- (void)setResolveLevel:(NSUInteger)l;
+- (void)setDepthPlane:(NSUInteger)p;
+- (void)setRenderTargetWidth:(NSUInteger)n;
+- (void)setRenderTargetHeight:(NSUInteger)n;
+- (void)setRenderTargetArrayLength:(NSUInteger)n;
+- (void)setDefaultRasterSampleCount:(NSUInteger)n;
+- (void)setSamplePositions:(const MTLSamplePosition *)p count:(NSUInteger)n;
+- (void)getDefaultSamplePositions:(MTLSamplePosition *)p count:(NSUInteger)n;
+- (void)setRasterizationEnabled:(_Bool)y;
+- (void)setAlphaToCoverageEnabled:(_Bool)y;
+- (void)setAlphaToOneEnabled:(_Bool)y;
+- (void)setMaxTessellationFactor:(NSUInteger)n;
+- (void)setInputPrimitiveTopology:(NSUInteger)t;
+- (void)setMaxAnisotropy:(NSUInteger)n;
+- (void)setLodMinClamp:(float)f;
+- (void)setLodMaxClamp:(float)f;
+- (void)setLodBias:(float)f;
+- (void)setLodAverage:(_Bool)y;
+- (void)setRAddressMode:(NSUInteger)m;
+- (void)setBorderColor:(NSUInteger)c;
+- (void)setNormalizedCoordinates:(_Bool)y;
+- (void)setDepthFailureOperation:(NSUInteger)o;
+- (void)setStencilFailureOperation:(NSUInteger)o;
+- (void)setReadMask:(uint32_t)m;
+- (void)dispatchThreadsWithIndirectBuffer:(id)b indirectBufferOffset:(NSUInteger)o;
+- (void)setStageInRegion:(MTLRegion)r;
+- (void)setStageInRegionWithIndirectBuffer:(id)b indirectBufferOffset:(NSUInteger)o;
 @end
 
 id MTLCreateSystemDefaultDevice(void);
 id MTLCopyAllDevices(void);
+void MTLAddDevice(id device); /* private */
 unsigned CGMainDisplayID(void);
 Class objc_getClass(const char *name);
+const char *class_getName(Class c);
+SEL sel_registerName(const char *name);
+id objc_msgSend(id o, SEL s, ...);
 void *objc_autoreleasePoolPush(void);
 void objc_autoreleasePoolPop(void *pool);
-int printf(const char *format, ...);
-int fflush(void *f);
-void *memcpy(void *to, const void *from, size_t n);
-void *memset(void *to, int v, size_t n);
-int strcmp(const char *a, const char *b);
-double fabs(double v);
-int abs(int v);
-double pow(double a, double b);
+/* IOKit, IOSurface */
+void *IOServiceMatching(const char *class);
+unsigned IOServiceGetMatchingService(unsigned port, void *matching);
+unsigned IOSurfaceCreateMachPort(void *surface);
+void *IOSurfaceLookupFromMachPort(unsigned port);
+void *IOSurfaceCreate(const void *properties);
+int IOSurfaceLock(void *s, unsigned options, unsigned *seed), IOSurfaceUnlock(void *s, unsigned options, unsigned *seed);
+void *IOSurfaceGetBaseAddress(void *s);
+size_t IOSurfaceGetBytesPerRow(void *s);
+unsigned IOSurfaceGetSeed(void *s);
+extern const id kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat;
+void CFRelease(const void *o);

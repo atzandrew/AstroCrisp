@@ -1,0 +1,3 @@
+# Only what comes from the libraries themselves, by their names
+leak:libobjc.so
+leak:libLLVM

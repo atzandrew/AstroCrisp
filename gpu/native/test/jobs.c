@@ -38,8 +38,9 @@ static bool in(struct places *p, const char *what, uint64_t at, unsigned flags) 
     snprintf(p->text, sizeof(p->text), "job %u: its %s at %#llx is in the wrong kind of memory", p->job, what, (unsigned long long)at);
     return false;
 }
-static bool shader(struct places *p, const struct MALI_SHADER_ENVIRONMENT *e) {
-    if (!in(p, "table of resources", e->resources & ~63ull, MEMORY_READ) || !in(p, "constants", e->fau, MEMORY_READ) || !in(p, "storage", e->thread_storage, MEMORY_READ) ||
+/* 'by_helper': a job before it writes the constants */
+static bool shader(struct places *p, const struct MALI_SHADER_ENVIRONMENT *e, bool by_helper) {
+    if (!in(p, "table of resources", e->resources & ~63ull, MEMORY_READ) || !in(p, "constants", e->fau, by_helper ? 0 : MEMORY_READ) || !in(p, "storage", e->thread_storage, MEMORY_READ) ||
         !in(p, "program", e->shader, MEMORY_READ)) return false;
     if (!e->shader) return true;
     pan_unpack((const struct mali_shader_program_packed *)cpu(p->all, p->count, e->shader), SHADER_PROGRAM, s);
@@ -47,13 +48,16 @@ static bool shader(struct places *p, const struct MALI_SHADER_ENVIRONMENT *e) {
 }
 static bool draw(struct places *p, const void *job) {
     pan_section_unpack(job, MALLOC_VERTEX_JOB, TILER, tiler);
+    pan_section_unpack(job, MALLOC_VERTEX_JOB, PRIMITIVE, primitive);
     pan_section_unpack(job, MALLOC_VERTEX_JOB, DRAW, d);
     pan_section_unpack(job, MALLOC_VERTEX_JOB, POSITION, position);
     pan_section_unpack(job, MALLOC_VERTEX_JOB, VARYING, varying);
+    const bool by_helper = !primitive.index_count; /* an indirect draw */
+    if (!tiler.address) return shader(p, &position, by_helper); /* not rasterized: only the vertex function runs */
     if (!in(p, "tiler", tiler.address, 0)) return false;
     pan_unpack((const struct mali_tiler_context_packed *)cpu(p->all, p->count, tiler.address), TILER_CONTEXT, context);
     return in(p, "tiler's heap", context.heap, 0) && in(p, "depth and stencil", d.depth_stencil, MEMORY_READ) && in(p, "blending", d.blend & ~15ull, MEMORY_READ) &&
-           shader(p, &d.shader) && shader(p, &position) && shader(p, &varying);
+           shader(p, &d.shader, false) && shader(p, &position, by_helper) && shader(p, &varying, by_helper);
 }
 const char *jobs_places(const struct memory *all, unsigned count, uint64_t chain) {
     static struct places p;
@@ -67,7 +71,7 @@ const char *jobs_places(const struct memory *all, unsigned count, uint64_t chain
         bool good = true;
         if (h.type == MALI_JOB_TYPE_COMPUTE) {
             pan_section_unpack(job, COMPUTE_JOB, PAYLOAD, c);
-            good = shader(&p, &c.compute);
+            good = shader(&p, &c.compute, false);
         } else if (h.type == MALI_JOB_TYPE_MALLOC_VERTEX) {
             good = draw(&p, job);
         } else if (h.type == MALI_JOB_TYPE_FRAGMENT) {

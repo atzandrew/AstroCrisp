@@ -1,0 +1,21 @@
+# file|sed: a mistake, and device.sh has to find it
+device.m|s/if (parts > 2) g57m_order_close/if (parts > 3) g57m_order_close/
+device.m|s/if (parts > 1) g57m_memory_close(&g57);//
+device.m|s/if (service) IOObjectRelease(service);//
+device.m|s/, \[architecture release\]//
+device.m|s/^    \[self release\];$//
+device.m|s/@"Mali-G57"/*getprogname() == 'a' ? @"Mali-G57" : @"GPU"/
+g57_claims.c|s/"metal:formats", G57_LATER, C | A/"metal:format", G57_LATER, C | A/
+g57_claims.c|s/!= G57_YES) return false/== G57_NO) return false/
+g57_claims.c|s/.viewports = 1/.viewports = 16/
+g57_claims.c|s/.linear_align = align/.linear_align = 48/
+g57_claims.c|s/{.875f, .375f}/{.875f, .875f}/
+g57_flags.def|s/YES(supportsArrayOfTextures, "native_questions")/YES(supportsArrayOfTextures, "native_question")/
+g57_flags.def|s/NO(supportsTensors)/NO(supportsTensors) NO(isLowPower)/
+refusals.m|s/- (id)newBinaryArchiveWithDescriptor:(id)d error:(NSError \*\*)e { return none(e, ARCHIVES); }/- (id)newBinaryArchiveWithDescriptor:(id)d error:(NSError **)e { return nil; }/
+refusals.m|s/{ h(nil, nil, refused(TILE)); }/{}/
+refusals.m|s/- (void)dispatchThreadsPerTile:(MTLSize)s { .* }/- (void)dispatchThreadsPerTile:(MTLSize)s {}/
+refusals.m|s/- (id)newVisibleFunctionTableWithDescriptor:(id)d { return nil; }/- (id)newVisibleFunctionTableWithDescriptor:(id)d { return [NSObject new]; }/
+refusals.m|s/, \[self commit\]; } \/\*/; } \/*/
+refusals.m|s/if (given\[i\]) { fail/if (true) { fail/
+refusals.m|s/(MTLSizeAndAlign)tensorSizeAndAlignWithDescriptor:(id)d { return (MTLSizeAndAlign){0}/(MTLSizeAndAlign)tensorSizeAndAlignWithDescriptor:(id)d { return (MTLSizeAndAlign){64, 64}/

@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: MIT
+# See encoders_plants.py
+serial dispatches don't wait | native/mali_recorder.c | if (!r->concurrent && !settle(r)) return false; |  | native_recorder order
+a barrier forgets one job | native/mali_recorder.c | for (unsigned n = r->open + 1; n < end; n++) { | for (unsigned n = r->open + 1; n + 1 < end; n++) { | native_recorder order
+a barrier does nothing | native/mali_recorder.c | else settle(r); | else r->open = 0; | native_recorder order
+only the first job of an uneven grid counts | native/mali_recorder.c | .number = r->number++, .after = {after}}; | .number = p ? 0 : r->number++, .after = {after}}; | native_recorder order
+edge groups begin at 0 | native/mali_recorder.c | p.first[i] = edge ? whole : 0; | p.first[i] = 0; | native_recorder grids
+an edge has the size of a whole group | native/mali_recorder.c | p.group[i] = edge ? rest : group[i], | p.group[i] = group[i], | native_recorder grids
+the corner is left out | native/mali_recorder.c | for (unsigned k = 0; k < 8; k++) { /* bit i | for (unsigned k = 0; k < 7; k++) { /* bit i | native_recorder grids
+groups rounded down | native/mali_recorder.c | DIV_ROUND_UP((uint64_t)d->grid[i], d->group[i]) : d->groups[i]; | MAX2(d->grid[i] / d->group[i], 1) : d->groups[i]; | native_recorder grids
+the size of a whole group in the words | native/mali_recorder.c | system[4 * MALI_SYSTEM_GROUP_SIZE + i] = part[p].group[i], | system[4 * MALI_SYSTEM_GROUP_SIZE + i] = d->group[i], | native_recorder grids
+parts of a dispatch have the same threadgroup memory | native/mali_recorder.c | local[p].gpu = at, at += size[p]; | local[p].gpu = at; | native_recorder team
+dispatches side by side have the same threadgroup memory | native/mali_recorder.c | return r->shared_used += bytes, r->shared.gpu + r->shared_used - bytes; | return r->shared.gpu; | native_recorder team
+arguments not rounded up | native/mali_recorder.c | bytes += align(d->threadgroup[i], 16); | bytes += d->threadgroup[i] / 2; | native_recorder team
+arguments over the kernel's own | native/mali_recorder.c | uint32_t bytes = d->own_bytes; | uint32_t bytes = 0; | native_recorder team
+the barrier's memory reset without a barrier | native/mali_recorder.c | r->open = 0, r->shared_used = 0;\n    return true; | r->open = 0;\n    return true; | native_recorder team
+an indirect dispatch doesn't wait for its helper | native/mali_recorder.c | after = d->indirect ? first - 1 : r->barrier; | after = r->barrier; | native_recorder indirect
+the helper doesn't wait | native/mali_recorder.c | .after = {r->barrier}, .fills_next = true}) == MALI_ADDED; | .fills_next = true}) == MALI_ADDED; | native_recorder indirect
+0 groups stay a dispatch | native/mali_helpers.c | nir_bcsel(&b, some, FIELD(mali_fill_dispatch, header, 1), FIELD(mali_fill_dispatch, nothing, 1)) | FIELD(mali_fill_dispatch, header, 1) | native_recorder indirect
+the helper's axis is lost | native/mali_helpers.c | nir_ior(&b, n, nir_ishl_imm(&b, axis, 14)) | n | native_recorder indirect
+the helper forgets the registers | native/mali_helpers.c | nir_channel(&b, i < 3 ? groups : nir_imul(&b, groups, group), i % 3) | nir_channel(&b, group, i % 3) | native_recorder indirect
+the chain's tail is lost | native/mali_recorder.c | a->chain.last = b->chain.last, |  | native_recorder join
+numbers never end | native/mali_recorder.c | + parts > r->number_end) return r->full = true, false; | + parts > r->number_end + 90000) return r->full = true, false; | native_recorder many
+old stacks stay | native/mali_recorder.c | memset(c->storage, 0, sizeof(c->storage)); |  | native_recorder stacks
+the next job may be read early | native/mali_recorder.c | .after = {r->barrier}, .fills_next = true}) == MALI_ADDED; | .after = {r->barrier}}) == MALI_ADDED; | native_recorder indirect
+a chain never is long enough | native/mali_recorder.c | r->chain.jobs >= MALI_CHAIN_JOBS || |  | native_recorder long
+the draw may be read early | native/mali_draw.c | if (d.indirect) r->chain.last[4] |= 1u << 11; |  | native_draw
+the draw doesn't wait for its helper | native/mali_draw.c | d.after[0] = p->filler.number, d.after[1] = r->barrier; | d.after[0] = r->barrier; | native_draw
+one group too few in the helper | native/mali_draw.c | + 2] = p->filler.used + 1; | + 2] = MAX2(p->filler.used, 1); | native_draw
+a helper is used past its room | native/mali_draw.c | p->filler.used == p->filler.room | p->filler.used == p->filler.room + 1 | native_draw
+first instance and first vertex swapped | native/mali_helpers.c | nir_bcsel(b, indexed, fifth, nir_channel(b, w, 3)), | nir_bcsel(b, indexed, nir_channel(b, w, 3), nir_channel(b, w, 3)), | native_draw
+the first index is lost | native/mali_helpers.c | nir_bcsel(b, indexed, nir_channel(b, w, 2), nir_imm_int(b, 0))}; | nir_imm_int(b, 0)}; | native_draw
+a strip starts over after each triangle | native/mali_helpers.c | nir_bcsel(&b, strip, nir_imm_int(&b, 2), zero)); | zero); | native_draw
+a restart doesn't start over | native/mali_helpers.c | nir_bcsel(&b, nir_iand(&b, indexed, nir_ieq_imm(&b, v, RESTART)), zero, nir_iadd_imm(&b, V(run), 1)) | nir_iadd_imm(&b, V(run), 1) | native_draw
+blocks don't know of the ones before | native/mali_helpers.c | store(&b, word, 0, V(last));\n | store(&b, word, 0, own);\n | native_draw
+a triangle that a restart cuts is kept | native/mali_helpers.c | w[i] = nir_bcsel(&b, cut, restart, v[i]); | w[i] = v[i]; | native_draw
+more indices than there are | native/mali_helpers.c | count = nir_umin(&b, s.count, nir_usub_sat(&b, most, s.start)); | count = s.count; | native_draw
+the edges aren't waited for | native/mali_draw.c | d->count = threads * 6, d->after[0] = after; | d->count = threads * 6; | native_draw
+edge jobs don't wait for one another | native/mali_draw.c | .number = r->number, .after = {after}, | .number = r->number, .after = {r->barrier}, | native_draw
+writing draws aren't counted | native/mali_draw.c | if (writes && !r->open) r->open = d.number; |  | native_draw
+hidden draws that write are left out | native/mali_draw.c | if (!seen && !v->info.writes_global) return MALI_NOTHING; | if (!seen) return MALI_NOTHING; | native_draw
+a second part clears again | native/mali_pass.c | later[i]->clear = false, later[i]->load = later[i]->pixels; | later[i]->load = later[i]->pixels; | native_draw
+each draw takes a number | native/mali_draw.c | d.number = writes ? r->number++ : 0; | d.number = r->number++; | native_draw
+the tiler's memory isn't looked at | native/mali_draw.c | (p->drawn && r->geometry + more > p->heap.size) | (p->drawn && r->geometry + more > ~0ull) | native_draw
+a pass never is long enough | native/mali_draw.c | r->chain.jobs >= MALI_CHAIN_JOBS || |  | native_draw
+a first vertex below 0 is cut | native/mali_draw.c | (int32_t)d->first /* | (int32_t)MIN2(d->first, 1u << 30) /* | native_draw
+the last core's samples are left out | native/mali_helpers.c | nir_break_if(&b, nir_uge(&b, c, cores)); | nir_break_if(&b, nir_uge(&b, c, nir_iadd_imm(&b, cores, -1))); | native_draw
+samples of the first part only | native/mali_helpers.c | nir_break_if(&b, nir_uge(&b, nir_load_var(&b, n), count)); | nir_break_if(&b, nir_uge(&b, nir_load_var(&b, n), nir_imm_int(&b, 1))); | native_draw
+a later part writes its sum, too | native/mali_helpers.c | nir_push_if(&b, nir_ine_imm(&b, count, 0)); | nir_push_if(&b, nir_ieq(&b, count, count)); | native_draw
+samples are never added to what is there | native/mali_helpers.c | nir_push_if(&b, nir_ine_imm(&b, add, 0)); | nir_push_if(&b, nir_ine(&b, add, add)); | native_draw
+half of the tiler's beginning is copied | native/mali_helpers.c | 0, load(&b, nir_iadd(&b, from, place), 0, 4, 32)); | 0, load(&b, nir_iadd(&b, from, place), 0, 2, 32)); | native_draw
+another tiler for the second part | native/mali_pass.c | p->tiler = at.gpu, p->begun = at; | p->tiler = at.gpu, p->begun = at, p->begun.cpu = (uint8_t *)at.cpu + 64; | native_draw
+a target that isn't there is written | native/mali_draw.c | p->written &= there, |  | native_states
+what is below an unknown target vanishes | native/mali_draw.c | p->kills = p->reorders = false; /* that | (void)p; /* that | native_states
+only 16 attributes | native/mali_draw.c | util_last_bit(used) | MIN2(util_last_bit(used), 16) | native_states
+the order is always free | native/mali_draw.c | solid && pipe->reorders && | solid && | native_states
+the order is never free | native/mali_draw.c | allow_primitive_reorder = solid && | allow_primitive_reorder = false && solid && | native_states
+joined jobs are not counted | native/mali_recorder.c | a->chain.jobs += b->chain.jobs; | (void)0; | native_recorder
+large groups in the plain form | native/mali_recorder.c | threads > d->plain_threads ? d->combined : d->program | threads > d->plain_threads && !d->combined ? NULL : d->program | native_recorder large
+all groups in the large form | native/mali_recorder.c | d->plain_threads && threads > d->plain_threads | d->plain_threads | native_recorder large
+setBytes doesn't copy new ones | plugin/encoders/bound.c | if (at.gpu) memcpy(at.cpu, bytes, size); | if (at.gpu) memcpy(at.cpu, bytes, size - 1); | encoders_compute_test
+an offset past the end is taken | plugin/encoders/bound.c | if (!r || offset > r->bytes) { | if (!r) { | encoders_compute_test
+an index past the last buffer | plugin/encoders/bound.c | if (index < G57E_BUFFERS && b->buffer[index]) place_buffer | if (b->buffer[index % G57E_BUFFERS]) place_buffer | encoders_compute_test
+a lower offset isn't named | plugin/encoders/bound.c | if (offset < b->named[i]) b->named[i] = offset, b->new_buffers \|= 1u << i; | if (b->named[i] == UINT64_MAX) b->named[i] = offset, b->new_buffers \|= 1u << i; | encoders_compute_test
+another function's uses aren't named | plugin/encoders/bound.c | b->new_buffers \|= (now->buffer_read & ~before->buffer_read) \| (now->buffer_written & ~before->buffer_written); | (void)now; | encoders_compute_test
+a buffer that is bound in place of another isn't named | plugin/encoders/bound.c | b->buffer[index] = r, b->named[index] = UINT64_MAX; | b->buffer[index] = r; | encoders_compute_test
+writes count as reads | plugin/encoders/bound.c | (s->buffer_written >> i & 1 ? G57_WRITES : 0), b->named[i] | 0, b->named[i] | encoders_compute_test
+limits of a sampler are ignored | plugin/encoders/bound.c | if (handle) b->words[MALI_WORD_SAMPLER + index] = handle; | if (handle) {} | encoders_compute_test
+texture nil leaves the old one | plugin/encoders/bound.c | b->words[MALI_WORD_TEXTURE + index] = t ? t->handle : 0; | b->words[MALI_WORD_TEXTURE + index] = t ? t->handle : b->words[MALI_WORD_TEXTURE + index]; | encoders_compute_test
+nothing bound is kept alive | plugin/encoders/bound.c | if (!g57m_commands_bind(e->commands, object)) e->failed = true; /* | if (0) e->failed = true; /* | encoders_compute_test
+the table of uses isn't rebuilt | plugin/encoders/encoder.c | at[place(u, use[i].resource, use[i].residency)] = i + 1; | (void)at; | encoders_compute_test
+uses joined wrongly | plugin/encoders/encoder.c | old->offset = from, old->access \|= access; | old->offset = from; | encoders_compute_test
+an older use keeps its offset | plugin/encoders/encoder.c | old->offset = from, old->access \|= access; | old->access \|= access; | encoders_compute_test
+waits of fences are lost | plugin/encoders/encoder.c | .fences = last ? e->fences : waits, | .fences = last ? e->fences - waits : 0, | encoders_compute_test
+updates of fences with the first unit | plugin/encoders/encoder.c | .fences = last ? e->fences : waits, | .fences = e->units ? 0 : e->fences, | encoders_compute_test
+an encoder with only fences gives nothing | plugin/encoders/encoder.c | (e->recorder.chain.first \|\| e->fences)) g57e_give | e->recorder.chain.first) g57e_give | encoders_compute_test
+further units don't wait | plugin/encoders/encoder.c | .after_last = e->units != 0, | .after_last = false, | encoders_compute_test
+the helper's pipeline is without a place | plugin/encoders/encoder.c | d->helper = &fill->program, | d->helper = NULL, | encoders_compute_test
+inline samplers aren't there | plugin/encoders/encoder.c | d->words[MALI_WORD_SAMPLER + 16 + i] = p->sampler[i]; | (void)i; | encoders_compute_test
+a barrier does nothing | plugin/encoders/compute.m | - (void)memoryBarrierWithScope:(NSUInteger)scope { (void)scope, g57e_barrier(&e); } | - (void)memoryBarrierWithScope:(NSUInteger)scope { (void)scope; } | encoders_compute_test
+every encoder is concurrent | plugin/encoders/compute.m | c->encoders++, concurrent); | c->encoders++, true); | encoders_compute_test
+a grid stays for the next dispatch | plugin/encoders/compute.m | dispatch.grid = NULL, dispatch.indirect = 0; | dispatch.indirect = 0; | encoders_compute_test
+an indirect buffer isn't named | plugin/encoders/compute.m | g57e_use(&e, r, G57_READS, o, 12, false); |  | encoders_compute_test
+a large group is taken | plugin/encoders/compute.m | s.width * s.height * s.depth > pipeline->max_threads))) | false)) && s.width > 1000000) | encoders_compute_test
+useResource does nothing | plugin/encoders/objc.h | (usage & MTLResourceUsageWrite ? G57_WRITES : 0), 0, 0, false); | 0, 0, 0, false); | encoders_compute_test
+the tiler's start is not put back | plugin/encoders/render.c | run(r, &COPY, &(struct mali_copy){r->begun.gpu, r->pass.begun.gpu}, sizeof(struct mali_copy), MALI_TILER_BYTES / 16) && g57e_next(e) | true | encoders_render_test parallel
+only half of it is put back | plugin/encoders/render.c | sizeof(struct mali_copy), MALI_TILER_BYTES / 16) | sizeof(struct mali_copy), MALI_TILER_BYTES / 32) | encoders_render_test parallel
+encoders in the order in which they ended | plugin/encoders/render.c | t->member[t->members++] = m; | memmove(t->member + 1, t->member, t->members++ * sizeof(m)), t->member[0] = m; | encoders_render_test parallel
+encoders share their numbers | plugin/encoders/render.c | atomic_fetch_add(&r->team->number, NUMBERS) | atomic_load(&r->team->number) | encoders_render_test parallel
+a full set of numbers is not seen | plugin/encoders/render.c | from <= MALI_NUMBERS + 1 - NUMBERS | from <= 1 << 30 | encoders_render_test parallel
+numbers from 1 on without a part of its own | plugin/encoders/render.c | .alone = r->alone}; | .alone = false}; | encoders_render_test parallel
+open jobs are forgotten with new numbers | plugin/encoders/render.c | if (!c->full \|\| c->open \|\| | if (!c->full \|\| | encoders_render_test parallel
+the tiler's memory of all encoders together is not looked at | plugin/encoders/render.c | c->geometry + p->recorder.geometry > r->pass.heap.size | false | encoders_render_test parallel
+a cut of one encoder is forgotten | plugin/encoders/render.c | next = p->cut \|\| p->alone; | next = p->alone; | encoders_render_test parallel
+what encoders use is forgotten | plugin/encoders/render.c | g57e_use(e, u->resource, u->access, u->offset, u->bytes, u->residency); | (void)u; | encoders_render_test parallel
+samples of encoders are forgotten | plugin/encoders/render.c | r->sums.sum[r->sums.count++] = m->sums.sum[k]; | (void)k; | encoders_render_test parallel
+all encoders take from one pool | plugin/encoders/render.c | if (good) c->pool = &p->jobs.pool, | if (good && 0) c->pool = &p->jobs.pool, | encoders_render_test parallel
+an encoder that hasn't ended | plugin/encoders/render.c | all &= t->member[i]->ended; | all &= true; | encoders_render_test parallel
+same places are not added up | plugin/encoders/render.c | s[i + same].to == s[i].to | false | encoders_render_test visibility
+the places are not sorted | plugin/encoders/render.c | qsort(s, n, sizeof(*s), by_place); | (void)by_place; | encoders_render_test visibility
+counters are not zeroed | plugin/encoders/render.c | memset(at.cpu, 0, bytes); | memset(at.cpu, 1, bytes); | encoders_render_test visibility
+what was there is always added | plugin/encoders/render.c | .add = r->adds}; | .add = 1}; | encoders_render_test visibility
+one core is left out | native/mali_helpers.c | nir_break_if(&b, nir_uge(&b, c, cores)); | nir_break_if(&b, nir_uge(&b, c, nir_iadd_imm(&b, cores, -1))); | encoders_render_test visibility
+the buffer for samples is not named | plugin/encoders/render.c | g57e_use(e, r->visibility, G57_WRITES | g57e_use(e, NULL, G57_WRITES | encoders_render_test visibility
+counting does not stop | plugin/encoders/render.c | r->draw.counts = MALI_COUNT_NOTHING;\n    if | if | encoders_render_test visibility
+memoryless targets get no memory | plugin/encoders/render.c | if (!real_memory(r)) return false; | (void)real_memory; | encoders_render_test parts
+all memoryless targets get one memory | plugin/encoders/render.c | t->pixels = piece.gpu; | t->pixels = 1 << 20; | encoders_render_test parts
+a memoryless target is stored | plugin/encoders/render.c | store != G57E_RESOLVE && !(r->memoryless >> i & 1); | store != G57E_RESOLVE; | encoders_render_test parts
+the pass is cut at once | plugin/encoders/render.c | if (pixels) r->split = true; | if (pixels) r->e.next(&r->e); | encoders_render_test parts
+pixels are not waited for | plugin/encoders/render.m | if (after & MTLRenderStageFragment) | if (false) | encoders_render_test barriers
+a clear without draws is left out | plugin/encoders/render.c | (t->clear && t->store) \|\| t->resolved | t->resolved | encoders_render_test passes
+a pass that does nothing is given | plugin/encoders/render.c | return r->e.recorder.chain.first;\n} | return true;\n} | encoders_render_test passes
+updates of fences come twice | plugin/encoders/encoder.c | e->fences = last ? 0 : e->fences - waits | e->fences = e->fences - waits | encoders_render_test passes
+indices are not clipped | plugin/encoders/render.c | (uint32_t)MIN2(v->count, there) | (uint32_t)v->count | encoders_render_test draws
+the offset of indices is forgotten | plugin/encoders/render.c | d->indices = v->index->gpu + v->index_offset | d->indices = v->index->gpu | encoders_render_test draws
+the index buffer is not named | plugin/encoders/render.c | g57e_use(&r->e, v->index, | g57e_use(&r->e, NULL, | encoders_render_test draws
+the fragment function's buffers are not named | plugin/encoders/render.c | for (unsigned i = 0; i < 2; i++) g57e_bound_use( | for (unsigned i = 0; i < 1; i++) g57e_bound_use( | encoders_render_test draws
+the numbers of an indirect draw are not named | plugin/encoders/render.c | g57e_use(e, v->indirect, | g57e_use(e, NULL, | encoders_render_test indirect
+strips and triangles are mixed up | plugin/encoders/state.c | MESA_PRIM_TRIANGLES, MESA_PRIM_TRIANGLE_STRIP}; | MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLES}; | encoders_render_test draws
+front and back are mixed up | plugin/encoders/render.m | cull_front = m == MTLCullModeFront | cull_front = m == MTLCullModeBack | encoders_render_test state
+a viewport that is no number | plugin/encoders/state.c | good &= fabs(v[i]) < 1e6; | good &= !(fabs(v[i]) > 1e6); | encoders_render_test state
+a level of a view is not added | plugin/encoders/render.c | *level = t->view.first_level + (uint32_t)p.level; | *level = 0; | encoders_render_test targets
+the view's format is forgotten | plugin/encoders/render.c | if (!plane) to->format = t->view.format; |  | encoders_render_test targets
+whole numbers are cleared as float | plugin/encoders/state.c | util_format_is_pure_integer(format), | false, | encoders_render_test targets
+the stencil goes where the depth is | plugin/encoders/render.c | *pixels = plane ? t->stencil_pixels : t->pixels; | *pixels = t->pixels; | encoders_render_test targets
+a missing target is written | native/mali_draw.c | p->written &= there, p->constant &= there; | p->constant &= there; | encoders_render_test missing
+pixels below a target that isn't written vanish | native/mali_draw.c | p->kills = p->reorders = false; /* that | (void)p; /* that | encoders_render_test missing
+formats are not compared | plugin/encoders/render.c | now->format[i] != r->pass.target[i].texture.format | false | encoders_render_test refused
+samples are not compared | plugin/encoders/render.c | p->rasterizes && p->samples != r->pass.samples | false | encoders_render_test refused
+several layers are taken | plugin/encoders/render.m | [d renderTargetArrayLength] > 1 | false | encoders_render_test refused
+a small resolve is taken | plugin/encoders/render.c | u_minify(t->layout.height, to->resolve_level) < r->pass.height | false | encoders_render_test refused
+a stencil without a target is tested | plugin/encoders/state.c | !stencil ? &d->only_depth : | !stencil ? &d->state.depth : | encoders_render_test depth
+the depth state is not kept | plugin/encoders/render.m | if (now && !g57m_commands_bind(render.e.commands, (void *)now)) | if (false) | encoders_render_test depth
+a part ends nowhere | native/mali_draw.c | if (r->chain.jobs >= MALI_CHAIN_JOBS \|\| ( | if (( | encoders_render_test many
+buffers with attributes are not named | plugin/encoders/render.c | if (i == G57E_VERTEX) s.buffer_read \|= p->vertex_buffers; |  | encoders_render_test attributes
+the first instance is forgotten for attributes | native/mali_draw.c | else skip = (uint64_t)d->first_instance * p->layout[i].stride; | else skip = 0; | encoders_render_test attributes
+the size of an attribute's buffer is forgotten | native/mali_draw.c | d->vertex_size ? d->vertex_size[p->buffer[i]] : UINT32_MAX | UINT32_MAX | encoders_render_test attributes
+limits wider than a sampler's own are ignored | plugin/encoders/bound.c | if (!s) return;\n    const uint32_t handle | if (!s \|\| (lod_min <= s->sampler.lod_min && lod_max >= s->sampler.lod_max)) return;\n    const uint32_t handle | encoders_render_test samplers
+samples without targets are known too late | plugin/encoders/render.c | if (!r->there) r->pass.samples = (uint32_t)MIN2(MAX2(without, 1), 255); | r->pass.samples = MAX2(r->pass.samples, 1); | encoders_render_test passes
+own places for the samples are taken | plugin/encoders/render.c | if (!same) g57e_fail( | if (0) g57e_fail( | encoders_render_test passes

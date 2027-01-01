@@ -1,0 +1,134 @@
+/* SPDX-License-Identifier: MIT */
+/* Every yes or no that the device answers by name, and what it rests on. Included by device.m, which makes a method of each
+ * line, and by the test of them. So there is no second place where an answer could differ.
+ *
+ * FACT(name): true by what the thing is; there is nothing to test.
+ * YES(name, test): true, and the test has shown it on the G57.
+ * LATER(name, test): the code is there or is being written. NO until the test has passed on the phone; then the line becomes YES. "": nobody has written one yet.
+ * NO(name): not offered. The comment above says why.
+ *
+ * A test is a file of gpu/native/test without ".c", or "metal:NAME" for a part of gpu/metal-test. gpu/plugin/test/device_claims_test.c looks whether it exists. */
+
+/* ---- what the device is ---- */
+FACT(hasUnifiedMemory) /* the GPU reads the CPU's memory */
+NO(isLowPower) NO(isHeadless) NO(isRemovable) /* there is one GPU, and the panel hangs on it */
+NO(supportPriorityBand)
+/* True as they stand: the chip has no ray tracing, no mesh stage and no arithmetic in bfloat */
+FACT(requiresRaytracingEmulation) FACT(requiresMeshShaderEmulation) FACT(requiresBFloat16Emulation)
+
+/* ---- targets and passes ---- */
+YES(supportsProgrammableBlending, "native_states") YES(isFramebufferReadSupported, "native_states") /* the shader reads the tile, each sample of it */
+YES(supportsSeparateDepthStencil, "native_states") /* two textures, as the chip wants it */
+YES(supportsCountingOcclusionQuery, "native_states")
+YES(supportsMemorylessRenderTargets, "metal:passes") /* what stays in the tile needs no memory. Only a pass that is cut in parts needs some */
+YES(supportsLargeFramebufferConfigs, "metal:passes") YES(isLargeMRTSupported, "metal:passes") /* eight targets of 128 bits: smaller tiles */
+YES(supportsRenderPassWithoutRenderTarget, "metal:passes")
+YES(supportsCombinedMSAAStoreAndResolveAction, "metal:passes")
+YES(supportsMSAADepthResolve, "metal:passes") YES(supportsMSAADepthResolveFilter, "metal:passes")
+YES(supportsMSAAStencilResolve, "metal:passes") LATER(supportsMSAAStencilResolveFilter, "")
+NO(supportsProgrammableSamplePositions) NO(areProgrammableSamplePositionsSupported) /* the chip covers pixels at the usual places, whatever the array of positions says: shown on the phone */
+LATER(supports32BitMSAA, "") LATER(supports32bpcMSAATextures, "") LATER(isMsaa32bSupported, "")
+YES(supportsRenderToLinearTextures, "metal:passes")
+YES(supportsNonPrivateDepthStencilTextures, "metal:passes") YES(supportsNonPrivateMSAATextures, "metal:passes") /* all memory is the same memory */
+LATER(supportsConditionalLoadStore, "")
+/* Tiles are the driver's business: the chip runs no program for a tile, and keeps no order between overlapping fragments */
+NO(supportsTileShaders) NO(supportsNonSquareTileShaders) NO(supportsImageBlocks) NO(supportsImageBlockSampleCoverageControl) NO(supportsConditionalTileDispatch)
+NO(supportsRasterOrderGroups) NO(supportsRasterOrderGroupsColorAttachment) NO(areRasterOrderGroupsSupported) NO(supportsFragmentOnlyEncoders)
+NO(supportsPostDepthCoverage) NO(supportsRenderTargetTextureRotation)
+/* One layer and one viewport. More of them is in the chip, and not yet in the driver */
+NO(supportsLayeredRendering) NO(supportsViewportAndScissorArray) NO(supportsTexture2DMultisampleArray)
+/* No hardware */
+NO(supportsVertexAmplification) NO(supportsVariableRateRasterization) NO(supportsDepthBoundsTesting) NO(supportsSeparateVisibilityAndShadingRate) NO(supportsExplicitVisibilityGroups)
+
+/* ---- drawing ---- */
+YES(supportsBaseVertexInstanceDrawing, "metal:features")
+YES(supportsIndirectDrawAndDispatch, "metal:features") YES(supportsIndirectStageInRegion, "metal:features")
+YES(supportsDepthClipMode, "metal:features")
+YES(supportsInvariantVertexPosition, "metal:features")
+YES(supportsUnalignedVertexFetch, "metal:features")
+NO(supportsDepthClipModeClampExtended) NO(supportsPrimitiveRestartOverride) NO(supportsFixedLinePointFillDepthGradient) NO(isFixedLinePointFillDepthGradientSupported)
+NO(supportsDynamicAttributeStride) NO(supportsExtendedVertexFormats) NO(supportsStencilFeedback)
+/* No such stage in the chip, and none made of compute jobs yet */
+NO(supportsTessellation) NO(supportsIndirectTessellation) NO(supportsDynamicControlPointCount) NO(supportsFP32TessFactors)
+NO(supportsMeshShaders) NO(supportsMeshShadersInICB) NO(supportsMeshRenderDynamicLibraries)
+/* A command buffer that the GPU writes is not done */
+NO(supportsGFXIndirectCommandBuffers) NO(supportsCMPIndirectCommandBuffers) NO(supportsCommandBufferJump) NO(supportsExtendedIndirectRenderCommand)
+
+/* ---- buffers, arguments, order ---- */
+YES(supportsArgumentBuffers, "native_questions") YES(supportsArgumentBuffersTier2, "native_questions") /* addresses and handles, which the CPU or the GPU may write */
+YES(supportsArrayOfTextures, "native_questions") /* each thread with a texture of its own */
+YES(supportsIndirectTextures, "native_questions")
+YES(supportsArrayOfSamplers, "metal:features") YES(supportsMutableTier1ArgumentBuffers, "metal:features")
+YES(supportsWritableArrayOfTextures, "metal:features") YES(supportsIndirectWritableTextures, "metal:features")
+YES(supportsReadWriteBufferArguments, "metal:features") YES(supportsFragmentBufferWrites, "metal:hazards")
+YES(supportsComputeMemoryBarrier, "metal:hazards") YES(supportsRenderMemoryBarrier, "metal:features") YES(supportsConcurrentComputeDispatch, "metal:hazards")
+YES(supportsNonUniformThreadgroupSize, "metal:features")
+YES(supportsResourceHeaps, "metal:hazards") YES(supportsPlacementHeaps, "metal:heaps") YES(isPlacementHeapSupported, "metal:heaps")
+YES(supportsSharedStorageHeapResources, "metal:hazards") YES(supportsSharedStorageTextures, "metal:blits")
+LATER(supportsSharedTextureHandles, "")
+NO(supportsPartialRenderMemoryBarrier) NO(supportsCommandQueueBarriers) NO(supportsMemoryOrderAtomics) NO(supportsDeviceCoherency) NO(supportsAtomicWaitNotify)
+NO(supportsBufferWithAddressRanges) NO(supportsHeapWithAddressRanges) NO(supportsResourceDetachBacking)
+NO(supportsBufferWithIOSurface) NO(supportsStreamingCodecSignaling) NO(supportsLateEvalEvent)
+NO(supportsBufferBoundsChecking) NO(supportsStackOverflowErrorCode) NO(supportsSetThreadgroupPackingDisabled) NO(supportsIABHashForTools)
+/* The kernel maps whole objects */
+NO(supportsSparseTextures) NO(supportsSparseHeaps) NO(supportsSparseDepthAttachments) NO(supportsPlacementSparse)
+
+/* ---- textures and samplers ---- */
+YES(supports32BitFloatFiltering, "metal:features") YES(isFloat32FilteringSupported, "metal:features") /* the chip has it, at a quarter of the speed for four channels */
+YES(supportsTextureSwizzle, "metal:features") YES(supportsTextureCubeArray, "metal:features") LATER(supports3DASTCTextures, "")
+YES(supportsASTCTextureCompression, "metal:blocks") YES(isASTCPixelFormatsSupported, "metal:blocks")
+YES(supportsReadWriteTextureArguments, "metal:features") /* one channel of 32 bits */
+YES(supportsRenderTextureWrites, "metal:features")
+YES(supportsTextureOutOfBoundsReads, "metal:features") YES(supportsNonZeroTextureWriteLOD, "metal:features") YES(supportsMipLevelsSmallerThanBlockSize, "metal:blits")
+YES(supportsLinearTextureFromSharedBuffer, "metal:lifetime") LATER(supportsRelaxedTextureViewRequirements, "")
+YES(supportsSamplerCompareFunction, "metal:features") YES(supportsMirrorClampToEdgeSamplerMode, "metal:sampling") YES(supportsBlackOrWhiteSamplerBorderColors, "metal:features")
+YES(supportsShaderMinLODClamp, "metal:features")
+LATER(supportsFloat16InfNanFiltering, "")
+NO(supportsReadWriteTextureArgumentsTier2) NO(supportsReadWriteTextureCubeArguments) /* not before more formats are shown */
+NO(supportsSRGBwrites) NO(supportsPacked32TextureBufferWrites) NO(supportsRGBTextureBuffers) NO(supportsOpenCLTextureWriteSwizzles)
+NO(supportsQueryTextureLOD) NO(supportsShaderLODAverage) NO(supportsTextureViewMinLOD) NO(supportsExtendedSamplerLODBiasRange) NO(supportsTextureMultifetch)
+NO(supportsCustomBorderColor) NO(isCustomBorderColorSupported) NO(supportsSamplerAddressModeClampToHalfBorder) NO(isClampToHalfBorderSupported) NO(supportsSamplerReductionMode)
+NO(supportsAnisoSampleFix) NO(isAnisoSampleFixSupported) NO(isMagicMipmapSupported) NO(supportsForceSeamsOnCubemaps)
+NO(supportsNorm16BCubicFiltering) NO(supportsFloat16BCubicFiltering) NO(supportsTextureAccessPatterns)
+NO(supportsLinearTexture2DArray) NO(supports2DLinearTexArraySPI) NO(supportsCompressedTextureViewSPI) NO(supportsFillTexture) NO(supportsBufferlessClientStorageTexture)
+/* Formats that the chip lacks. Of BC it has the first three of seven */
+NO(supportsPVRTC) NO(supportsBCTextureCompression) NO(supports3DBCTextures) NO(isBCTextureCompressionSupported) NO(supportsASTCHDRTextureCompression)
+NO(isDepth24Stencil8PixelFormatSupported) NO(supportsRGBA10A2Gamma) NO(isRGB10A2GammaSupported) NO(supportsBGR10A2) NO(supportsPublicXR10Formats) NO(supportsExtendedXR10Formats)
+NO(supportsLossyCompression) NO(supportsInterchangeTiled) NO(supportsPerPlaneCompression) NO(supportsComputeCompressedTextureWrite)
+/* Video planes as one texture: step 5 */
+NO(supportsLimitedYUVFormats) NO(supportsExtendedYUVFormats) NO(supportsAlphaYUVFormats) NO(supportsYCBCRFormats) NO(supportsYCBCRFormats12) NO(supportsYCBCRFormatsPQ)
+NO(supportsYCBCRFormatsXR) NO(supportsYCBCRPackedFormats12) NO(supportsYCBCRPackedFormatsPQ) NO(supportsYCBCRPackedFormatsXR) NO(supportsColorSpaceConversionMatrixSelection)
+
+/* ---- shaders ---- */
+YES(supportsNativeHardwareFP16, "native_cases") /* halves are computed as halves */
+YES(supportsInt64, "metal:features") YES(supportsBfloat16Format, "metal:features") YES(supportsBfloat16Buffers, "metal:features")
+YES(supportsSIMDGroup, "metal:features") YES(supportsSIMDShufflesAndBroadcast, "metal:features") YES(supportsSIMDReduction, "metal:features") YES(supportsSIMDShuffleAndFill, "metal:features")
+YES(supportsQuadGroup, "metal:features") YES(supportsQuadShufflesAndBroadcast, "metal:features") YES(supportsQuadReduction, "metal:features") YES(isQuadDataSharingSupported, "metal:features")
+YES(supportsFastMathInfNaNPropagation, "metal:features")
+NO(supportsSIMDGroupMatrix) NO(supportsSIMDGroupParallelForwardProgress) NO(supportsForkJoin) NO(supportsFP8) NO(supportsPackUnpackSmallInteger)
+NO(supportsMXU) NO(supportsMXUNarrowTileSizes) NO(supportsRTZRounding) NO(isRTZRoundingSupported)
+NO(supportsAtomicUlongVoidMinMax) NO(supportsAtomicFloat) /* atomics have 32 bits and whole numbers */
+NO(supportsShaderBarycentricCoordinates) NO(areBarycentricCoordsSupported) NO(supportsPullModelInterpolation)
+/* The compiler makes no calls: everything is one function */
+NO(supportsFunctionPointers) NO(supportsFunctionPointersFromRender) NO(supportsFunctionPointersFromMesh) NO(supportsSharedFunctionTables)
+NO(supportsDynamicLibraries) NO(supportsRenderDynamicLibraries) NO(supportsStatefulDynamicLibraries) NO(supportsBinaryLibraries)
+NO(supportsGlobalVariableRelocation) NO(supportsGlobalVariableRelocationRender) NO(supportsGlobalVariableRelocationCompute)
+NO(supportsGlobalVariableBindings) NO(supportsGlobalVariableBindingInDylibs) NO(supportsTLS)
+/* Compiled shaders lie in the driver's own folder, and not in archives of Metal's */
+NO(supportsBinaryArchives) NO(supportsPipelineLibraries)
+NO(supportsAIRNTBinaryArchiveFunctionPointers) NO(supportsAIRNTBinaryArchiveSpecializedFunctions) NO(supportsAIRNTBinaryArchiveStitchedFunctions)
+
+/* ---- ray tracing: no hardware ---- */
+NO(supportsRaytracing) NO(supportsRaytracingFromRender) NO(supportsPrimitiveMotionBlur) NO(supportsHeapAccelerationStructureAllocation) NO(supportsIntersectionFunctionBuffers)
+NO(supportsRayTracingAccelerationStructureCPUDeserialization) NO(supportsRayTracingBuffersFromTables) NO(supportsRayTracingCurves) NO(supportsRayTracingDirectIntersectionResultAccess)
+NO(supportsRayTracingExtendedVertexFormats) NO(supportsRayTracingGPUTableUpdateBuffers) NO(supportsRayTracingICBs) NO(supportsRayTracingIndirectInstanceAccelerationStructureBuild)
+NO(supportsRayTracingMatrixLayout) NO(supportsRayTracingMultiLevelInstancing) NO(supportsRayTracingPerComponentMotionInterpolation) NO(supportsRayTracingPerPrimitiveData)
+NO(supportsRayTracingTraversalMetrics)
+
+/* ---- Metal 4, which begins with much larger GPUs ---- */
+NO(supportsMTL4CommandAllocator) NO(supportsMTL4CommandQueue) NO(supportsMTL4Compiler) NO(supportsMTL4ComputeCommandEncoder) NO(supportsMTL4Counters)
+NO(supportsMTL4LateBoundRenderTargets) NO(supportsMTL4PSOSpecialization) NO(supportsMTL4PlacementSparse) NO(supportsMTL4RenderCommandEncoder) NO(supportsMTLTextureViewPools)
+NO(supportsMachineLearningCommandEncoders) NO(supportsTensors) NO(supportsMultiPlaneTensors)
+
+/* ---- tools ---- */
+NO(supportsGPUStatistics) NO(supportsBufferPrefetchStatistics) NO(supportsDeadlineProfile) NO(supportsPerformanceStateAssertion) NO(supportsDevicePartitioning) NO(supportsVirtualSubstreams)

@@ -39,6 +39,13 @@ static inline IOReturn g57_memory_surface(io_connect_t c, uint64_t address, uint
     memset(made, 0, sizeof(*made));
     return IOConnectCallMethod(c, G57_MEMORY_SURFACE, NULL, 0, &in, sizeof(in), NULL, NULL, made, &size);
 }
+/* The program's own pages at 'cpu' */
+static inline IOReturn g57_memory_import(io_connect_t c, uint64_t address, const void *cpu, uint64_t bytes, bool writes, struct g57_memory_made *made) {
+    const struct g57_import in = {address, (uintptr_t)cpu, bytes, writes, 0};
+    size_t size = sizeof(*made);
+    memset(made, 0, sizeof(*made));
+    return IOConnectCallMethod(c, G57_MEMORY_IMPORT, NULL, 0, &in, sizeof(in), NULL, NULL, made, &size);
+}
 static inline IOReturn g57_memory_purge(io_connect_t c, uint32_t handle, uint32_t state, uint32_t *before) {
     const uint64_t in[2] = {handle, state};
     uint64_t out = 0;
@@ -65,6 +72,14 @@ static inline IOReturn g57_timeline_create(io_connect_t c, uint32_t *handle, con
     uint32_t n = 2;
     const IOReturn r = IOConnectCallMethod(c, G57_TIMELINE_CREATE, NULL, 0, NULL, 0, out, &n, NULL, NULL);
     return *handle = (uint32_t)out[0], *value = (const volatile uint64_t *)(uintptr_t)out[1], r;
+}
+/* A timeline that is an IOSurfaceSharedEvent, by the name of its port */
+static inline IOReturn g57_timeline_event(io_connect_t c, uint32_t port, uint32_t *handle) {
+    const uint64_t in = port;
+    uint64_t out = 0;
+    uint32_t n = 1;
+    const IOReturn r = IOConnectCallMethod(c, G57_TIMELINE_EVENT, &in, 1, NULL, 0, &out, &n, NULL, NULL);
+    return *handle = (uint32_t)out, r;
 }
 static inline IOReturn g57_signal(io_connect_t c, uint32_t timeline, uint64_t value) {
     const uint64_t in[2] = {timeline, value};

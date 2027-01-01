@@ -114,7 +114,7 @@ class PackError(ValueError):
     pass
 
 
-PLUGIN = "/System/Library/Extensions/MalumMaliMetal.bundle/Contents/MacOS/MalumMaliMetal"
+PLUGIN = "/System/Library/Extensions/{0}.bundle/Contents/MacOS/{0}"  # {0}: the program's name, AstroG57Metal for the one from gpu/plugin
 
 
 def run(*command: object) -> str:
@@ -408,15 +408,15 @@ def make_probe(machine: Machine, feed_seconds: int, work: Path) -> bytes:
                               ("probe", KC_PA, DT_PA, probe), ("pattern", RD_PA, MEM_END, pattern)), work)
 
 
-def write_disk(apfs: Path, isc: Path | None, program: Path | None, to: Path) -> int:
-    """A disk for the kernel's RAM disk: Apple's file system as it is, a program from ../macos as the second partition
+def write_disk(apfs: Path, isc: Path | None, programs: list[Path], to: Path) -> int:
+    """A disk for the kernel's RAM disk: Apple's file system as it is, programs from ../macos as the partitions from the second on
     (in the shell: dd if=/dev/disk0s2 of=/mnt1/NAME, with a tmpfs on /mnt1), and the container for the settings of a Mac's hardware,
     without which Recovery does not start."""
     sector, entries = 512, bytearray(128 * 128)
     table = len(entries) // sector
     parts = [("7C3457EF-0000-11AA-AA11-00306543ECAC", "ramdisk", apfs)]
-    if program:
-        parts.append(("0FC63DAF-8483-4772-8E79-3D69D8477DE4", "program", program))
+    for i, program in enumerate(programs):
+        parts.append(("0FC63DAF-8483-4772-8E79-3D69D8477DE4", f"program{i + 1 if i else ''}", program))
     if isc:
         parts.append(("69646961-6700-11AA-AA11-00306543ECAC", "isc", isc))
     with to.open("wb") as disk:
@@ -444,16 +444,35 @@ def write_disk(apfs: Path, isc: Path | None, program: Path | None, to: Path) -> 
     return total * sector
 
 
-def trust_program(trust: bytes, program: Path | None) -> bytes:
-    """Apple's trust cache, and one of its own for the program"""
-    apple = trustcache(trust)
-    if not program:
+def hashes(program: bytes) -> list[str]:
+    """What the kernel knows a signed program by: one hash for each processor that it is built for"""
+    sys.path[:0] = [str(MALUM / "core/installer")]
+    import installed
+    magic, count = struct.unpack_from(">2I", program)
+    if magic != 0xCAFEBABE:
+        return [installed.code_hash(program)]
+    places = [struct.unpack_from(">5I", program, 8 + 20 * i)[2:4] for i in range(count)]
+    return [installed.code_hash(program[at:at + size]) for at, size in places]
+
+
+def hashes_of(program: Path) -> list[str]:
+    """The same of a file. Where the build has noted a hash beside it, it has to be that one: then both are from the same build"""
+    real, noted = hashes(program.read_bytes()), program.with_suffix(".cdhash")
+    if noted.exists() and [noted.read_text().strip()] != real:
+        raise PackError(f"{program} has the hash {' '.join(real)}, but {noted} says {noted.read_text().strip()}: copy or build both together")
+    return real
+
+
+def trust_program(trust: bytes, programs: list[Path]) -> bytes:
+    """Apple's trust cache, and one of its own for the programs"""
+    apple, ours = trustcache(trust), sorted({h for p in programs for h in hashes_of(p)})
+    if not ours:
         return apple
-    own = struct.pack("<I16sI20sBB", 1, uuid.uuid4().bytes, 1, bytes.fromhex(program.with_suffix(".cdhash").read_text()), 2, 0)
+    own = struct.pack("<I16sI", 1, uuid.uuid4().bytes, len(ours)) + b"".join(bytes.fromhex(h) + b"\2\0" for h in ours)
     return struct.pack("<III", 2, 12, len(apple) - 8 + 12) + apple[8:] + own
 
 
-def merge_trust(files: list[Path], program: Path | None) -> bytes:
+def merge_trust(files: list[Path], programs: list[Path]) -> bytes:
     """One trust cache for an installed macOS and its cryptexes, as Malum's malum_pack.py makes it: the kernel takes only two, and the
     conditions for a program's start (constraint category, byte 22) are gone, as they do not hold on a system volume without its seal."""
     entries = {}
@@ -465,8 +484,7 @@ def merge_trust(files: list[Path], program: Path | None) -> bytes:
             raise PackError(f"{path} is too short")
         for at in range(24, 24 + count * size, size):
             entries.setdefault(data[at:at + 20], data[at:at + 22] + b"\0\0")
-    if program:
-        own = bytes.fromhex(program.with_suffix(".cdhash").read_text())
+    for own in (bytes.fromhex(h) for p in programs for h in hashes_of(p)):
         entries[own] = own + b"\2\0\0\0"
     return struct.pack("<II", 1, 8) + struct.pack("<I16sI", 2, uuid.uuid4().bytes, len(entries)) + b"".join(entries[k] for k in sorted(entries))
 
@@ -482,20 +500,26 @@ def volume_group(image: Path) -> bytes:
 
 
 def check_program(image: Path, program: Path) -> None:
-    """macOS loads the plug-in on its disk only if the trust cache made here has its hash. Else WindowServer finds no GPU, and starts for ever"""
+    """macOS loads the plug-in on its disk only if the trust cache made here has its hashes. Else WindowServer finds no GPU, and starts for ever"""
     sys.path[:0] = [str(MALUM / "core/installer")]
+    import gpt
     import installed
-    image = image.resolve()
-    noted, real = program.with_suffix(".cdhash").read_text().strip(), installed.code_hash(program.read_bytes())
-    if noted != real:
-        raise PackError(f"{program} has the hash {real}, but {program.with_suffix('.cdhash')} says {noted}: copy or build both together")
-    try:
-        there = installed.program_hash(image, image.parent / "overlay", PLUGIN)
-    except FileNotFoundError:
-        raise PackError(f"the installed macOS has no {PLUGIN}: put it there first, or give --other-program") from None
+    image, real, path = image.resolve(), hashes_of(program), PLUGIN.format(program.name)
+    for left in reversed(range(installed.TRIES)):  # a running macOS can use a block again between two reads
+        try:
+            with image.open("rb") as plain:
+                start = next(p["first_lba"] for p in gpt.partitions(plain) if p["type"].upper().startswith("7C3457EF-"))
+            disk = installed.Disk(image, image.parent / "overlay")
+            there = hashes(installed.read_file(installed.Installed(disk, start * installed.SECTOR).volumes[0], path))
+            break
+        except FileNotFoundError:
+            raise PackError(f"the installed macOS has no {path}: put it there first, or give --other-program") from None
+        except (installed.ApfsError, struct.error):
+            if not left:
+                raise
     if there != real:
-        raise PackError(f"the plug-in on the disk of the installed macOS is another one than --program: {there} on the disk, {real} in "
-                        f"{program}. Put that one on the disk (build/tools/plugin.sh), or give --other-program if the program is not the plug-in")
+        raise PackError(f"the plug-in on the disk of the installed macOS is another one than --program: {' '.join(there)} on the disk, {' '.join(real)} in "
+                        f"{program}. Put that one on the disk, or give --other-program if the program is not the plug-in")
 
 
 def make_image(machine: Machine, kernel: bytes, stock_tree: bytes, disk_bytes: int, trust: bytes, extra: str,
@@ -551,7 +575,8 @@ def main() -> int:
     ap.add_argument("--from-ufs", action="store_true", help="with --installed and --ufs-write: macOS starts from the built-in storage and not over the network")
     ap.add_argument("--multi-user", action="store_true", help="boot all the way and not to the shell")
     ap.add_argument("--other-program", action="store_true", help="with --installed: --program need not be the plug-in that is on its disk")
-    ap.add_argument("--program", type=Path, help="one that macos/build.py has made, for the second partition of the RAM disk")
+    ap.add_argument("--program", type=Path, action="append", default=[], help="one that macos/build.py has made, for the second partition of the RAM disk; or the program of our "
+                    "plug-in, AstroG57Metal.bundle/Contents/MacOS/AstroG57Metal. Each further one is the next partition. macOS gets to trust them")
     ap.add_argument("--probe", action="store_true", help="the test program of stage 2 instead of macOS; needs no Apple files")
     ap.add_argument("--feed-seconds", type=int,
                     help=f"how long the watchdog is fed; the board resets up to 31 s later (default: {FEED_SECONDS}, --probe {PROBE_SECONDS})")
@@ -585,8 +610,8 @@ def main() -> int:
             else:
                 kernel, tree, trust = (f.read_bytes() for f in files)
                 if args.installed:
-                    if args.program and not args.other_program:
-                        check_program(args.installed, args.program)
+                    for program in args.program if not args.other_program else ():
+                        check_program(args.installed, program)
                     disk_bytes, args.multi_user, root = 0, True, volume_group(args.installed)
                     args.extra_args += " astro_ufs_root=1" if args.from_ufs else " malum_netdisk=2"
                     if board:  # without a watchdog and a PMIC macOS restarts, if it isn't a virtual machine

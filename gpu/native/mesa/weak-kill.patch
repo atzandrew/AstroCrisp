@@ -1,0 +1,56 @@
+A weak early kill where depth is written late, so that fragments don't wait for each other
+
+--- a/src/panfrost/lib/pan_earlyzs.c
++++ b/src/panfrost/lib/pan_earlyzs.c
+@@ -108,8 +108,15 @@
+       .update = late_update
+                    ? MALI_PIXEL_KILL_FORCE_LATE
+                    : best_early_mode(zs_always_passes, force_early_update),
++      /* With a late ZS update (discard, coverage writes) a force-early kill has
++       * to wait for the late updates of earlier fragments at the same pixel
++       * before it can test. Weak early tests against what is there and leaves
++       * the rest to the late test. Arm's driver picks exactly this.
++       */
+       .kill = late_kill ? MALI_PIXEL_KILL_FORCE_LATE
+-                        : best_early_mode(zs_always_passes, force_early_kill),
++              : (late_update && !force_early_kill)
++                 ? MALI_PIXEL_KILL_WEAK_EARLY
++                 : best_early_mode(zs_always_passes, force_early_kill),
+       .shader_readonly_zs = optimize_shader_read_only_zs,
+    };
+ }
+--- a/src/panfrost/lib/tests/test-earlyzs.cpp
++++ b/src/panfrost/lib/tests/test-earlyzs.cpp
+@@ -93,10 +93,10 @@
+ 
+ TEST(EarlyZS, ModifiesCoverageWritesZSNoSideFX)
+ {
+-   CASE(FORCE_LATE, FORCE_EARLY, ZS_WRITEMASK | WRITES_COV);
+-   CASE(FORCE_LATE, FORCE_EARLY, ZS_WRITEMASK | DISCARD);
+-   CASE(FORCE_LATE, FORCE_EARLY, ZS_WRITEMASK | ALPHA2COV);
+-   CASE(FORCE_LATE, FORCE_EARLY,
++   CASE(FORCE_LATE, WEAK_EARLY, ZS_WRITEMASK | WRITES_COV);
++   CASE(FORCE_LATE, WEAK_EARLY, ZS_WRITEMASK | DISCARD);
++   CASE(FORCE_LATE, WEAK_EARLY, ZS_WRITEMASK | ALPHA2COV);
++   CASE(FORCE_LATE, WEAK_EARLY,
+         ZS_WRITEMASK | WRITES_COV | DISCARD | ALPHA2COV);
+ }
+ 
+@@ -137,7 +137,7 @@
+ TEST(EarlyZS, NoSideFXNoShaderZS)
+ {
+    CASE(FORCE_EARLY, FORCE_EARLY, 0);
+-   CASE(FORCE_LATE, FORCE_EARLY, ALPHA2COV | DISCARD | WRITES_COV);
++   CASE(FORCE_LATE, WEAK_EARLY, ALPHA2COV | DISCARD | WRITES_COV);
+    CASE(FORCE_EARLY, FORCE_EARLY, ZS_WRITEMASK);
+ }
+ 
+@@ -154,7 +154,7 @@
+               SHADER_READS_ZS | WRITES_Z | ARCH_HAS_READONLY_ZS_OPT);
+    CASE_RO_ZS(FORCE_LATE, WEAK_EARLY, false,
+               SHADER_READS_ZS | ZS_ALWAYS_PASSES);
+-   CASE_RO_ZS(FORCE_LATE, FORCE_EARLY, false, SHADER_READS_ZS);
++   CASE_RO_ZS(FORCE_LATE, WEAK_EARLY, false, SHADER_READS_ZS);
+ }
+ 
+ TEST(EarlyZS, NoSideFXNoShaderZSAlt)

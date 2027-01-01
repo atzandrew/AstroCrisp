@@ -21,6 +21,7 @@
 #pragma once
 #include "model.hpp"
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -62,6 +63,11 @@ template <bool kThreads> class OsFor {
 
     /* ---- What a test may ask for, and look at ---- */
     uint32_t fail_at = 0;        /* the n-th allocate() from now on fails; then 0 again */
+    std::atomic<uint64_t> finisher_turns{0};
+    uint32_t move_at = 0;         /* moves() */
+    std::function<void()> on_last_failure{};
+    uint32_t listens_fail_more = 0; /* and so many after it */
+    uint32_t listens_fail_at = 0; /* event_listen() */
     uint32_t tables_fail_at = 0, pieces_fail_at = 0, power_fails = 0;
     uint32_t late_at = 0, late_us = 0; /* TestOs: the thread has no core for so long before the n-th now() */
     uint32_t switch_odds = 4;    /* one of so many chances to let somebody else go on is taken. 0: only who sleeps gives way */
@@ -71,7 +77,7 @@ template <bool kThreads> class OsFor {
     std::function<void(Range &)> on_retired;
     std::function<void(Connection &)> on_connection_gone;
     std::function<void(SurfaceUse &, int)> on_surface;   /* 2: begins, 1: ends well, 0: not */
-    uint64_t blocks = 0, bytes = 0, tables = 0, objects = 0, destroyed = 0, pieces = 0, powers = 0, interrupts = 0, connections_gone = 0, cleans = 0, forgets = 0;
+    uint64_t blocks = 0, bytes = 0, tables = 0, objects = 0, destroyed = 0, pieces = 0, powers = 0, interrupts = 0, connections_gone = 0, cleans = 0, forgets = 0, listens = 0;
     bool is_busy = false;
 
     explicit OsFor(Model &m) : model(m), choose(m.choose) {
@@ -278,6 +284,85 @@ template <bool kThreads> class OsFor {
         if (on_surface) on_surface(u, good);
     }
 
+    /* ---- Os: shared events. They have references: one of the program's, one for each timeline entry, one while somebody is to be told ---- */
+
+    struct Shared {
+        uint64_t value = 0;
+        uint32_t references = 1;
+        bool back = false; /* takes every value, also a lower one */
+        std::vector<uint64_t> asked{};
+        uint32_t underway = 0;
+    };
+    Shared *make_event(bool back = false) {
+        Guard g(*this);
+        Shared *const e = shared_.emplace_back(std::make_unique<Shared>()).get();
+        return e->back = back, e;
+    }
+    void *retain_event(Shared *e) { Guard g(*this); return ++e->references, e; }
+    /* The last program gives it back. Then it gets its highest value, as in macOS */
+    void drop_event(Shared *e) { event_signal(e, ~0ull), event_release(e); }
+    bool events_left() {
+        Guard g(*this);
+        return std::any_of(shared_.begin(), shared_.end(), [](const auto &e) { return e->references != 0u; });
+    }
+    uint64_t event_value(void *of) {
+        auto *const e = static_cast<Shared *>(of);
+        {
+            Guard g(*this);
+            if (!e->references) die("somebody looks at an event that is gone");
+            moves(*e);
+        }
+        return __atomic_load_n(&e->value, __ATOMIC_ACQUIRE);
+    }
+    void set(Shared &e, uint64_t value) {
+        if (value > e.value || e.back) __atomic_store_n(&e.value, value, __ATOMIC_RELEASE);
+        for (const uint64_t v : e.asked)
+            if (v <= e.value) tell_.push_back({&e, v}), ++e.underway;
+        std::erase_if(e.asked, [&](uint64_t v) { return v <= e.value; });
+    }
+    /* Anybody can signal at any time, whoever has our locks: just before the so manieth look at a value or request to be told */
+    void moves(Shared &e) {
+        if (move_at && !--move_at) set(e, e.value + 1u), wake_flag(3);
+    }
+    void event_signal(void *of, uint64_t value) {
+        no_lock("event_signal");
+        auto *const e = static_cast<Shared *>(of);
+        {
+            Guard g(*this);
+            if (!e->references) die("an event is signalled that is gone");
+            set(*e, value);
+        }
+        wake_flag(3), chance();
+    }
+    bool event_listen(void *of, uint64_t value) {
+        no_lock("event_listen");
+        auto *const e = static_cast<Shared *>(of);
+        bool fails = false;
+        {
+            Guard g(*this);
+            if (!e->references) die("somebody wants to be told of an event that is gone");
+            moves(*e);
+            if (listens_fail_at && !--listens_fail_at) fails = true, listens_fail_at = listens_fail_more ? 1u : 0u, listens_fail_more -= listens_fail_at;
+            else ask(*e, value);
+        }
+        if (fails && !listens_fail_at && on_last_failure) on_last_failure();
+        if (fails) return false;
+        wake_flag(3), chance();
+        return true;
+    }
+    void ask(Shared &e, uint64_t value) {
+        ++e.references, ++listens;
+        if (std::count(e.asked.begin(), e.asked.end(), value)) die("two ask for the same value of an event");
+        if (e.asked.size() + e.underway >= kAsked) die("too many requests for one event");
+        if (e.value >= value) tell_.push_back({&e, value}), ++e.underway;
+        else e.asked.push_back(value);
+    }
+    void event_release(void *of) {
+        no_lock("event_release");
+        Guard g(*this);
+        if (!static_cast<Shared *>(of)->references--) die("an event is given back too often");
+    }
+
     /* ---- Os: objects ---- */
 
     void destroy(Object &o) {
@@ -382,6 +467,8 @@ template <bool kThreads> class OsFor {
         if (tables) die("%llu table pages are left", (unsigned long long)tables);
         if (objects) die("%llu objects are left", (unsigned long long)objects);
         if (!begun_.empty()) die("%zu uses of surfaces have not ended", begun_.size());
+        for (const auto &e : shared_)
+            if (e->references) die("an event is left");
         if (model.pages() != pages) die("%zu pages are left, not %zu", model.pages(), pages);
     }
 
@@ -396,7 +483,7 @@ template <bool kThreads> class OsFor {
             std::thread gpu([this] { Self s{"GPU", false, {}}; t_self = &s; play(); });
             test();
             stop_.store(true);
-            for (uint32_t i = 0; i < 3; ++i) wake_flag(i);
+            for (uint32_t i = 0; i < 4; ++i) wake_flag(i);
             for (auto &t : thread_)
                 if (t->thread.joinable()) t->thread.join();
             gpu.join();
@@ -462,11 +549,19 @@ template <bool kThreads> class OsFor {
     template <class Part> void threads(Part &part) {
         gpu_thread([&part] { return uint64_t(part.gpu_step()); });
         spawn("finisher", [this, &part] {
-            while (!stop_) { take_flag(1); wait_flag(1, part.finisher_step()); }
+            while (!stop_) { ++finisher_turns; take_flag(1); wait_flag(1, part.finisher_step()); }
         });
         spawn("grower", [this, &part] {
             while (!stop_) { take_flag(2); wait_flag(2, part.grower_step() ? 0 : kNever); }
         });
+        if constexpr (requires { part.event_moved(nullptr, 0u); })
+            spawn("macOS's events", [this, &part] {
+                while (!stop_) {
+                    take_flag(3);
+                    for (Told t; (t = look([&] { return next_told(); })).event;) part.event_moved(t.event, t.value), event_release(t.event);
+                    wait_flag(3, kNever);
+                }
+            });
     }
     void gpu_thread(std::function<uint64_t()> step) {
         spawn("GPU thread", [this, step = std::move(step)] {
@@ -491,6 +586,14 @@ template <bool kThreads> class OsFor {
     std::set<const Connection *> gone_;
     std::set<const SurfaceUse *> begun_;
     std::set<std::pair<const Lock *, const Lock *>> order_;
+    std::vector<std::unique_ptr<Shared>> shared_;
+    struct Told { Shared *event = nullptr; uint64_t value = 0; };
+    std::deque<Told> tell_;
+    Told next_told() {
+        if (tell_.empty()) return {};
+        const Told t = tell_.front();
+        return tell_.pop_front(), --t.event->underway, t;
+    }
     uint64_t masked_since_ = 0;
     uint32_t handled_ = 0;
     bool told_ = false; /* a handler has woken the GPU thread since its step began */
@@ -502,8 +605,8 @@ template <bool kThreads> class OsFor {
     struct Bed { pthread_mutex_t mutex; pthread_cond_t cond; uint64_t count = 0; };
     static inline thread_local Self *t_self;
     std::vector<std::unique_ptr<Thread>> thread_;
-    Bed bed_[67];           /* 0 to 2: the driver's threads. The others: by address */
-    bool flag_[3]{};        /* ThreadOs: under the bed's mutex */
+    Bed bed_[68];           /* 0 to 3: the driver's threads and the events'. The others: by address */
+    bool flag_[4]{};        /* ThreadOs: under the bed's mutex */
     std::atomic<bool> stop_{false};
     pthread_mutex_t inside_;
     timespec began_{};
@@ -529,7 +632,7 @@ template <bool kThreads> class OsFor {
     template <class Look> auto look(Look l) { Guard g(*this); return l(); }
 
     static void nanoseconds(uint64_t n) { const timespec t{time_t(n / 1'000'000'000), long(n % 1'000'000'000)}; nanosleep(&t, nullptr); }
-    Bed &bed(const void *on) { return bed_[3 + (reinterpret_cast<uintptr_t>(on) >> 4) % 64]; }
+    Bed &bed(const void *on) { return bed_[4 + (reinterpret_cast<uintptr_t>(on) >> 4) % 64]; }
     static void rest(Bed &b, uint32_t us) { /* with its mutex, which comes back */
         timespec t;
         clock_gettime(CLOCK_MONOTONIC, &t);

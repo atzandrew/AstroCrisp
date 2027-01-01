@@ -47,6 +47,11 @@ struct KernelOs {
     void surface_begins(SurfaceUse &u) noexcept;
     void surface_ends(SurfaceUse &u, bool good) noexcept;
 
+    uint64_t event_value(void *event) noexcept;
+    void event_signal(void *event, uint64_t value) noexcept;
+    bool event_listen(void *event, uint64_t value) noexcept;
+    void event_release(void *event) noexcept;
+
     void destroy(Object &o) noexcept;
     void retired(Range &r) noexcept;
     void connection_gone(Connection &c) noexcept;

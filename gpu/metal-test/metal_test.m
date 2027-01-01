@@ -1,96 +1,7 @@
-/* What an application does with Metal, checked against what Metal must give. Every test compiles its own shaders at run time.
- *   metal_test            names the tests
- *   metal_test NAME ...   runs them; a line for each result: "ok" or "OFF" and what is wrong
- * run.sh starts each test as a program of its own, as Metal ends a program that uses it in a way it does not know. */
-#include "metal.h"
-
-static id device, queue;
-static void *command; /* the command buffer that is being made */
-static int bad;
-static const char *running;
-
-static void result(int ok, const char *what) { printf("%s %s: %s\n", ok ? "ok " : "OFF", running, what), fflush(0), bad += !ok; }
-#define CHECK(ok, ...) do { char text_[400]; snprintf(text_, sizeof(text_), __VA_ARGS__); result(ok, text_); } while (0)
-int snprintf(char *s, size_t n, const char *f, ...);
-void exit(int code) __attribute__((noreturn));
-static id object(const char *name) { return [[(id)objc_getClass(name) alloc] init]; }
-static id string(const char *s) { return [(id)objc_getClass("NSString") stringWithUTF8String:s]; }
-static const char *why(id error) { return error ? [[error localizedDescription] UTF8String] : "no error given"; }
-static void need(id o, const char *what, id error) {
-    if (o) return;
-    CHECK(0, "%s: %s", what, why(error));
-    exit(1);
-}
-static MTLSize size3(NSUInteger w, NSUInteger h, NSUInteger d) { return (MTLSize){w, h, d}; }
-
-#define HEAD "#include <metal_stdlib>\nusing namespace metal;\n"
-static id library(const char *source) {
-    id error = nil, l = [device newLibraryWithSource:string(source) options:nil error:&error];
-    need(l, "compile", error);
-    return l;
-}
-static id kernel_of(id lib, const char *name) {
-    id error = nil, f = [lib newFunctionWithName:string(name)], p = f ? [device newComputePipelineStateWithFunction:f error:&error] : nil;
-    need(p, name, error);
-    return p;
-}
-static id buffer(NSUInteger bytes) { return [device newBufferWithLength:bytes options:0]; }
-static id texture_with(NSUInteger type, NSUInteger format, NSUInteger w, NSUInteger h, NSUInteger depth, NSUInteger layers, NSUInteger levels, NSUInteger samples, id heap) {
-    id d = object("MTLTextureDescriptor");
-    [d setTextureType:type];
-    [d setPixelFormat:format];
-    [d setWidth:w];
-    [d setHeight:h];
-    [d setDepth:depth];
-    [d setArrayLength:layers];
-    [d setMipmapLevelCount:levels];
-    [d setSampleCount:samples];
-    [d setUsage:7]; /* read, write, render */
-    if (samples > 1) [d setStorageMode:2];
-    id t = [heap ? heap : device newTextureWithDescriptor:d];
-    need(t, "texture", nil);
-    return t;
-}
-static id texture(NSUInteger format, NSUInteger w, NSUInteger h) { return texture_with(2, format, w, h, 1, 1, 1, 1, nil); }
-static MTLRegion region(NSUInteger w, NSUInteger h) { return (MTLRegion){{0, 0, 0}, {w, h, 1}}; }
-
-static id begin(void) { return (id)(command = (void *)[queue commandBuffer]); }
-static int finish(const char *what) {
-    id c = (id)command;
-    [c commit];
-    [c waitUntilCompleted];
-    if ([c status] == 4) return 1;
-    CHECK(0, "%s: the GPU's work failed: %s", what, why([c error]));
-    return 0;
-}
-static int run_kernel(id pipeline, id encoder, MTLSize groups, MTLSize threads, const char *what) {
-    [encoder setComputePipelineState:pipeline];
-    [encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
-    [encoder endEncoding];
-    return finish(what);
-}
-static int near(double a, double b, double limit) { return fabs(a - b) <= limit; }
-
-/* ---- what Metal says of the GPU ---- */
-
-static void test_claims(void) {
-    static const struct { const char *name; NSInteger family; } families[] = {{"Apple1", 1001}, {"Apple2", 1002}, {"Apple3", 1003}, {"Apple4", 1004}, {"Apple5", 1005}, {"Apple6", 1006},
-        {"Apple7", 1007}, {"Apple8", 1008}, {"Mac1", 2001}, {"Mac2", 2002}, {"Common1", 3001}, {"Common2", 3002}, {"Common3", 3003}, {"Metal3", 5001}, {"Metal4", 5002}};
-    printf("    %s, families:", [[device name] UTF8String]);
-    for (unsigned i = 0; i < sizeof(families) / sizeof(*families); i++) if ([device supportsFamily:families[i].family]) printf(" %s", families[i].name);
-    const MTLSize t = [device maxThreadsPerThreadgroup];
-    printf("\n    argument buffers tier %lu, read-write textures tier %lu, buffer %lu MB, threadgroup memory %lu, working set %lu MB, threads %lu %lu %lu\n", [device argumentBuffersSupport] + 1, [device readWriteTextureSupport],
-           [device maxBufferLength] >> 20, [device maxThreadgroupMemoryLength], [device recommendedMaxWorkingSetSize] >> 20, t.width, t.height, t.depth);
-    printf("    samples:");
-    for (NSUInteger n = 1; n <= 16; n *= 2) if ([device supportsTextureSampleCount:n]) printf(" %lu", n);
-#define SAY(what) printf(", " #what " %d", [device what])
-    SAY(supportsBCTextureCompression); SAY(supports32BitFloatFiltering); SAY(supports32BitMSAA); SAY(supportsQueryTextureLOD); SAY(supportsShaderBarycentricCoordinates); SAY(supportsFunctionPointers);
-    SAY(supportsRaytracing); SAY(supportsDynamicLibraries); SAY(areProgrammableSamplePositionsSupported); SAY(areRasterOrderGroupsSupported); SAY(isDepth24Stencil8PixelFormatSupported);
-    printf("\n    what QuartzCore asks");
-#define ASKED(what) do { if ([device respondsToSelector:@selector(what)]) SAY(what); } while (0)
-    ASKED(supportsTileShaders); ASKED(supportsSIMDShuffleAndFill); ASKED(supportsSIMDGroup); ASKED(supportsSIMDReduction); ASKED(supportsNativeHardwareFP16); ASKED(supportsRasterOrderGroups); ASKED(supportsMemorylessRenderTargets); ASKED(supportsLossyCompression); ASKED(supportsYCBCRFormats12); ASKED(supportsYCBCRPackedFormats12);
-    printf("\n");
-}
+/* SPDX-License-Identifier: MIT */
+/* What applications do with Metal from day to day, checked against what Metal must give: compute, arguments, formats, textures, drawing. Every test compiles its own
+ * shaders at run time. What is at the edges (threads, errors, memory, large passes) is in the files beside this one. */
+#include "test.h"
 
 /* ---- compute ---- */
 
@@ -299,14 +210,14 @@ static void test_arguments(void) {
 
 struct format { NSUInteger format; const char *name; int block, bytes; uint8_t raw[16]; float want[4]; int whole, target; };
 static const struct format formats[] = { /* whole: integers. target: 1 can be drawn and written to, 2 only drawn to */
-    {1, "A8", 1, 1, {0x80}, {0, 0, 0, .502f}, 0, 1}, {10, "R8", 1, 1, {0x40}, {.251f, 0, 0, 1}, 0, 1}, {12, "R8 snorm", 1, 1, {0x81}, {-1, 0, 0, 1}, 0, 1}, {13, "R8 uint", 1, 1, {200}, {200, 0, 0, 1}, 1, 1},
+    {1, "A8", 1, 1, {0x80}, {0, 0, 0, .502f}, 0, 2}, {10, "R8", 1, 1, {0x40}, {.251f, 0, 0, 1}, 0, 1}, {12, "R8 snorm", 1, 1, {0x81}, {-1, 0, 0, 1}, 0, 1}, {13, "R8 uint", 1, 1, {200}, {200, 0, 0, 1}, 1, 1},
     {20, "R16", 1, 2, {0, 0x80}, {.5f, 0, 0, 1}, 0, 1}, {23, "R16 uint", 1, 2, {1, 2}, {513, 0, 0, 1}, 1, 1}, {25, "R16 float", 1, 2, {0, 0xc0}, {-2, 0, 0, 1}, 0, 1}, {30, "RG8", 1, 2, {0xff, 0x33}, {1, .2f, 0, 1}, 0, 1},
     {40, "B5G6R5", 1, 2, {0x1f, 0x80}, {.516f, 0, 1, 1}, 0, 2}, {42, "ABGR4", 1, 2, {0x3f, 0xf0}, {1, 0, .2f, 1}, 0, 2}, {43, "BGR5A1", 1, 2, {0x1f, 0x80}, {0, 0, 1, 1}, 0, 2},
     {53, "R32 uint", 1, 4, {1, 0, 1}, {65537, 0, 0, 1}, 1, 1}, {55, "R32 float", 1, 4, {0, 0, 0xc0, 0x3f}, {1.5f, 0, 0, 1}, 0, 1}, {60, "RG16", 1, 4, {0xff, 0xff, 0, 0x80}, {1, .5f, 0, 1}, 0, 1},
-    {65, "RG16 float", 1, 4, {0, 0x3c, 0, 0x38}, {1, .5f, 0, 1}, 0, 1}, {70, "RGBA8", 1, 4, {0xff, 0, 0x33, 0x66}, {1, 0, .2f, .4f}, 0, 1}, {71, "RGBA8 sRGB", 1, 4, {0xff, 0, 0xbc, 0x66}, {1, 0, .503f, .4f}, 0, 2},
+    {65, "RG16 float", 1, 4, {0, 0x3c, 0, 0x38}, {1, .5f, 0, 1}, 0, 1}, {70, "RGBA8", 1, 4, {0xff, 0, 0x33, 0x66}, {1, 0, .2f, .4f}, 0, 1}, {71, "RGBA8 sRGB", 1, 4, {0xff, 0, 0xbc, 0x66}, {1, 0, .503f, .4f}, 0, 1},
     {72, "RGBA8 snorm", 1, 4, {0x7f, 0, 0x81, 0x7f}, {1, 0, -1, 1}, 0, 1}, {73, "RGBA8 uint", 1, 4, {1, 2, 3, 255}, {1, 2, 3, 255}, 1, 1}, {80, "BGRA8", 1, 4, {0xff, 0, 0x33, 0x66}, {.2f, 0, 1, .4f}, 0, 1},
-    {81, "BGRA8 sRGB", 1, 4, {0xff, 0, 0xbc, 0x66}, {.503f, 0, 1, .4f}, 0, 2}, {90, "RGB10A2", 1, 4, {0xff, 0x03, 0, 0xc0}, {1, 0, 0, 1}, 0, 1}, {94, "BGR10A2", 1, 4, {0xff, 0x03, 0, 0xc0}, {0, 0, 1, 1}, 0, 2},
-    {92, "RG11B10 float", 1, 4, {0xc0, 0x03, 0, 0x70}, {1, 0, .5f, 1}, 0, 1}, {93, "RGB9E5 float", 1, 4, {0, 0x01, 0, 0x80}, {1, 0, 0, 1}, 0, 0}, {105, "RG32 float", 1, 8, {0, 0, 0x80, 0x3f, 0, 0, 0, 0xc0}, {1, -2, 0, 1}, 0, 1},
+    {81, "BGRA8 sRGB", 1, 4, {0xff, 0, 0xbc, 0x66}, {.503f, 0, 1, .4f}, 0, 1}, {90, "RGB10A2", 1, 4, {0xff, 0x03, 0, 0xc0}, {1, 0, 0, 1}, 0, 1}, {94, "BGR10A2", 1, 4, {0xff, 0x03, 0, 0xc0}, {0, 0, 1, 1}, 0, 2},
+    {92, "RG11B10 float", 1, 4, {0xc0, 0x03, 0, 0x70}, {1, 0, .5f, 1}, 0, 1}, {93, "RGB9E5 float", 1, 4, {0, 0x01, 0, 0x80}, {1, 0, 0, 1}, 0, 2}, {105, "RG32 float", 1, 8, {0, 0, 0x80, 0x3f, 0, 0, 0, 0xc0}, {1, -2, 0, 1}, 0, 1},
     {110, "RGBA16", 1, 8, {0xff, 0xff, 0, 0, 0, 0x80, 0xff, 0xff}, {1, 0, .5f, 1}, 0, 1}, {113, "RGBA16 uint", 1, 8, {1, 0, 2, 0, 3, 0, 0, 1}, {1, 2, 3, 256}, 1, 1}, {115, "RGBA16 float", 1, 8, {0, 0x3c, 0, 0x40, 0, 0xbc, 0, 0x38}, {1, 2, -1, .5f}, 0, 1},
     {123, "RGBA32 uint", 1, 16, {1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4}, {1, 2, 3, 4}, 1, 1}, {125, "RGBA32 float", 1, 16, {0, 0, 0x80, 0x3f, 0, 0, 0, 0x40, 0, 0, 0x80, 0xbf, 0, 0, 0, 0x3f}, {1, 2, -1, .5f}, 0, 1},
     {180, "ETC2 RGB8", 4, 8, {0xff, 0x00, 0x88, 0x00}, {1, .0078f, .541f, 1}, 0, 0}, {204, "ASTC 4x4", 4, 16, {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0x80, 0, 0, 0xff, 0xff}, {1, .5f, 0, 1}, 0, 0},
@@ -332,7 +243,7 @@ static void test_formats(void) {
         if (run_kernel(reads[f->whole], e, size3(1, 1, 1), size3(1, 1, 1), f->name)) {
             const float *o = [out contents];
             int off = 0;
-            for (int c = 0; c < 8; c++) off += !near(o[c], f->want[c % 4], .006);
+            for (int c = 0; c < 8; c++) off += !near(o[c], f->want[c % 4], f->want[c % 4] == 0 || f->want[c % 4] == 1 || f->whole == 1 ? 0 : .004);
             CHECK(!off, "%s read: %g %g %g %g, sampled: %g %g %g %g (%g %g %g %g)", f->name, o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], f->want[0], f->want[1], f->want[2], f->want[3]);
         }
         for (int way = 0; way < 2; way++) { /* clear it as a target, write it in a kernel */
@@ -452,7 +363,7 @@ static void test_blocks(void) {
                     if (!near(o[4 * q], x, .006) && !off++) first = q + 10000 * s + 100000 * l, is_ = o[4 * q], should = (float)x;
                 }
             }
-        CHECK(!off, "%s, two slices and two levels: %d pixels wrong (%d: %g for %g)", kinds[i].name, off, first, is_, should);
+        CLAIM(kinds[i].format == 180 ? "ETC2_and_EAC" : kinds[i].format > 180 ? "supportsASTCTextureCompression isASTCPixelFormatsSupported ASTC" : "supportsBCTextureCompression", !off, "%s, two slices and two levels: %d pixels wrong (%d: %g for %g)", kinds[i].name, off, first, is_, should);
     }
 }
 
@@ -499,8 +410,6 @@ static void test_stage_input(void) {
 
 /* ---- drawing ---- */
 
-#define DRAWING HEAD "struct v { float4 p [[position]]; float4 c; };\nstruct in { packed_float4 p; packed_float4 c; };\n" \
-    "vertex v vs(constant in *a [[buffer(0)]], uint i [[vertex_id]], uint n [[instance_id]]) { v o; o.p = float4(a[i].p); o.p.x += n; o.c = float4(a[i].c); return o; }\nfragment float4 fs(v i [[stage_in]]) { return i.c; }\n"
 struct drawing { id pass, pipeline, colour, depth, resolved; };
 static struct drawing drawing(id lib, const char *fs, NSUInteger samples, NSUInteger depth_format, int blend) {
     struct drawing d = {object("MTLRenderPassDescriptor"), nil, texture_with(samples > 1 ? 4 : 2, 70, 16, 16, 1, 1, 1, samples, nil), nil, nil};
@@ -545,12 +454,8 @@ static const uint8_t *pixels(id t) {
     [t getBytes:p bytesPerRow:64 bytesPerImage:1024 fromRegion:region(16, 16) mipmapLevel:0 slice:0];
     return p;
 }
-static void square(float v[32], float x0, float y0, float x1, float y1, float z, float r, float g, float b, float a) { /* a strip */
-    const float at[4][2] = {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y1}};
-    for (int i = 0; i < 4; i++) memcpy(v + 8 * i, (const float[8]){at[i][0], at[i][1], z, 1, r, g, b, a}, 32);
-}
 #define PIXEL(p, x, y) ((p) + 4 * (16 * (y) + (x)))
-static int is(const uint8_t *p, int r, int g, int b) { return abs(p[0] - r) <= 2 && abs(p[1] - g) <= 2 && abs(p[2] - b) <= 2; }
+static int is(const uint8_t *p, int r, int g, int b) { return abs(p[0] - r) <= 1 && abs(p[1] - g) <= 1 && abs(p[2] - b) <= 1; }
 
 static void test_draw(void) {
     id lib = library(DRAWING);
@@ -609,16 +514,6 @@ static void test_draw(void) {
     }
 }
 
-static id depth_state(NSUInteger compare, _Bool write, NSUInteger stencil, NSUInteger pass) {
-    id d = object("MTLDepthStencilDescriptor"), s = object("MTLStencilDescriptor");
-    [d setDepthCompareFunction:compare];
-    [d setDepthWriteEnabled:write];
-    [s setStencilCompareFunction:stencil];
-    [s setDepthStencilPassOperation:pass];
-    [d setFrontFaceStencil:s];
-    [d setBackFaceStencil:s];
-    return [device newDepthStencilStateWithDescriptor:d];
-}
 static void test_depth(void) {
     id lib = library(DRAWING);
     static const NSUInteger kinds[] = {250, 252, 260};
@@ -668,18 +563,6 @@ static void test_samples(void) { /* the edge at x = 8.5 pixels covers half of th
 
 /* ---- the rest of what applications draw with ---- */
 
-static id sketch(id lib, const char *vs, const char *fs) { /* a pipeline's description, for a target of format 70 */
-    id p = object("MTLRenderPipelineDescriptor");
-    [p setVertexFunction:[lib newFunctionWithName:string(vs)]];
-    [p setFragmentFunction:[lib newFunctionWithName:string(fs)]];
-    [[[p colorAttachments] objectAtIndexedSubscript:0] setPixelFormat:70];
-    return p;
-}
-static id pipeline_of(id sketch_) {
-    id error = nil, p = [device newRenderPipelineStateWithDescriptor:sketch_ error:&error];
-    need(p, "render pipeline", error);
-    return p;
-}
 static int lit(id t) { /* pixels with any colour */
     const uint8_t *p = pixels(t);
     int n = 0;
@@ -816,7 +699,7 @@ static void test_blend(void) {
             const double x = src[c] * factor(sf, c, src, dst, constant_), y = dst[c] * factor(df, c, src, dst, constant_);
             double r = op == 0 ? x + y : op == 1 ? x - y : op == 2 ? y - x : op == 3 ? (src[c] < dst[c] ? src[c] : dst[c]) : src[c] > dst[c] ? src[c] : dst[c];
             r = r < 0 ? 0 : r > 1 ? 1 : r;
-            if (!near(p[c], r * 255, 2.5) && !off++) snprintf(first, sizeof(first), "; the first: operation %d, factors %d %d, channel %d is %d (%d)", op, sf, df, c, p[c], (int)(r * 255 + .5));
+            if (!near(p[c], r * 255, 1.5) && !off++) snprintf(first, sizeof(first), "; the first: operation %d, factors %d %d, channel %d is %d (%d)", op, sf, df, c, p[c], (int)(r * 255 + .5));
         }
     }
     CHECK(!off, "40 ways to blend: %d of %d values wrong%s", off, all, first);
@@ -876,7 +759,7 @@ static void test_sampling(void) {
         const float *o = [out contents];
         int off = 0;
         for (int i = 0; i < 12; i++) off += !near(o[i] * 255, modes[m].want[i], .5);
-        CHECK(!off, "%s: %d of 12 places wrong (%g %g %g %g ... %g %g)", modes[m].name, off, o[0] * 255, o[1] * 255, o[2] * 255, o[3] * 255, o[10] * 255, o[11] * 255);
+        CLAIM(m == 4 ? "supportsMirrorClampToEdgeSamplerMode" : "addressing", !off, "%s: %d of 12 places wrong (%g %g %g %g ... %g %g)", modes[m].name, off, o[0] * 255, o[1] * 255, o[2] * 255, o[3] * 255, o[10] * 255, o[11] * 255);
     }
     /* a shadow map: all of it at .5 */
     id depth = texture(252, 16, 16), pass = object("MTLRenderPassDescriptor"), z = [pass depthAttachment], s = object("MTLSamplerDescriptor");
@@ -981,7 +864,7 @@ static void test_targets(void) {
     [e endEncoding];
     if (finish("visibility")) {
         const uint64_t *n = [seen contents];
-        CHECK(n[0] == 256 && n[1] == 128 && n[2] && !n[3], "pixels seen: %lu (256), %lu (128), %lu (not 0), %lu (0)", (unsigned long)n[0], (unsigned long)n[1], (unsigned long)n[2], (unsigned long)n[3]);
+        CLAIM("supportsCountingOcclusionQuery", n[0] == 256 && n[1] == 128 && n[2] && !n[3], "pixels seen: %lu (256), %lu (128), %lu (not 0), %lu (0)", (unsigned long)n[0], (unsigned long)n[1], (unsigned long)n[2], (unsigned long)n[3]);
     }
 }
 
@@ -1012,34 +895,7 @@ static void test_fragment_arguments(void) {
     CHECK(is(p, 51, 102, 153), "texture, constant, sampler and buffer: %d %d %d (51 102 153)", p[0], p[1], p[2]);
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = {
-    {"claims", test_claims}, {"compute", test_compute}, {"constants", test_constants}, {"order", test_order}, {"arguments", test_arguments}, {"formats", test_formats}, {"textures", test_textures}, {"blocks", test_blocks}, {"stage_input", test_stage_input},
-    {"draw", test_draw}, {"depth", test_depth}, {"samples", test_samples}, {"shapes", test_shapes}, {"blend", test_blend}, {"sampling", test_sampling}, {"targets", test_targets}, {"fragment_arguments", test_fragment_arguments},
+const struct test basic_tests[] = {
+    {"compute", test_compute}, {"constants", test_constants}, {"order", test_order}, {"arguments", test_arguments}, {"formats", test_formats}, {"textures", test_textures}, {"blocks", test_blocks}, {"stage_input", test_stage_input},
+    {"draw", test_draw}, {"depth", test_depth}, {"samples", test_samples}, {"shapes", test_shapes}, {"blend", test_blend}, {"sampling", test_sampling}, {"targets", test_targets}, {"fragment_arguments", test_fragment_arguments}, {NULL},
 };
-/* Without CoreGraphics a program gets no default device: Apple's documentation of the function. So this one is linked with it, as every
- * application is. */
-static int find_device(int say) {
-    id all = MTLCopyAllDevices();
-    const unsigned long count = [all count];
-    device = MTLCreateSystemDefaultDevice();
-    if (say || !device) printf("%s device: main display %u, %lu devices, default %s\n", device ? "ok " : "OFF", CGMainDisplayID(), count, device ? [[device name] UTF8String] : "none");
-    if (!device && count) device = [all firstObject];
-    return device != nil;
-}
-int main(int argc, char **argv) {
-    const unsigned count = sizeof(tests) / sizeof(*tests);
-    if (argc < 2) {
-        printf("device\n");
-        for (unsigned i = 0; i < count; i++) printf("%s\n", tests[i].name);
-        return 0;
-    }
-    void *pool = objc_autoreleasePoolPush();
-    running = "device";
-    if (!find_device(!strcmp(argv[1], "device"))) return 1;
-    queue = [device newCommandQueue];
-    for (int a = 1; a < argc; a++)
-        for (unsigned i = 0; i < count; i++)
-            if (!strcmp(argv[a], tests[i].name)) running = tests[i].name, tests[i].run();
-    objc_autoreleasePoolPop(pool);
-    return bad != 0;
-}

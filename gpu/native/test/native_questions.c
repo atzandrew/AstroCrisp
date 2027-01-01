@@ -52,7 +52,7 @@ static void start(void) {
     if (!gpu_open(&gpu)) { say("WRONG", "no GPU"); exit(1); }
     NEED(mali_tables_make(&tables, &descriptors, gpu_memory(32ull * textures, MEMORY_READ).at, textures, gpu_memory(32 * SAMPLERS, MEMORY_READ).at, SAMPLERS));
     NEED((pictures = gpu_memory(256 * PICTURES, 0)).at.gpu && (out = gpu_memory(1 << 20, 0)).at.gpu && (in = gpu_memory(1 << 20, 0)).at.gpu);
-    mali_sampler_describe(&tables, &(struct mali_sampler){.normalized = 1, .lod_max = 31}, 0);
+    mali_sampler_describe(&tables, &(struct mali_sampler){.normalized = 1, .mip = 1, .lod_max = 31}, 0);
     const uint64_t nothing = MALI_NULL_ADDRESS;
     for (unsigned i = 0; i < 31; i++) memcpy(&words[2 * i], &nothing, 8);
 }
@@ -89,11 +89,11 @@ static struct mali_program program(nir_builder *b, bool loop) {
 }
 
 static struct mali_chain chain;
-static void fresh(void) { chain = (struct mali_chain){.gpu = &gpu, .pool = &pool, .descriptors = &descriptors, .local = &local, .stacks = stacks}; }
+static unsigned jobs;
+static void fresh(void) { jobs = 0, chain = (struct mali_chain){.gpu = &gpu, .pool = &pool, .descriptors = &descriptors, .local = &local, .stacks = stacks}; }
 static unsigned job(const struct mali_program *p, unsigned threads, unsigned after) {
-    const unsigned n = mali_dispatch(&chain, &(struct mali_dispatch){.program = p, .tables = &tables, .words = words, .groups = {threads / GROUP, 1, 1}, .after = {after}});
-    NEED(n && n != MALI_NOTHING);
-    return n;
+    NEED(mali_dispatch(&chain, &(struct mali_dispatch){.program = p, .tables = &tables, .words = words, .groups = {threads / GROUP, 1, 1}, .number = ++jobs, .after = {after}}) == MALI_ADDED);
+    return jobs;
 }
 /* NULL if all went well, or the fault */
 static const char *go(void) { return gpu_run(&(struct mali_work){.first = chain.first}, 5000); }
@@ -319,7 +319,7 @@ static void q_fill(void) { /* a job that another one makes: its type and its siz
         const struct mali_program filler = program(&f, true);
         h[4] = 2u << 16 | MALI_JOB_TYPE_NOT_STARTED << 1, h[5] = 1;
         fresh();
-        NEED(mali_dispatch(&chain, &(struct mali_dispatch){.program = &filler, .tables = &tables, .words = words, .groups = {1, 1, 1}, .fills_next = true}));
+        NEED(mali_dispatch(&chain, &(struct mali_dispatch){.program = &filler, .tables = &tables, .words = words, .groups = {1, 1, 1}, .number = 1, .fills_next = true}) == MALI_ADDED);
         chain.last[6] = (uint32_t)at, chain.last[7] = at >> 32;
         fault = go();
         const uint32_t *o = out.at.cpu;

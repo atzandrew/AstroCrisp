@@ -10,7 +10,7 @@
  * each 0 or 1, by a fixed rule that differs with N. Not every such set is one that macOS uses.
  *
  * -g N: kernels run in groups of N x N threads. With more than 256 the threads are combined (combine_threads.c). -b N is the same with a grid that
- * does not end where a group does. -n TEXT: only functions with TEXT in their names.
+ * does not end where a group does. (The native driver makes one kernel for all sizes; there both only say how many threads it has to allow.) -n TEXT: only functions with TEXT in their names.
  *
  * Usage: g57_shader_check [-c N] [-g N | -b N] [-n TEXT] FILE.metallib... */
 #include <signal.h>
@@ -63,7 +63,7 @@ static void say(int fd, const char *result, const char *detail) {
     if (n > 0 && write(fd, line, n < (int)sizeof(line) ? n : (int)sizeof(line) - 1) < 0) _exit(3);
 }
 
-static void compile(int fd, const uint8_t *bitcode, size_t size, const char *name) {
+static void compile(int fd, const uint8_t *bitcode, size_t size, const char *name, int stage) {
     static struct mf_air_info info;
     static struct mf_air_varyings varyings;
     static struct mf_air_constants constants;
@@ -77,9 +77,13 @@ static void compile(int fd, const uint8_t *bitcode, size_t size, const char *nam
     glsl_type_singleton_init_or_ref();
 #ifdef NATIVE
     static struct mali_function f;
-    struct mali_air_cs_config shape = {.local_size = {8, 8, 1}};
-    if (group) shape.local_size[0] = shape.local_size[1] = group, shape.combine_threads = group * group > MALI_COMBINED_THREADS, shape.bounded_grid = bounded;
-    if (!mali_compile(&(struct mali_source){bitcode, size, name, &constants}, &shape, &f, err, sizeof(err))) { say(fd, "refused", err); return; }
+    static struct mali_function large[2];
+    const struct mali_source source = {bitcode, size, name, &constants};
+    unsigned functions;
+    uint16_t most, plain;
+    if (stage == 2 ? !mali_compile_kernel(&source, NULL, group * group, NULL, large, &functions, &most, &plain, err, sizeof(err))
+                   : !mali_compile(&source, NULL, &f, err, sizeof(err))) { say(fd, "refused", err); return; }
+    if (stage == 2) f = large[functions - 1];
     char text[200];
     snprintf(text, sizeof(text), "%u bytes, %u registers, %u bytes of stack, %u words + %u in memory, %u fau", f.code.size, f.info.work_reg_count, f.info.tls_size,
              f.bindings.registers, f.bindings.more, f.info.fau.count);
@@ -153,7 +157,7 @@ static bool check(const uint8_t *bitcode, size_t size, const char *name, int typ
     if (!pid) {
         close(ends[0]);
         alarm(SECONDS);
-        compile(ends[1], bitcode, size, name);
+        compile(ends[1], bitcode, size, name, type);
         _exit(0);
     }
     close(ends[1]);

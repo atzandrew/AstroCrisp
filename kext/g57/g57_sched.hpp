@@ -2,11 +2,14 @@
 /* Who uses the GPU, and when: queues, timelines, surfaces, turns, limits, faults, and what happens when a program or the GPU itself goes away.
  *
  * What always holds:
- *  - An accepted submission ends exactly once. Its record says how, and its signals are raised also when it failed.
+ *  - An accepted submission ends exactly once. Its record says how, and its signals are raised also when it failed, but after those of all earlier ones
+ *    of its queue.
  *  - It ends only when no chain of it is on the GPU. For one that faulted or whose connection closes, its address space is closed as well, or the GPU
  *    has started again, or has no power. So whatever it lets go of can't be reached any more.
  *  - An admitted submission waits only for ones admitted before it, so nothing waits in a circle, and each has a limit of GPU time, so every wait ends.
  *  - One chain is on the GPU at a time.
+ *
+ * IOSurface's shared events have locks of their own, and call us from a thread of macOS's. So nothing of them but their value is used with `work` held.
  *
  * `work` guards everything that more than one thread sees. What ends with _ under "GPU thread" and "Finisher" below belongs to that thread alone. Only
  * the GPU thread ends submissions, and only the finisher lets go of them and of connections, so each may use them without the lock in between. */
@@ -27,11 +30,18 @@ inline constexpr uint64_t kTurn = 100'000;       /* if another program of the sa
 inline constexpr uint64_t kGrowth = 100'000;     /* to get memory for the tiler */
 inline constexpr uint64_t kAgeing = 100'000;     /* each makes one level better */
 inline constexpr uint64_t kAgedTurn = 8'000;     /* of a chain that is only on the GPU because of its age */
+inline constexpr uint64_t kDeaf = 10'000;        /* until we look again at an event, if nobody could be asked to tell us of it */
 inline constexpr uint64_t kDrain = 200'000;      /* for a good chain to stop before the GPU starts again */
+inline constexpr uint64_t kClosing = 2'000'000;  /* to open a connection while others of the program are going */
 inline constexpr uint64_t kHalt = 1'500'000;
 } // namespace limit
 
-template <class Hardware, class Space, class Os> class Scheduler {
+/* Which of the parts that could all begin goes first: the oldest. Programs must not rely on it, and a test can put another rule here to see that */
+struct OldestFirst {
+    static constexpr bool kNewest = false;
+};
+
+template <class Hardware, class Space, class Os, class Order = OldestFirst> class Scheduler {
   public:
     typename Os::Lock work{};
 
@@ -90,6 +100,9 @@ template <class Hardware, class Space, class Os> class Scheduler {
     uint64_t all_ = 0u, one_ = 0u, bytes_ = 0u;
     Growth growth_{};
     Flush *flushes_ = nullptr;
+    Event *events_ = nullptr;
+    uint64_t told_ = 0u;
+    bool deaf_ = false;
     List done_[kLevels]{}; /* for the finisher: ended, or admitted and not cleaned yet */
     bool dead_ = false, halting_ = false;
     g57_counters count_{};
@@ -117,42 +130,134 @@ template <class Hardware, class Space, class Os> class Scheduler {
 
     /* ---- With the lock: points and admission ---- */
 
-    static uint64_t value_of(const Point &p) noexcept {
-        const auto *const o = reinterpret_cast<const Object *>(p.timeline);
-        return o->kind == Kind::Queue ? reinterpret_cast<const Queue *>(o)->finished : p.timeline->value;
+    uint64_t value_of(const Point &p) noexcept {
+        if (p.timeline->object.kind == Kind::Timeline) return p.timeline->event ? os_.event_value(p.timeline->event->of) : p.timeline->value;
+        const auto &q = *reinterpret_cast<const Queue *>(p.timeline);
+        return p.admitted ? q.admitted : q.finished;
     }
-    static bool reached(const Submission &s) noexcept {
-        for (uint32_t i = 0u; i < s.waits; ++i)
+    /* What was reached once stays so, as some events can also go back (struct Event) */
+    bool reached(Submission &s) noexcept {
+        for (uint32_t i = 0u; i < s.waits; ++i) {
             if (value_of(s.wait[i]) < s.wait[i].value) return false;
+            s.wait[i].value = 0u;
+        }
         return true;
     }
     static void raise(Timeline &t, uint64_t value) noexcept {
-        if (value <= t.value) return;
+        if (t.event || value <= t.value) return;
         t.value = value;
         __atomic_store_n(t.copy, value, __ATOMIC_RELEASE);
+    }
+    static Event *event_of(const Point &p) noexcept { return p.timeline->object.kind == Kind::Timeline ? p.timeline->event : nullptr; }
+    /* Whether somebody waits for an event decides whether we want to be told of it */
+    static void hold(const Point *p, uint32_t n, bool on) noexcept {
+        for (uint32_t i = 0u; i < n; ++i)
+            if (Event *const e = event_of(p[i])) on ? ++e->waits : --e->waits;
+    }
+    /* Whether we'll be told before or when it reaches this value */
+    static bool asked(const Event &e, uint64_t value) noexcept {
+        for (uint32_t i = 0u; i < e.requests; ++i)
+            if (e.asked[i] <= value) return true;
+        return false;
+    }
+    static bool answered(Event &e, uint64_t value) noexcept {
+        for (uint32_t i = 0u; i < e.requests; ++i)
+            if (e.asked[i] == value) return e.asked[i] = e.asked[--e.requests], true;
+        return false;
+    }
+    void look_later(Event &e) noexcept { e.late = deaf_ = true, os_.wake_finisher(); }
+    enum class Ask : uint8_t { Known, Sent, Later, NoMemory };
+    /* Asks to be told when it gets over `seen`, the value with which its points were compared: if it is there by now, we are told at once. For Sent and
+     * NoMemory the lock was given away. Unless the caller has a reference on a timeline of it, after Sent the event may be gone, and after NoMemory
+     * nobody may need it any more */
+    Ask listen(Event &e, uint64_t seen) noexcept {
+        const uint64_t value = seen == kNever ? seen : seen + 1u;
+        if (asked(e, value)) return Ask::Known;
+        if (e.requests == kAsked) return Ask::Later;
+        e.asked[e.requests++] = value;
+        os_.unlock(work);
+        const bool good = os_.event_listen(e.of, value);
+        os_.lock(work);
+        return good ? Ask::Sent : (answered(e, value), Ask::NoMemory);
+    }
+    /* The same for all that these points still wait for. They are held */
+    bool listen(const Point *p, uint32_t n) noexcept {
+        for (uint32_t i = 0u; i < n; ++i)
+            while (Event *const e = event_of(p[i])) {
+                const uint64_t seen = os_.event_value(e->of);
+                if (seen >= p[i].value || asked(*e, p[i].value)) break;
+                const Ask a = listen(*e, seen);
+                if (a == Ask::NoMemory) return false;
+                if (a == Ask::Later) look_later(*e);
+                if (a != Ask::Sent) break;
+            }
+        return true;
+    }
+    /* Whoever waits for it looks again */
+    void tell(const Event &e) noexcept {
+        ++told_;
+        for (Timeline *t = e.timelines; t; t = t->next)
+            if (Connection &c = *t->connection; c.told != told_) c.told = told_, admit_all(c), os_.wake(&c);
+    }
+    /* Nobody needs it, and nobody will call. Then the caller drops it without the lock */
+    bool unused(Event &e) noexcept {
+        if (e.timelines || e.requests) return false;
+        unlink(events_, e, &Event::next);
+        return true;
+    }
+    void drop(Event &e) noexcept {
+        os_.event_release(e.of);
+        os_.release(&e, sizeof e);
+    }
+    /* The oldest uses of a surface go on, as many as can */
+    static void go_on(Surface &f) noexcept {
+        while (SurfaceUse *const u = f.waiting) {
+            const bool writes = u->access & G57_WRITES;
+            if (f.going && (writes || f.written)) return;
+            f.waiting = u->newer, ++f.going, f.written = writes, u->waits = false;
+            if (!--u->submission->open_waits) u->submission->blocked_since = 0u;
+        }
+    }
+    static void join(SurfaceUse &u) noexcept {
+        Surface &f = *u.surface;
+        u.newer = nullptr, u.older = f.newest, u.waits = true;
+        if (f.newest) f.newest->newer = &u;
+        f.newest = &u;
+        if (!f.waiting) f.waiting = &u;
+        ++u.submission->open_waits;
+        go_on(f);
+    }
+    static void part(SurfaceUse &u) noexcept {
+        Surface &f = *u.surface;
+        if (!u.waits) --f.going;
+        if (f.waiting == &u) f.waiting = u.newer;
+        (u.newer ? u.newer->older : f.newest) = u.older;
+        if (u.older) u.older->newer = u.newer;
+        go_on(f);
     }
     void put(List &l, Submission &s) noexcept {
         s.next_done = nullptr;
         (l.last ? l.last->next_done : l.first) = &s;
         l.last = &s;
     }
+    void pass(Queue &q, uint64_t number) noexcept {
+        q.admitted = number;
+        __atomic_store_n(&q.page->admitted, number, __ATOMIC_RELEASE);
+        if (q.connection->for_admission) os_.wake(q.connection);
+    }
     /* Takes its place at its surfaces: behind everybody who is there. Only now, when it waits for no point any more, or a program could hold a surface
      * for ever, and two could wait for each other */
     void admit(Submission &s) noexcept {
         Queue &q = *s.queue;
         s.state = SubmissionState::Admitted;
-        s.open_waits = 0u;
-        for (uint32_t i = 0u; i < s.surfaces; ++i) {
-            SurfaceUse &u = s.surface[i];
-            for (const SurfaceUse *o = u.surface->users; o; o = o->next)
-                s.open_waits += conflict(u, *o);
-            u.next = u.surface->users, u.surface->users = &u; /* the newest is the first */
-        }
-        q.admitted = s.number;
-        __atomic_store_n(&q.page->admitted, s.number, __ATOMIC_RELEASE);
+        hold(s.wait, s.waits, false);
+        for (uint32_t i = 0u; i < s.surfaces; ++i)
+            join(s.surface[i]);
+        pass(q, s.number);
+        if (s.before == Before::Bad) q.broken = true;
         if (s.clean_late) put(done_[q.level], s), os_.wake_finisher();
     }
-    /* Whatever can be admitted now. In the order of each queue. Points are the connection's own, so nobody else has to be looked at */
+    /* Whatever can be admitted now. In the order of each queue. Points are the connection's own, or events, and then tell() sees to the others */
     void admit_all(Connection &c) noexcept {
         if (c.life != Life::Open) return;
         bool any = false;
@@ -166,21 +271,31 @@ template <class Hardware, class Space, class Os> class Scheduler {
         }
         if (any) os_.wake_gpu();
     }
-    /* GPU thread. No chain of it is on the GPU, and what the rules above ask for has been done */
+    /* GPU thread. No chain of it is on the GPU, and what the rules above ask for has been done. What continues it ends as well if it failed, but not before it
+     * is admitted: whoever comes after it counts on it having waited for its points. Then admit() sees to it */
     void end(Submission &s, uint32_t result) noexcept {
+        end_one(s, result);
+        for (Submission *n = &s; (n = n->next) && n->before == Before::Bad && n->state == SubmissionState::Admitted;)
+            end_one(*n, G57_CANCELLED);
+    }
+    void end_one(Submission &s, uint32_t result) noexcept {
+        Queue &q = *s.queue;
         const bool admitted = s.state == SubmissionState::Admitted, with_finisher = admitted && s.clean_late;
-        for (uint32_t i = 0u; admitted && i < s.surfaces; ++i) {
-            SurfaceUse &u = s.surface[i], **at = &u.surface->users;
-            for (; *at != &u; at = &(*at)->next) /* the newer ones, of which some waited for this */
-                if (conflict(u, **at) && --(*at)->submission->open_waits == 0u) (*at)->submission->blocked_since = 0u;
-            *at = u.next;
+        for (uint32_t i = 0u; admitted && i < s.surfaces; ++i)
+            part(s.surface[i]);
+        if (!admitted) {
+            hold(s.wait, s.waits, false);
+            if (q.admitted + 1u == s.number) pass(q, s.number); /* it waits for nothing any more */
         }
         for (uint32_t i = 0u; i < s.items; ++i)
             if (s.item[i].heap && s.item[i].heap->holder == &s.item[i]) s.item[i].heap->holder = nullptr;
         s.state = SubmissionState::Finishing;
-        s.record.result = result;
+        s.record.result = result = s.before == Before::Bad ? uint32_t{G57_CANCELLED} : result; /* also if the GPU is gone: it would not have run */
         s.gpu_end = os_.now();
-        if (!with_finisher) put(done_[s.queue->level], s);
+        const Before how = result == G57_OK ? Before::Good : Before::Bad;
+        if (s.number == q.accepted) q.newest = how;
+        if (Submission *const n = s.next; n && n->number == s.number + 1u && n->before == Before::Open) n->before = how;
+        if (!with_finisher) put(done_[q.level], s);
         os_.wake_finisher();
     }
     /* All of a connection that have not ended. None is on the GPU */
@@ -374,7 +489,7 @@ template <class Hardware, class Space, class Os> class Scheduler {
         }
         for (Connection *c = connections_; c; c = c->next)
             end_all(*c, G57_GPU_GONE), os_.wake(c);
-        os_.wake(&halting_);
+        os_.wake(&halting_), os_.wake(&accounts_);
         os_.unlock(work);
     }
     void power_off(uint64_t now) noexcept {
@@ -418,9 +533,11 @@ template <class Hardware, class Space, class Os> class Scheduler {
     bool leave(uint64_t now) noexcept {
         os_.lock(work);
         for (Connection *c = connections_; c; c = c->next) { /* stays in the list until its life is Gone, which only this thread says */
-            for (Queue *q = c->queues; q && c->life == Life::Open; q = q->next)
-                for (Submission *s = q->closing ? q->first : nullptr; s; s = s->next)
-                    if (s->state == SubmissionState::Queued) end(*s, G57_CANCELLED);
+            for (Queue *q = c->queues; q && c->life == Life::Open; q = q->next) {
+                for (Submission *s = q->closing || q->broken ? q->first : nullptr; s; s = s->next)
+                    if (s->state == SubmissionState::Admitted ? s->before == Before::Bad : s->state == SubmissionState::Queued && q->closing) end(*s, G57_CANCELLED);
+                q->broken = false;
+            }
             if (c->life != Life::Dying) continue;
             if (run_.s && run_.s->connection == c) {
                 os_.unlock(work);
@@ -480,6 +597,7 @@ template <class Hardware, class Space, class Os> class Scheduler {
     /* The first part of it that could begin. `earlier`: one before it in the queue has not ended */
     static Item *ready(Submission &s, bool earlier) noexcept {
         uint64_t done = 0u;
+        Item *last = nullptr;
         for (uint32_t n = 0u; n < s.items; ++n) {
             Item &i = s.item[n];
             if (i.state == ItemState::Ended) {
@@ -487,12 +605,14 @@ template <class Hardware, class Space, class Os> class Scheduler {
             } else if (i.state != ItemState::Blocked) {
                 return &i; /* has begun and waits for nothing */
             } else if (!(i.after & ~done) && !(i.after_earlier && earlier) && !(i.heap && i.heap->holder)) {
-                return &i;
+                if (!Order::kNewest) return &i;
+                last = &i;
             }
         }
-        return nullptr;
+        return last;
     }
     static bool before(const Pick &a, const Pick &b) noexcept {
+        if (Order::kNewest && a.s->connection == b.s->connection) return a.s->serial > b.s->serial;
         if (a.rank != b.rank) return a.rank > b.rank;
         if (a.level != b.level) return a.level > b.level;
         return a.time != b.time ? a.time < b.time : a.since < b.since;
@@ -505,8 +625,8 @@ template <class Hardware, class Space, class Os> class Scheduler {
         if (lower && (!s.open_waits || (run_.soft && now - run_.soft >= limit::kHeldUp / 2u))) return true;
         bool running = false;
         for (uint32_t i = 0u; s.open_waits && i < s.surfaces; ++i)
-            for (SurfaceUse *u = s.surface[i].next, *next; u; u = next) {
-                next = u->next; /* a submission is there only once */
+            for (SurfaceUse *u = s.surface[i].older, *next; u; u = next) {
+                next = u->older; /* a submission is there only once, and what continues it came later */
                 if (!conflict(s.surface[i], *u) || u->submission->queue->level == G57_HIGHEST_PRIORITY) continue;
                 if (u->submission == run_.s)
                     running = true;
@@ -529,7 +649,7 @@ template <class Hardware, class Space, class Os> class Scheduler {
                 for (Submission *s = q->first; s; s = s->next) {
                     if (ended(*s)) continue;
                     if (s->state != SubmissionState::Admitted || s == run_.s) break;
-                    const bool free = !s->open_waits && !s->clean_late;
+                    const bool free = !s->open_waits && !s->clean_late && s->before == Before::Good;
                     if (!s->items && free && !earlier) {
                         end(*s, G57_OK);
                         more = true; /* somebody may have waited for it */
@@ -563,7 +683,7 @@ template <class Hardware, class Space, class Os> class Scheduler {
                     const Pick p{s, i, q->level, q->level + (now > since ? (now - since) / limit::kAgeing : 0u), a.gpu_us, s->blocked_since};
                     if (!best.s || before(p, best)) best = p;
                     if (!top.s || p.level > top.level || (p.level == top.level && before(p, top))) top = p;
-                    break; /* the later ones of a queue come after it */
+                    if (!Order::kNewest) break; /* the later ones of a queue come after it */
                 }
             }
         }
@@ -750,8 +870,9 @@ template <class Hardware, class Space, class Os> class Scheduler {
             return false;
         }
         const bool over = ended(*s);
-        /* The GPU has written nothing, and to forget would lose what the CPU has. If it began, all was clean, and this goes on behind that */
-        if (over && !s->gpu_start) s->at_range = 2u * s->ranges;
+        /* The GPU has written nothing, and to forget would lose what the CPU has. If it began, all was clean, and this goes on behind that. One without
+         * items does the work of those before it */
+        if (over && !s->gpu_start && (s->items || s->record.result != G57_OK)) s->at_range = 2u * s->ranges;
         last_ = s->connection->account;
         os_.unlock(work);
         const bool all = caches(*s, over ? 2u * s->ranges : s->ranges, kPiece);
@@ -770,13 +891,35 @@ template <class Hardware, class Space, class Os> class Scheduler {
         os_.unlock(work);
         return true;
     }
-    /* Everything that a program sees of the end, at one moment. The caches are right, and the GPU can't reach it */
+    /* Puts it with those of its queue that are done, and takes out the ones whose signals can be raised: all before them are done, too */
+    static Submission *due(Submission &s) noexcept {
+        Queue &q = *s.queue;
+        Submission **at = &q.held;
+        while (*at && (*at)->number < s.number)
+            at = &(*at)->next_done;
+        s.next_done = *at, *at = &s;
+        if (q.first != &s) return nullptr;
+        for (at = &q.held; *at && !(s.next && (*at)->number > s.next->number); at = &(*at)->next_done) {
+        }
+        Submission *const list = q.held;
+        q.held = *at, *at = nullptr;
+        return list;
+    }
+    /* Everything that a program sees of the end, at one moment; only events come just before it. The caches are right, and the GPU can't reach it */
     void publish(Submission &s) noexcept {
         Connection &c = *s.connection;
         Queue &q = *s.queue;
+        Account &a = *c.account;
         const g57_record r{s.number, s.record.result, s.record.status, s.record.item, 0u, s.record.address, s.gpu_start, s.gpu_start ? s.gpu_end : 0u, {}};
         os_.lock(work);
-        unlink(c.serials, s, &Submission::next_serial);
+        Submission *list = due(s); /* from now on nobody else has them */
+        os_.unlock(work);
+        for (const Submission *d = list; d; d = d->next_done)
+            for (uint32_t i = 0u; i < d->signals; ++i)
+                if (const Event *const e = event_of(d->signal[i])) os_.event_signal(e->of, d->signal[i].value);
+        os_.lock(work);
+        (s.last_serial ? s.last_serial->next_serial : c.serials) = s.next_serial;
+        (s.next_serial ? s.next_serial->last_serial : c.newest) = s.last_serial;
         c.done_to = c.serials ? c.serials->serial - 1u : c.accepted;
         unlink(q.first, s, &Submission::next);
         if (q.last == &s) { /* rare but for the only one */
@@ -791,11 +934,15 @@ template <class Hardware, class Space, class Os> class Scheduler {
         __atomic_store_n(&to.number, r.number, __ATOMIC_RELEASE);
         q.finished = q.first ? q.first->number - 1u : q.accepted;
         __atomic_store_n(&q.page->finished, q.finished, __ATOMIC_RELEASE);
-        for (uint32_t i = 0u; i < s.signals; ++i)
-            raise(*s.signal[i].timeline, s.signal[i].value);
+        for (const Submission *d = list; d; d = d->next_done) {
+            for (uint32_t i = 0u; i < d->signals; ++i) {
+                raise(*d->signal[i].timeline, d->signal[i].value);
+                if (const Event *const e = event_of(d->signal[i])) tell(*e);
+            }
+            a.bytes -= d->bytes, bytes_ -= d->bytes;
+        }
         s.state = SubmissionState::Done;
         admit_all(c);
-        --c.account->submissions;
         const uint64_t now = os_.now(), took = now - s.gpu_end;
         if (took > count_.longest_finish_us) count_.longest_finish_us = took;
         if (q.closing && !q.first) unlink(q);
@@ -805,7 +952,11 @@ template <class Hardware, class Space, class Os> class Scheduler {
 
         for (uint32_t i = 0u; !s.clean_late && i < s.surfaces; ++i) /* of one that was cancelled before that they have not begun */
             os_.surface_ends(s.surface[i], r.result == G57_OK);
-        drop_submission(os_, &s);
+        let_go(os_, s);
+        while (Submission *const d = list) {
+            list = d->next_done;
+            drop_submission(os_, d);
+        }
         if (r.result != G57_OK && r.result != G57_CANCELLED) failed(r, task, now);
     }
     /* A line in the log, but a program can't fill it */
@@ -862,6 +1013,7 @@ template <class Hardware, class Space, class Os> class Scheduler {
             unlink(*c.queues);
         Account *const a = c.account;
         --a->connections;
+        os_.wake(&accounts_);
         const bool last = gone(*a);
         if (last) c.account = nullptr;
         os_.unlock(work);
@@ -879,10 +1031,45 @@ template <class Hardware, class Space, class Os> class Scheduler {
     /* ---- Calls of programs, with the lock ---- */
 
     Error living(const Connection &c) const noexcept { return dead_ ? Error::Gone : c.life != Life::Open ? Error::Closed : Error::Ok; }
-    Error may_submit(const Connection &c, const Queue &q) const noexcept {
-        if (const Error e = living(c); e != Error::Ok) return e;
+    bool closing(const Account &a) const noexcept {
+        const Connection *c = connections_;
+        while (c && !(c->account == &a && c->life != Life::Open))
+            c = c->next;
+        return c;
+    }
+    bool fits(const Account &a, uint64_t bytes) const noexcept { return bytes <= one_ && a.bytes <= one_ - bytes && bytes_ <= all_ - bytes; }
+    /* Its memory counts as the program's until it is dropped */
+    Error may_submit(const Submission &s) const noexcept {
+        const Queue &q = *s.queue;
+        const Account &a = *s.connection->account;
+        if (const Error e = living(*s.connection); e != Error::Ok) return e;
         if (q.closing) return Error::Closed;
-        return q.accepted - q.finished < G57_UNFINISHED && c.account->submissions < kSubmissions ? Error::Ok : Error::NoResources;
+        if (q.accepted - q.finished >= G57_UNFINISHED) return Error::NoResources;
+        return fits(a, s.bytes) ? Error::Ok : Error::NoMemory;
+    }
+    /* Events of which nobody could be asked to tell us. When to look again */
+    uint64_t hear() noexcept {
+        os_.lock(work);
+        bool again = false;
+        Event *gone = nullptr;
+        for (Event *e = deaf_ ? events_ : nullptr; e;) {
+            Event &v = *e;
+            e = e->next;
+            if (!v.late) continue;
+            const uint64_t seen = os_.event_value(v.of);
+            tell(v);
+            v.late = false;
+            const Ask a = v.waits ? listen(v, seen) : Ask::Known;
+            if (a == Ask::Sent) e = events_, again = false; /* others may have come or gone meanwhile */
+            if (a >= Ask::Later) v.late = again = true;
+            if (a != Ask::NoMemory) continue;
+            if (unused(v)) gone = &v;
+            break;
+        }
+        deaf_ = again;
+        os_.unlock(work);
+        if (gone) drop(*gone);
+        return again ? os_.now() + limit::kDeaf : kNever;
     }
 
   public:
@@ -907,10 +1094,11 @@ template <class Hardware, class Space, class Os> class Scheduler {
         }
         return next;
     }
-    /* Finisher: one piece of work. 0: there may be more, ~0: only when somebody wakes it */
+    /* Finisher: one piece of work. Returns when it wants to run again: 0: there may be more, ~0: only when somebody wakes it */
     uint64_t finisher_step() noexcept {
         const bool some = results(); /* and a little of the other, however many results there are */
-        return give_back() || some ? 0u : kNever;
+        const uint64_t again = hear();
+        return give_back() || some ? 0u : again;
     }
     /* Grower: true: look again */
     bool grower_step() noexcept {
@@ -936,14 +1124,22 @@ template <class Hardware, class Space, class Os> class Scheduler {
 
     /* ---- Connections and accounts. The caller sees to it that what it names here stays until the call returns ---- */
 
+    /* A closed connection counts until nothing is left of it, or a program could have any number of them. But it has done its part: so if only those are in
+     * the way, this sleeps until one is gone */
     Error connect(Connection &c) noexcept {
         auto *fresh = static_cast<Account *>(os_.allocate(sizeof(Account)));
         if (!fresh) return Error::NoMemory;
+        const uint64_t until = os_.now() + limit::kClosing;
         os_.lock(work);
-        Account *a = accounts_;
-        while (a && !(a->task == c.task && a->connections))
-            a = a->next;
-        const Error e = dead_ || halting_ ? Error::Gone : a && a->connections >= kConnections ? Error::NoResources : Error::Ok;
+        Account *a;
+        Error e = Error::Busy;
+        for (Woken w = Woken::Yes;; w = os_.sleep(&accounts_, work, until)) {
+            a = accounts_; /* it may be another one after each sleep */
+            while (a && !(a->task == c.task && a->connections))
+                a = a->next;
+            e = dead_ || halting_ ? Error::Gone : !a || a->connections < kConnections ? Error::Ok : !closing(*a) ? Error::NoResources : w == Woken::Aborted ? Error::Aborted : Error::Busy;
+            if (e != Error::Busy || w == Woken::TimedOut) break;
+        }
         if (e == Error::Ok) {
             if (!a) a = fresh, fresh = nullptr, a->task = c.task, a->next = accounts_, accounts_ = a;
             ++a->connections;
@@ -975,7 +1171,7 @@ template <class Hardware, class Space, class Os> class Scheduler {
     /* Before getting memory for a program, and after giving it back. After discharge() the account may be gone */
     Error charge(Account &a, uint64_t bytes) noexcept {
         os_.lock(work);
-        const bool good = bytes <= one_ && a.bytes <= one_ - bytes && bytes_ <= all_ - bytes;
+        const bool good = fits(a, bytes);
         if (good) a.bytes += bytes, bytes_ += bytes;
         os_.unlock(work);
         return good ? Error::Ok : Error::NoResources;
@@ -1028,6 +1224,56 @@ template <class Hardware, class Space, class Os> class Scheduler {
         if (Account *const a = t.connection->account) --a->timelines;
         os_.unlock(work);
     }
+    /* A timeline that is one of IOSurface's shared events. Takes the caller's reference on it in any case. Before it is freed event_close() has to come */
+    Error event_open(Connection &c, Timeline &t, void *of) noexcept {
+        auto *fresh = static_cast<Event *>(os_.allocate(sizeof(Event)));
+        if (!fresh) return os_.event_release(of), Error::NoMemory;
+        os_.lock(work);
+        Error e = living(c);
+        if (e == Error::Ok && c.account->timelines >= kTimelines) e = Error::NoResources;
+        bool spare = true;
+        if (e == Error::Ok) {
+            Event *v = events_;
+            while (v && v->of != of)
+                v = v->next;
+            spare = v != nullptr;
+            if (!v) v = fresh, fresh = nullptr, v->of = of, v->next = events_, events_ = v;
+            t.event = v, t.next = v->timelines, v->timelines = &t;
+            t.connection = &c;
+            ++c.account->timelines;
+        }
+        os_.unlock(work);
+        if (spare) os_.event_release(of);
+        if (fresh) os_.release(fresh, sizeof *fresh);
+        return e;
+    }
+    /* Its last reference is gone. Whoever was asked to tell us of the event still can: he finds only what is left */
+    void event_close(Timeline &t) noexcept {
+        Event *const e = t.event;
+        if (!e) return;
+        os_.lock(work);
+        unlink(e->timelines, t, &Timeline::next);
+        const bool last = unused(*e);
+        os_.unlock(work);
+        if (last) drop(*e);
+    }
+    /* The event has reached a value for which we have asked, and may have another one by now. Until this comes the event is known here */
+    void event_moved(void *of, uint64_t value) noexcept {
+        os_.lock(work);
+        Event *e = events_;
+        while (e && e->of != of)
+            e = e->next;
+        bool last = false;
+        if (e && answered(*e, value)) {
+            const uint64_t seen = os_.event_value(of);
+            tell(*e);
+            const Ask a = e->waits ? listen(*e, seen) : Ask::Known;
+            if (a >= Ask::Later) look_later(*e);
+            last = a != Ask::Sent && unused(*e);
+        }
+        os_.unlock(work);
+        if (last) drop(*e);
+    }
 
     /* ---- Submissions and points ---- */
 
@@ -1036,8 +1282,10 @@ template <class Hardware, class Space, class Os> class Scheduler {
         Connection &c = *s->connection;
         Queue &q = *s->queue;
         os_.lock(work);
-        Error e = may_submit(c, q);
+        Error e = may_submit(*s);
         const bool now = e == Error::Ok && q.admitted == q.accepted && reached(*s);
+        hold(s->wait, s->waits, true);
+        if (e == Error::Ok && !listen(s->wait, s->waits)) e = Error::NoMemory;
         os_.unlock(work);
         /* What waits for nothing has its caches cleaned here, by who wants it. Else the CPU may still write: later, by the finisher */
         while (now && e == Error::Ok && !caches(*s, s->ranges, kCallerPiece)) {
@@ -1045,13 +1293,13 @@ template <class Hardware, class Space, class Os> class Scheduler {
             e = living(c);
             os_.unlock(work);
         }
-        if (e != Error::Ok) return e;
-        for (uint32_t i = 0u; now && i < s->surfaces; ++i)
+        const bool begins = now && e == Error::Ok;
+        for (uint32_t i = 0u; begins && i < s->surfaces; ++i)
             os_.surface_begins(s->surface[i]);
         s->clean_late = !now && (s->ranges || s->surfaces);
 
         os_.lock(work);
-        e = may_submit(c, q);
+        if (e == Error::Ok) e = may_submit(*s);
         if (e == Error::Ok) {
             s->state = SubmissionState::Queued;
             number = s->number = ++q.accepted;
@@ -1059,15 +1307,19 @@ template <class Hardware, class Space, class Os> class Scheduler {
             s->next = s->next_serial = nullptr;
             (q.last ? q.last->next : q.first) = s;
             q.last = s;
-            Submission **at = &c.serials;
-            while (*at)
-                at = &(*at)->next_serial;
-            *at = s;
-            ++c.account->submissions, ++count_.submissions;
+            s->last_serial = c.newest;
+            (c.newest ? c.newest->next_serial : c.serials) = s;
+            c.newest = s;
+            if (s->continues) s->before = q.newest;
+            q.newest = Before::Open;
+            Account &a = *c.account;
+            a.bytes += s->bytes, bytes_ += s->bytes, ++count_.submissions;
             admit_all(c);
+        } else {
+            hold(s->wait, s->waits, false);
         }
         os_.unlock(work);
-        for (uint32_t i = 0u; e != Error::Ok && now && i < s->surfaces; ++i)
+        for (uint32_t i = 0u; e != Error::Ok && begins && i < s->surfaces; ++i)
             os_.surface_ends(s->surface[i], false);
         return e;
     }
@@ -1075,7 +1327,12 @@ template <class Hardware, class Space, class Os> class Scheduler {
         Connection &c = *t.connection;
         os_.lock(work);
         const Error e = living(c);
-        if (e == Error::Ok && value > t.value) {
+        if (e == Error::Ok && t.event) {
+            os_.unlock(work); /* the caller has a reference, so the event stays */
+            os_.event_signal(t.event->of, value);
+            os_.lock(work);
+            tell(*t.event);
+        } else if (e == Error::Ok && value > t.value) {
             raise(t, value);
             admit_all(c);
             os_.wake(&c);
@@ -1083,27 +1340,36 @@ template <class Hardware, class Space, class Os> class Scheduler {
         os_.unlock(work);
         return e;
     }
-    /* All points are this connection's own, so all that wait in it sleep at one place */
-    Error wait(Connection &c, const Point *p, uint32_t n, bool all, uint64_t timeout_us) noexcept {
+    /* All that wait in a connection sleep at one place. Whoever changes one of its points wakes them. What was reached once stays so */
+    Error wait(Connection &c, Point *p, uint32_t n, bool all, uint64_t timeout_us) noexcept {
         const uint64_t now = os_.now(), until = timeout_us > kNever - now ? kNever : now + timeout_us;
+        bool admission = false;
+        for (uint32_t i = 0u; i < n; ++i)
+            admission |= p[i].admitted;
         os_.lock(work);
-        for (bool last = false;;) {
+        hold(p, n, true);
+        c.for_admission += admission;
+        Error e = Error::Busy;
+        for (bool last = false, heard = false; e == Error::Busy;) {
             uint32_t there = 0u;
             for (uint32_t i = 0u; i < n; ++i)
-                there += value_of(p[i]) >= p[i].value;
+                if (value_of(p[i]) >= p[i].value) p[i].value = 0u, ++there;
             const bool good = all ? there == n : there || !n;
-            const Error e = c.life != Life::Open ? Error::Closed : good ? Error::Ok : dead_ ? Error::Gone : last ? Error::TimedOut : Error::Busy;
-            if (e != Error::Busy) {
-                os_.unlock(work);
-                return e;
+            e = c.life != Life::Open ? Error::Closed : good ? Error::Ok : dead_ ? Error::Gone : last ? Error::TimedOut : Error::Busy;
+            if (e != Error::Busy) break;
+            if (!heard) { /* once: as long as the points are held event_moved() goes on with it. And then look again, as the lock was away */
+                heard = true;
+                if (!listen(p, n)) e = Error::NoMemory;
+                continue;
             }
             const Woken w = os_.sleep(&c, work, until);
-            if (w == Woken::Aborted) {
-                os_.unlock(work);
-                return Error::Aborted;
-            }
+            if (w == Woken::Aborted) e = Error::Aborted;
             last = w == Woken::TimedOut;
         }
+        c.for_admission -= admission;
+        hold(p, n, false);
+        os_.unlock(work);
+        return e;
     }
 
     /* Finisher only. Sleeps until the GPU knows nothing of these addresses, `last` included. Gone: nobody can say, so the pages are never given back */

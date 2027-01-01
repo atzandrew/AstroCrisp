@@ -1,0 +1,29 @@
+the last byte is left out|nir_def *stop = nir_umin(b, end, last);|nir_def *stop = nir_isub(b, nir_umin(b, end, last), nir_b2i32(b, nir_ieq(b, nir_umin(b, end, last), last)));
+bytes before the start are written|nir_store_var(b, i, nir_umax(b, at, first), 1);|nir_store_var(b, i, at, 1);
+whole chunks without a look at the start|nir_push_if(b, nir_iand(b, nir_uge(b, at, first), nir_uge(b, last, end)));|nir_push_if(b, nir_uge(b, last, end));
+source is taken to be aligned like the target|slots[AT_FROM] = from->gpu + done - skip,|slots[AT_FROM] = (from->gpu + done - skip) & ~3ull,
+tiles of 16 x 16 for compressed blocks|util_format_is_compressed(t->format) ? 2 : 4; }|4; }
+x and y in a tile the other way round|nir_ixor(b, spread(b, low_x), nir_imul_imm(b, spread(b, low_y), 3))|nir_ixor(b, spread(b, low_y), nir_imul_imm(b, spread(b, low_x), 3))
+y3 missing in the order of a tile|v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 2)), 0x33);|v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 2)), 0x13);
+corners of the two sides mixed up|[AT_CORNERS] = two(p[0].corner, p[1].corner)|[AT_CORNERS] = two(p[1].corner, p[0].corner)
+bytes of an image left out|nir_umul_2x32_64(b, at[2], half(b, steps, 1))|nir_umul_2x32_64(b, at[2], half(b, steps, 0))
+threads beyond the width write|nir_iand(b, nir_ult(b, at[0], half(b, AT_SIZE, 0)), nir_ult(b, at[1], half(b, AT_SIZE, 1)))|nir_ult(b, at[1], half(b, AT_SIZE, 1))
+samples without their distance|DIV_ROUND_UP(DIV_ROUND_UP(less(t->height, level), util_format_get_blockheight(t->format)), 1u << tile_of(t)), 64);|DIV_ROUND_UP(less(t->height, level), 1u << tile_of(t)) + 1, 64);
+only the first layer with samples|const uint32_t jobs = samples > 1 ? n[0][2] : 1,|const uint32_t jobs = 1,
+only one sample|deep = samples > 1 ? samples : n[0][2];|deep = samples > 1 ? 1 : n[0][2];
+size in blocks rounded down|low[i] = s->origin[i] / b, size[i] = DIV_ROUND_UP((uint64_t)size[i], b);|low[i] = s->origin[i] / b, size[i] = MAX2(size[i] / b, 1);
+room in the buffer not looked at|if (end > room) return false;|
+region not looked at|if (low[i] >= end \|\| size[i] > end - low[i]) return false;|
+no barriers|if (wait) mali_recorder_barrier(b->recorder), b->touches = 0;|if (wait) b->touches = 0;
+a barrier after every copy|bool wait = b->touches + n > MALI_BLIT_TOUCHES;|bool wait = b->touches;
+only writes after writes wait|wait = (b->touch[i].writes \|\| t[k].writes) &&|wait = (b->touch[i].writes && t[k].writes) &&
+the same bytes at two addresses not seen|[2] = {{.from = to->same, .to = to->same + to->bytes, .writes = true}|[2] = {{.from = to->gpu, .to = to->gpu + to->bytes, .writes = true}
+mipmaps read from a stale cache|if (b->sampled[0] < m->same + m->bytes && m->same < b->sampled[1]) return MALI_BLIT_FULL;|
+odd sizes like even ones|return size == 1 ? 1 : size % 2 ? 3 : 2; }|return size == 1 ? 1 : 2; }
+weights of an odd size the wrong way round|weight[0] = nir_fmul(b, nir_u2f32(b, nir_isub(b, less, at)), part);|weight[0] = nir_fmul(b, nir_u2f32(b, nir_iadd_imm(b, at, 1)), part);
+sRGB averaged as it is stored|.format = v->format, .dimension = volume|.format = util_format_linear(v->format), .dimension = volume
+sRGB written as if it were linear|nir_format_pack_rgba(b, (enum pipe_format)k->format, average|nir_format_pack_rgba(b, util_format_linear((enum pipe_format)k->format), average
+every level from the first one|[AT_LEVEL] = n - 1|[AT_LEVEL] = 0
+mipmaps of the first layer only|volume ? less(t->depth, level) : v->layers};|volume ? less(t->depth, level) : 1};
+the reach of the last layer goes over all levels|*bytes = (n[2] - 1) * p->layer_bytes + last, true;|*bytes = n[2] * p->layer_bytes, true;
+the reach forgets all layers but the last|*bytes = (n[2] - 1) * p->layer_bytes + last, true;|*bytes = last, true;

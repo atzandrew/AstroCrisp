@@ -1,0 +1,80 @@
+A vertex function runs twice, for the position and for the varyings: what it stores is stored in the first only
+
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -802,6 +802,7 @@
+ static bool pan_nir_lower_buf_image_access(nir_shader *nir, unsigned arch);
+ static bool bi_should_idvs(nir_shader *nir, const struct pan_compile_inputs *inputs);
+ static bool bifrost_nir_lower_vs_atomics(nir_shader *nir);
++static bool bifrost_nir_lower_vs_stores(nir_shader *nir);
+ 
+ void
+ bifrost_postprocess_nir(nir_shader *nir,
+@@ -879,6 +880,12 @@
+       if (info->vs.idvs && nir->info.writes_memory)
+          NIR_PASS(_, nir, bifrost_nir_lower_vs_atomics);
+ 
++      /* IDVS runs the whole shader twice for a vertex: once for the position,
++       * once for the varyings. Stores must happen once, in the first.
++       */
++      if (info->vs.idvs && nir->info.writes_memory && gpu_arch < 13)
++         NIR_PASS(_, nir, bifrost_nir_lower_vs_stores);
++
+       /* Needs to run after lower_vs_atomics as it inserts operations between
+        * ssbo_atomic and store_output */
+       NIR_PASS(_, nir, pan_nir_lower_noperspective_vs);
+@@ -1235,6 +1242,54 @@
+ }
+ 
+ static bool
++bifrost_is_vs_store(const nir_intrinsic_instr *intr)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_store_global:
++   case nir_intrinsic_store_global_cvt_pan:
++   case nir_intrinsic_store_ssbo:
++   case nir_intrinsic_image_store:
++   case nir_intrinsic_bindless_image_store:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++bifrost_nir_lower_vs_stores(nir_shader *shader)
++{
++   assert(shader->info.stage == MESA_SHADER_VERTEX);
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
++   struct util_dynarray stores;
++   util_dynarray_init(&stores, NULL);
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type == nir_instr_type_intrinsic &&
++             bifrost_is_vs_store(nir_instr_as_intrinsic(instr)))
++            util_dynarray_append(&stores, instr);
++      }
++   }
++
++   util_dynarray_foreach(&stores, nir_instr *, pinstr) {
++      nir_instr *instr = *pinstr;
++      nir_builder b = nir_builder_at(nir_before_instr(instr));
++      nir_def *shader_output = nir_load_shader_output_pan(&b);
++      nir_push_if(&b, nir_i2b(&b, nir_iand_imm(&b, shader_output,
++                                               VA_SHADER_OUTPUT_POSITION_BIT)));
++      nir_builder_instr_insert(&b, nir_instr_clone(shader, instr));
++      nir_pop_if(&b, NULL);
++      nir_instr_remove(instr);
++   }
++
++   bool progress = util_dynarray_num_elements(&stores, nir_instr *) > 0;
++   util_dynarray_fini(&stores);
++   return nir_progress(progress, impl, nir_metadata_none);
++}
++
++static bool
+ bifrost_nir_lower_vs_atomics(nir_shader *shader)
+ {
+    assert(shader->info.stage == MESA_SHADER_VERTEX);

@@ -106,8 +106,14 @@ int main(void) {
     BREAK("a texture's pixels over the end", "pixels", false, CHANGE(GENERIC_PLANE, PLANES, v.size = SIZE));
     BREAK("a descriptor of no type", "has type 14", false, m[DESCRIPTORS + 64] = 14);
     BREAK("a table over the end", "table", false, CHANGE(RESOURCE, TABLES, v.address = BASE + SIZE - 32));
+    job_check_growing_tables = true;
+    BREAK("a growing table over the end", NULL, false, CHANGE(RESOURCE, TABLES, v.address = BASE + SIZE - 32));
+    BREAK("a growing table without any memory", "table", false, CHANGE(RESOURCE, TABLES, v.address = BASE + SIZE));
+    BREAK("a growing table with a descriptor of no type", "has type 14", false, m[DESCRIPTORS + 64] = 14);
+    job_check_growing_tables = false;
 #define HEADER(offset, change) CHANGE(JOB_HEADER, offset, change)
     BREAK("a circle", "circle", false, HEADER(LAST, v.next = BASE + COMPUTE));
+    BREAK("a circle of jobs without numbers", "no end", false, HEADER(COMPUTE, v.index = 0); HEADER(DRAWING, (v.index = 0, v.dependency_1 = 0)); HEADER(LAST, (v.index = 0, v.dependency_1 = 0, v.next = BASE + COMPUTE)));
     BREAK("the next job nowhere", "not in the job's memory", false, HEADER(LAST, v.next = 0x70000000));
     BREAK("the next job askew", "aligned", false, HEADER(LAST, v.next = BASE + COMPUTE + 64));
     BREAK("waits for a later job", "does not come before", false, HEADER(COMPUTE, v.dependency_1 = 3));

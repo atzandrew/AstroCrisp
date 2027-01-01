@@ -5,7 +5,8 @@
  * buffer. llvmpipe has no table of textures: a handle that a kernel reads from memory is compared with all that the case has.
  * This checks the translator and mali_bindings.c, and not the GPU's compiler.
  *
- * cases_on_cpu RESULTS CASE...: writes RESULTS/NAME.got for each, as run_cases does */
+ * cases_on_cpu RESULTS CASE...: writes RESULTS/NAME.got for each, as run_cases does.
+ * PLANT=1 to 5: a mistake in what the driver tells a kernel about its group, which cases have to find */
 #include <execinfo.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -68,6 +69,9 @@ static nir_def *try_sampler(nir_builder *b, const struct handles *h, nir_tex_ins
     }
     return all;
 }
+static bool of_image(const nir_intrinsic_instr *in) {
+    return in->intrinsic == nir_intrinsic_image_store || in->intrinsic == nir_intrinsic_image_load || in->intrinsic == nir_intrinsic_image_size;
+}
 static bool resolve(nir_builder *b, nir_instr *instr, void *data) {
     const struct handles *h = data;
     b->cursor = nir_before_instr(instr);
@@ -93,9 +97,9 @@ static bool resolve(nir_builder *b, nir_instr *instr, void *data) {
     }
     if (instr->type != nir_instr_type_intrinsic) return false;
     nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-    if ((in->intrinsic != nir_intrinsic_image_store && in->intrinsic != nir_intrinsic_image_size) || nir_src_is_const(in->src[0])) return false;
-    const bool size = in->intrinsic == nir_intrinsic_image_size;
-    nir_def *all = size ? nir_imm_zero(b, in->def.num_components, in->def.bit_size) : NULL;
+    if (!of_image(in) || nir_src_is_const(in->src[0])) return false;
+    const bool gives = in->intrinsic != nir_intrinsic_image_store;
+    nir_def *all = gives ? nir_imm_zero(b, in->def.num_components, in->def.bit_size) : NULL;
     for (unsigned i = 0; i < h->textures; i++) {
         nir_push_if(b, nir_ieq_imm(b, in->src[0].ssa, TEXTURE(i) + 1));
         nir_intrinsic_instr *n = nir_instr_as_intrinsic(nir_instr_clone(b->shader, instr));
@@ -105,13 +109,19 @@ static bool resolve(nir_builder *b, nir_instr *instr, void *data) {
         nir_intrinsic_set_access(n, 0);
         b->cursor = nir_after_instr(&n->instr);
         nir_pop_if(b, NULL);
-        if (size) all = nir_if_phi(b, &n->def, all);
+        if (gives) all = nir_if_phi(b, &n->def, all);
     }
-    if (size) nir_def_replace(&in->def, all);
+    if (gives) nir_def_replace(&in->def, all);
     else nir_instr_remove(instr);
     return true;
 }
 static bool table_to_ubo(nir_builder *b, nir_intrinsic_instr *in, void *data) {
+    if (in->intrinsic == nir_intrinsic_load_num_workgroups) { /* of the whole grid: llvmpipe only knows one job. mali_bindings_finish does this for the GPU */
+        b->cursor = nir_before_instr(&in->instr);
+        nir_def *n = nir_load_ubo(b, 3, 32, nir_imm_int(b, 0), nir_imm_int(b, 4 * (MALI_WORD_SYSTEM + 4 * MALI_SYSTEM_GROUPS)), .align_mul = 4, .range = ~0u);
+        nir_def_replace(&in->def, nir_u2uN(b, n, in->def.bit_size));
+        return true;
+    }
     if (in->intrinsic != nir_intrinsic_load_push_constant) return false;
     b->cursor = nir_before_instr(&in->instr);
     nir_def *w = nir_load_ubo(b, in->def.num_components * in->def.bit_size / 32, 32, nir_imm_int(b, 0), in->src[0].ssa, .align_mul = 4, .range = ~0u);
@@ -122,6 +132,53 @@ static bool table_to_ubo(nir_builder *b, nir_intrinsic_instr *in, void *data) {
 static void *pages(uint64_t size) {
     size = (size + 8191) & ~4095ull;
     return memset(aligned_alloc(4096, size), 0, size);
+}
+
+/* One program. 'most': above 0, the combined form. NULL: refused, and the reason is in 'err' */
+static nir_shader *program(const struct test_case *t, const struct mali_source *source, struct mf_air_varyings *vary, unsigned most, uint32_t *table, struct mali_function *f, char *err, size_t err_size) {
+    /* an imageblock needs a size that is known. All others get theirs with each dispatch, as in the driver */
+    struct mali_air_cs_config shape = {0};
+    if (t->imageblock[0]) memcpy(shape.local_size, t->threads, 12), memcpy(shape.imageblock, t->imageblock, 8);
+    nir_shader *nir = mali_to_nir(source, vary, &shape, most, f, err, err_size);
+    if (!nir) return NULL;
+    uint32_t *more = pages(4 * f->bindings.more + 64);
+    memcpy(&table[MALI_WORD_MORE], &more, 8);
+    static uint32_t registers[MALI_REGISTER_WORDS];
+    mali_bindings_fill(&f->bindings, table, registers, more);
+
+    mali_bindings_lower_late(nir);
+    NIR_PASS(_, nir, nir_opt_constant_folding);
+    NIR_PASS(_, nir, nir_opt_copy_prop);
+    /* handle + 1 + level of a texture in a slot is a sum of two known numbers */
+    nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl) nir_foreach_instr_safe(instr, block) {
+        if (instr->type != nir_instr_type_intrinsic) continue;
+        nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+        if (!of_image(in) || nir_src_is_const(in->src[0])) continue;
+        nir_alu_instr *sum = nir_src_as_alu(in->src[0]);
+        uint32_t v;
+        if (!sum || sum->op != nir_op_iadd || !nir_src_is_const(sum->src[1].src) || !known(&(struct handles){.table = table}, &sum->src[0].src, &v)) continue;
+        nir_builder b = nir_builder_at(nir_before_instr(instr));
+        const uint32_t handle = v + nir_src_as_uint(sum->src[1].src) - MALI_EMPTY_TEXTURES;
+        if (!v || handle % 3 != 1) { /* nil, or a level that isn't there */
+            if (in->intrinsic != nir_intrinsic_image_store) nir_def_replace(&in->def, nir_imm_zero(&b, in->def.num_components, 32));
+            else nir_instr_remove(instr);
+        } else nir_src_rewrite(&in->src[0], nir_imm_int(&b, handle / 3));
+    }
+    struct handles h = {table, t->textures, t->samplers};
+    NIR_PASS(_, nir, nir_shader_instructions_pass, resolve, nir_metadata_none, &h);
+    const struct nir_lower_compute_system_values_options none = {0};
+    NIR_PASS(_, nir, nir_lower_compute_system_values, &none);
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, table_to_ubo, nir_metadata_control_flow, NULL);
+    NIR_PASS(_, nir, nir_opt_dce);
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    nir->info.num_ubos = 1, nir->info.num_ssbos = 0, nir->info.num_images = t->textures;
+    if (getenv("PRINT_NIR")) nir_print_shader(nir, stderr);
+    screen->finalize_nir(screen, nir, true);
+    BITSET_ZERO(nir->info.images_used), BITSET_ZERO(nir->info.textures_used), BITSET_ZERO(nir->info.samplers_used);
+    for (unsigned i = 0; i < t->textures; i++) BITSET_SET(nir->info.images_used, i), BITSET_SET(nir->info.textures_used, i);
+    for (unsigned i = 0; i < OWN + f->air.inline_sampler_count; i++) BITSET_SET(nir->info.samplers_used, i);
+
+    return nir;
 }
 
 static int run(const struct test_case *t, const char *folder) {
@@ -148,9 +205,14 @@ static int run(const struct test_case *t, const char *folder) {
         memcpy(buffer[i] = pages(t->buffer[i].data.size), t->buffer[i].data.data, t->buffer[i].data.size);
         if (t->buffer[i].slot < 31) memcpy(&table[MALI_WORD_BUFFER + 2 * t->buffer[i].slot], &buffer[i], 8);
     }
+    static uint32_t texels[MALI_EMPTY_TEXTURES + 3 * MAX_ITEMS]; /* beside the table of textures, for the entry to sample of each */
+    const uint32_t *const at_texels = texels;
+    memset(texels, 0, sizeof(texels)), memcpy(&table[MALI_WORD_SYSTEM + 4 * MALI_SYSTEM_TEXELS], &at_texels, 8);
     for (uint32_t i = 0; i < t->textures; i++) {
-        const enum pipe_texture_target target = mali_mtl_tex_target(t->texture[i].kind);
-        const uint32_t w = t->texture[i].width, h = t->texture[i].height, layers = t->texture[i].layers ? t->texture[i].layers : 1;
+        const bool row = t->texture[i].kind == MF_AIR_TEX_BUFFER;
+        if (row) texels[MALI_EMPTY_TEXTURES + 3 * i] = t->texture[i].layers;
+        const enum pipe_texture_target target = row ? PIPE_TEXTURE_2D : mali_mtl_tex_target(t->texture[i].kind);
+        const uint32_t w = t->texture[i].width, h = t->texture[i].height, layers = t->texture[i].layers && !row ? t->texture[i].layers : 1;
         const struct pipe_resource like = {.target = target, .format = t->texture[i].format == 113 ? PIPE_FORMAT_R16G16B16A16_UINT : PIPE_FORMAT_R16G16B16A16_FLOAT,
             .width0 = w, .height0 = h, .depth0 = target == PIPE_TEXTURE_3D ? layers : 1, .array_size = target == PIPE_TEXTURE_3D ? 1 : layers,
             .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE};
@@ -188,70 +250,69 @@ static int run(const struct test_case *t, const char *folder) {
     for (int i = 0; i < 2; i++) parameter[MF_AIR_IB_PARAM_OFF / 4 + i] = t->imageblock[i];
     for (int i = 0; i < 3; i++) table[MALI_WORD_SYSTEM + 4 * MALI_SYSTEM_GROUPS + i] = t->groups[i];
 
-    struct mali_air_cs_config shape = {.bounded_grid = t->grid[0] != 0};
-    memcpy(shape.local_size, t->threads, 12), memcpy(shape.imageblock, t->imageblock, 8);
-    for (uint32_t i = 0; i < t->threadgroups; i++) shape.tg_len[t->threadgroup[i].slot] = t->threadgroup[i].size;
-    shape.combine_threads = t->threads[0] * t->threads[1] * t->threads[2] > MALI_COMBINED_THREADS;
-    nir_shader *nir = mali_to_nir(t->air.data, t->air.size, function, &constants, &vary, &shape, &f, err, sizeof(err));
-    if (!nir) return puts(err), 1;
+    static uint32_t own[2][MALI_WORDS + 1];
+    const struct mali_source source = {t->air.data, t->air.size, function, &constants};
+    const uint32_t most = t->threads[0] * t->threads[1] * t->threads[2];
+    void *cs[2] = {0};
+    nir_shader *nir[2] = {0};
+    static struct mali_function large;
+    for (int k = 0; k < 2; k++) {
+        if (k && most <= MALI_COMBINED_THREADS) break;
+        memcpy(own[k], table, sizeof(table));
+        nir[k] = program(t, &source, &vary, k ? MAX2(most, 1024) : 0, own[k], k ? &large : &f, err, sizeof(err));
+        if (!nir[k]) return puts(err), 1;
+    }
     for (unsigned i = 0; i < f.air.inline_sampler_count; i++) {
         struct mfcs_sampler s;
         struct pipe_sampler_state state;
         mali_decode_inline_sampler(f.air.inline_sampler_bits[i], &s);
         mali_fill_sampler_state(&s, &state), samplers[OWN + i] = pipe->create_sampler_state(pipe, &state);
     }
-    uint32_t *more = pages(4 * f.bindings.more + 64);
-    memcpy(&table[MALI_WORD_MORE], &more, 8);
-    static uint32_t registers[MALI_REGISTER_WORDS];
-    mali_bindings_fill(&f.bindings, table, registers, more);
-
-    mali_bindings_lower_late(nir);
-    NIR_PASS(_, nir, nir_opt_constant_folding);
-    NIR_PASS(_, nir, nir_opt_copy_prop);
-    /* handle + 1 + level of a texture in a slot is a sum of two known numbers */
-    nir_foreach_function_impl(impl, nir) nir_foreach_block(block, impl) nir_foreach_instr_safe(instr, block) {
-        if (instr->type != nir_instr_type_intrinsic) continue;
-        nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-        if ((in->intrinsic != nir_intrinsic_image_store && in->intrinsic != nir_intrinsic_image_size) || nir_src_is_const(in->src[0])) continue;
-        nir_alu_instr *sum = nir_src_as_alu(in->src[0]);
-        uint32_t v;
-        if (!sum || sum->op != nir_op_iadd || !nir_src_is_const(sum->src[1].src) || !known(&(struct handles){.table = table}, &sum->src[0].src, &v)) continue;
-        nir_builder b = nir_builder_at(nir_before_instr(instr));
-        const uint32_t handle = v + nir_src_as_uint(sum->src[1].src) - MALI_EMPTY_TEXTURES;
-        if (!v || handle % 3 != 1) { /* nil, or a level that isn't there */
-            if (in->intrinsic == nir_intrinsic_image_size) nir_def_replace(&in->def, nir_imm_zero(&b, in->def.num_components, 32));
-            else nir_instr_remove(instr);
-        } else nir_src_rewrite(&in->src[0], nir_imm_int(&b, handle / 3));
+    uint32_t shared = f.threadgroup_bytes, at[31] = {0};
+    for (uint32_t i = 0; i < t->threadgroups; i++) at[t->threadgroup[i].slot] = shared, shared += (t->threadgroup[i].size + 15) & ~15u;
+    for (int k = 0; k < 2 && nir[k]; k++) {
+        const struct pipe_compute_state state = {.ir_type = PIPE_SHADER_IR_NIR, .prog = nir[k], .static_shared_mem = MAX2(shared, nir[k]->info.shared_size)};
+        nir[k]->info.shared_size = state.static_shared_mem;
+        if (!(cs[k] = pipe->create_compute_state(pipe, &state))) return puts("llvmpipe has no code for it"), 1;
     }
-    struct handles h = {table, t->textures, t->samplers};
-    NIR_PASS(_, nir, nir_shader_instructions_pass, resolve, nir_metadata_none, &h);
-    NIR_PASS(_, nir, nir_shader_intrinsics_pass, table_to_ubo, nir_metadata_control_flow, NULL);
-    NIR_PASS(_, nir, nir_opt_dce);
-    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-    nir->info.num_ubos = 1, nir->info.num_ssbos = 0, nir->info.num_images = t->textures;
-    const struct nir_lower_compute_system_values_options none = {0};
-    NIR_PASS(_, nir, nir_lower_compute_system_values, &none);
-    if (getenv("PRINT_NIR")) nir_print_shader(nir, stderr);
-    screen->finalize_nir(screen, nir, true);
-    BITSET_ZERO(nir->info.images_used), BITSET_ZERO(nir->info.textures_used), BITSET_ZERO(nir->info.samplers_used);
-    for (unsigned i = 0; i < t->textures; i++) BITSET_SET(nir->info.images_used, i), BITSET_SET(nir->info.textures_used, i);
-    for (unsigned i = 0; i < OWN + f.air.inline_sampler_count; i++) BITSET_SET(nir->info.samplers_used, i);
-
-    const struct pipe_compute_state state = {.ir_type = PIPE_SHADER_IR_NIR, .prog = nir, .static_shared_mem = nir->info.shared_size};
-    struct pipe_grid_info grid = {.work_dim = 3};
-    for (int i = 0; i < 3; i++) grid.block[i] = nir->info.workgroup_size[i], grid.grid[i] = t->groups[i];
-    void *cs = pipe->create_compute_state(pipe, &state);
-    if (!cs) return puts("llvmpipe has no code for it"), 1;
-    const struct pipe_resource like = {.target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .width0 = sizeof(table), .height0 = 1, .depth0 = 1, .array_size = 1, .bind = PIPE_BIND_CONSTANT_BUFFER};
-    void *memory = pages(sizeof(table));
-    memcpy(memory, table, sizeof(table));
-    const struct pipe_constant_buffer cb = {.buffer = screen->resource_from_user_memory(screen, &like, memory), .buffer_size = 4 * MALI_WORDS};
-    pipe->bind_compute_state(pipe, cs);
-    pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, 0, &cb);
     pipe->set_sampler_views(pipe, MESA_SHADER_COMPUTE, 0, t->textures, 0, views);
     pipe->bind_sampler_states(pipe, MESA_SHADER_COMPUTE, 0, OWN + f.air.inline_sampler_count, samplers);
     pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, t->textures, 0, images);
-    pipe->launch_grid(pipe, &grid);
+    /* a grid that does not end where a group does has jobs of its own at its edges, with smaller groups */
+    const bool uneven = t->grid[0];
+    for (unsigned edge = 0; edge < 8; edge++) {
+        struct pipe_grid_info grid = {.work_dim = 3};
+        uint32_t *const words = memcpy(pages(sizeof(table)), own[0], sizeof(table)), *const system = words + MALI_WORD_SYSTEM, size[3], threads = 1;
+        bool any = true;
+        for (int i = 0; i < 3; i++) {
+            const uint32_t all = uneven ? t->grid[i] : t->groups[i] * t->threads[i], full = all / t->threads[i];
+            const bool last = edge >> i & 1;
+            size[i] = last ? all % t->threads[i] : t->threads[i];
+            grid.grid[i] = last ? 1 : full;
+            any &= size[i] && grid.grid[i];
+            threads *= size[i];
+            system[4 * MALI_SYSTEM_GROUP_SIZE + i] = size[i], system[4 * MALI_SYSTEM_WHOLE_GROUP + i] = t->threads[i], system[4 * MALI_SYSTEM_FIRST_GROUP + i] = last ? full : 0;
+        }
+        if (!any) continue;
+        system[4 * MALI_SYSTEM_GROUP_SIZE + 3] = threads;
+        static const uint32_t origin[3];
+        memcpy(&system[4 * MALI_SYSTEM_STAGE_ORIGIN], &(const uint32_t *){origin}, 8);
+        memcpy(words + MALI_WORD_THREADGROUP, at, sizeof(at));
+        const int plant = getenv("PLANT") ? atoi(getenv("PLANT")) : 0;
+        if (plant == 1) memset(system + 4 * MALI_SYSTEM_FIRST_GROUP, 0, 12);
+        if (plant == 2) memcpy(system + 4 * MALI_SYSTEM_GROUP_SIZE, t->threads, 12);
+        if (plant == 3) system[4 * MALI_SYSTEM_GROUP_SIZE + 3]--;
+        if (plant == 4) words[MALI_WORD_THREADGROUP + 5] = words[MALI_WORD_THREADGROUP];
+        if (plant == 5) words[MALI_WORD_THREADGROUP] = 0;
+        const int k = threads > MALI_COMBINED_THREADS;
+        memcpy(&words[MALI_WORD_MORE], &own[k][MALI_WORD_MORE], 8);
+        for (int i = 0; i < 3; i++) grid.block[i] = nir[k]->info.workgroup_size_variable ? size[i] : nir[k]->info.workgroup_size[i];
+        const struct pipe_resource like = {.target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .width0 = sizeof(table), .height0 = 1, .depth0 = 1, .array_size = 1, .bind = PIPE_BIND_CONSTANT_BUFFER};
+        const struct pipe_constant_buffer cb = {.buffer = screen->resource_from_user_memory(screen, &like, words), .buffer_size = 4 * MALI_WORDS};
+        pipe->bind_compute_state(pipe, cs[k]);
+        pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, 0, &cb);
+        pipe->launch_grid(pipe, &grid);
+    }
     struct pipe_fence_handle *fence = NULL;
     pipe->flush(pipe, &fence, 0);
     if (fence) screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
@@ -263,7 +324,7 @@ static int run(const struct test_case *t, const char *folder) {
         if (t->buffer[i].out) case_out(out, buffer[i], t->buffer[i].data.size);
     for (uint32_t i = 0; i < t->textures; i++) {
         if (!t->texture[i].out) continue;
-        const uint32_t w = t->texture[i].width, hh = t->texture[i].height, layers = t->texture[i].layers ? t->texture[i].layers : 1;
+        const uint32_t w = t->texture[i].width, hh = t->texture[i].height, layers = t->texture[i].layers && t->texture[i].kind != MF_AIR_TEX_BUFFER ? t->texture[i].layers : 1;
         uint8_t *tight = malloc(8 * w * hh * layers);
         struct pipe_transfer *transfer;
         const uint8_t *from = pipe_texture_map_3d(pipe, texture[i], 0, PIPE_MAP_READ, 0, 0, 0, w, hh, layers, &transfer);

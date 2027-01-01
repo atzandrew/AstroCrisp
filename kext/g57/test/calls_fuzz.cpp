@@ -106,6 +106,7 @@ struct World {
     Turns turns{gpu, os};
     PlainSpace kernel{model};
     Surface surface[3]{};
+    TestOs::Shared *event[2]{}; /* of everybody */
     Program *slot[kSlotsOfPrograms + 1]{};
     std::vector<Program *> old;
     std::unordered_map<Object *, Extra> extra;
@@ -122,6 +123,7 @@ struct World {
         MUST(e != w.extra.end());
         const Extra x = e->second;
         w.extra.erase(e);
+        if (o.kind == Kind::Timeline) w.turns.event_close(reinterpret_cast<Timeline &>(o));
         if (x.page) {
             for (const g57_record &r : x.page->record)
                 if (r.number) ++depth.result[r.result <= G57_GPU_GONE ? r.result : (die("result %u", r.result), 0)];
@@ -295,12 +297,12 @@ struct World {
         }
         return release(os, q->object), e;
     }
-    Error make_timeline(Program &p, uint32_t &handle) {
+    Error make_timeline(Program &p, uint32_t &handle, TestOs::Shared *event = nullptr) {
         Timeline *const t = os.make<Timeline>(Kind::Timeline, sizeof(Timeline));
         if (!t) return Error::NoMemory;
         begin(p, &t->object);
-        t->copy = extra.at(&t->object).copy = static_cast<uint64_t *>(os.allocate(8));
-        Error e = t->copy ? turns.timeline_open(p.connection, *t) : Error::NoMemory;
+        if (!event) t->copy = extra.at(&t->object).copy = static_cast<uint64_t *>(os.allocate(8));
+        Error e = event ? turns.event_open(p.connection, *t, os.retain_event(event)) : t->copy ? turns.timeline_open(p.connection, *t) : Error::NoMemory;
         if (e == Error::Ok) {
             e = add_handle(os, p.space.lock, p.handles, t->object, handle);
             if (e == Error::Ok) return e;
@@ -386,8 +388,8 @@ struct World {
     static void judge(const Program &p, const Submission &s, const uint8_t *copy, uint64_t bytes) {
         g57_submit h;
         std::memcpy(&h, copy, sizeof h);
-        MUST(h.version == 1 && !h.zero && bytes == 32ull + h.items * 40ull + (uint64_t{h.waits} + h.signals) * 16 + h.surfaces * 8ull + h.ranges * 24ull);
-        MUST(s.items <= 64 && s.waits <= 32 && s.signals <= 32 && s.surfaces <= 64 && s.ranges <= 1024);
+        MUST(h.version == G57_VERSION && h.flags <= 1 && s.continues == (h.flags == G57_CONTINUES) && bytes == 32ull + h.items * 40ull + (uint64_t{h.waits} + h.signals) * 16 + h.surfaces * 8ull + h.ranges * 24ull);
+        MUST(s.items <= 64 && s.waits <= 32 && s.signals <= 32 && s.surfaces <= 256 && s.ranges <= 1024);
         MUST(s.items == h.items && s.waits == h.waits && s.signals == h.signals && s.surfaces <= h.surfaces && s.ranges <= h.ranges);
         const auto good = [](const Object &o, Kind k) { return o.kind == k && o.references; };
         MUST(s.connection == &p.connection && s.queue && good(s.queue->object, Kind::Queue) && s.queue->connection == &p.connection);
@@ -400,7 +402,12 @@ struct World {
             MUST(!t.heap || good(t.heap->object, Kind::Heap));
             for (uint32_t k = i; k < 64; ++k) MUST(!(t.after >> k & 1));
         }
-        for (uint32_t i = 0; i < s.waits + s.signals; ++i) MUST(good(s.wait[i].timeline->object, Kind::Timeline) && s.wait[i].timeline->connection == &p.connection);
+        for (uint32_t i = 0; i < s.waits + s.signals; ++i) {
+            const Object &o = s.wait[i].timeline->object;
+            MUST(!s.wait[i].admitted);
+            if (i < s.waits && o.kind == Kind::Queue) MUST(good(o, Kind::Queue) && reinterpret_cast<const Queue &>(o).connection == &p.connection && &o != &s.queue->object);
+            else MUST(good(o, Kind::Timeline) && s.wait[i].timeline->connection == &p.connection);
+        }
         for (uint32_t i = 0; i < s.surfaces; ++i) {
             const SurfaceUse &u = s.surface[i];
             MUST(good(u.memory->object, Kind::Memory) && u.surface && u.memory->surface == u.surface && u.submission == &s && u.access >= 1 && u.access <= 3);
@@ -472,11 +479,12 @@ struct World {
     std::vector<uint8_t> request(const Program &p) {
         std::vector<uint8_t> b(sizeof(g57_submit));
         const auto put = [&b](const auto &v) { b.insert(b.end(), reinterpret_cast<const uint8_t *>(&v), reinterpret_cast<const uint8_t *>(&v + 1)); };
-        g57_submit h{1, handle(p, Kind::Queue), 0, 0, 0, 0, 0, 0};
+        g57_submit h{G57_VERSION, handle(p, Kind::Queue), 0, 0, 0, 0, 0, 0};
         const uint32_t shape = in.byte();
         h.items = shape == 0xff ? 62 + in.below(4) : shape % 5;
         h.waits = in.byte() % 8 > 5 ? 1 + in.below(2) : 0;
         h.signals = in.below(3);
+        h.flags = uint32_t(in.number(in.byte() >= 0xc0));
         if (!some(p, Kind::Timeline) && !in.rarely()) h.waits = h.signals = 0;
         h.surfaces = in.byte() % 4 == 3 ? 1 + in.below(4) : 0;
         h.ranges = shape == 0xfe ? 1020 + in.below(6) : in.below(5);
@@ -491,7 +499,7 @@ struct World {
             t.after = how & 32 && i ? in.number(in.byte() & ((i < 8 ? 1u << i : 256u) - 1u)) : 0;
             put(t);
         }
-        for (uint32_t i = 0; i < h.waits + h.signals; ++i) put(g57_point{handle(p, Kind::Timeline), 0, in.rarely() ? in.wide() : in.below(8)});
+        for (uint32_t i = 0; i < h.waits + h.signals; ++i) put(g57_point{handle(p, i < h.waits && in.below(4) == 3 ? Kind::Queue : Kind::Timeline), in.rarely(), in.rarely() ? in.wide() : in.below(8)});
         for (uint32_t i = h.surfaces; i--;) {
             const Known *k = nullptr;
             for (uint32_t n = 0; n < 3 && !(k && k->surface); ++n) k = some(p, Kind::Memory);
@@ -548,7 +556,7 @@ struct World {
         case 5:
             if (in.rarely()) /* more than the first table of handles has room for */
                 for (uint32_t i = 0; i < 70 && make_timeline(p, h) == Error::Ok; ++i) {}
-            if (make_timeline(p, h) == Error::Ok) p.known.push_back({h, Kind::Timeline, 0, 0, false, false, false, false});
+            if (make_timeline(p, h, in.below(3) ? nullptr : event[in.below(2)]) == Error::Ok) p.known.push_back({h, Kind::Timeline, 0, 0, false, false, false, false});
             return;
         case 6: {
             const uint32_t n = handle(p, Kind::Timeline);
@@ -603,7 +611,7 @@ struct World {
                 for (uint32_t k = 1 + in.below(3); k--;) write_job(*p);
             switch (what) {
             case 56: close(*p); break;
-            case 57: os.nap(in.byte() * 4u); break;
+            case 57: in.below(2) ? os.event_signal(event[in.below(2)], in.below(8)) : os.nap(in.byte() * 4u); break;
             case 58: os.nap(in.byte() * 2000u); break;
             case 59: {
                 const uint32_t other = program_thread[(me + 1) % 3];
@@ -611,7 +619,7 @@ struct World {
                 break;
             }
             case 60: os.fail_at = 1 + in.below(12), troubled = true; break;
-            case 61: (in.below(2) ? os.tables_fail_at : os.pieces_fail_at) = 1 + in.below(4), troubled = true; break;
+            case 61: (in.below(2) ? os.tables_fail_at : in.below(2) ? os.listens_fail_at : os.pieces_fail_at) = 1 + in.below(4), troubled = true; break;
             case 62: { g57_counters c; turns.counters(c); MUST(c.programs <= 5 && c.connections <= 5 * kConnections && c.bytes <= kAll); break; }
             case 63: trouble(); break;
             default: break;
@@ -653,11 +661,11 @@ struct World {
             const Job job[] = {value_job(kChains + 1024, value, kChains + 128), value_job(other, value), script_job(vertices), script_job(pixels), script_job(vertices), script_job(pixels), script_job({})};
             os.write(*m, 0, job, sizeof job);
             struct { g57_submit head; g57_item item[3]; g57_point signal; } r{
-                {1, queue, 3, 0, 1, 0, 0, 0},
+                {G57_VERSION, queue, 3, 0, 1, 0, 0, 0},
                 {{G57_COMPUTE, 0, 0, 0, kChains, 0, 0}, {G57_PASS, 0, heap, 0, kChains + 256, kChains + 384, 0}, {G57_PASS, 0, heap, 0, kChains + 512, kChains + 640, 0}},
                 {timeline, 0, round}};
             const auto *const bytes = reinterpret_cast<const uint8_t *>(&r);
-            struct { g57_submit head; g57_item item; } before{{1, queue, 1, 0, 0, 0, 0, 0}, {G57_COMPUTE, 0, 0, 0, kChains + 768, 0, 0}};
+            struct { g57_submit head; g57_item item; } before{{G57_VERSION, queue, 1, 0, 0, 0, 0, 0}, {G57_COMPUTE, 0, 0, 0, kChains + 768, 0, 0}};
             const auto *const small = reinterpret_cast<const uint8_t *>(&before);
             Error e = submit(*p, {small, small + sizeof before});
             if (e == Error::Ok) e = submit(*p, {bytes, bytes + sizeof r});
@@ -696,6 +704,7 @@ struct World {
         const uint64_t rest = in.below(2) ? 2000 : ~0ull;
         MUST(turns.init(kAll, kOne, kernel.root(), 0x10000, rest));
         bool lost = false;
+        for (auto &e : event) e = os.make_event(&e != event); /* the second one can go back */
         os.run([&] {
             os.threads(turns);
             bool done[4]{};
@@ -726,13 +735,15 @@ struct World {
             turns.counters(c);
             depth.chains += c.chains, depth.stopped += c.stopped, depth.hard_stops += c.hard_stops, depth.faults += c.faults, depth.pieces += c.pieces;
             depth.resets += c.resets, depth.power_offs += c.power_offs, ++depth.runs;
+            for (auto *e : event) os.drop_event(e);
             if (lost) return;
+            os.wait_for([&] { return !os.events_left(); }, 1'000'000, "the end of the events");
             MUST(!programs);
             MUST(c.submissions == accepted && !c.programs && !c.connections && !c.queues && !c.bytes);
         });
         if (lost) return;
         MUST(extra.empty());
-        for (const Surface &s : surface) MUST(!s.users);
+        for (const Surface &s : surface) MUST(!s.newest && !s.waiting && !s.going);
         os.nothing_left(kernel_pages);
     }
 };

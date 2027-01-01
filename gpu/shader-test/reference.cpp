@@ -466,6 +466,10 @@ static void in_grid() { /* dispatchThreads: the threads outside do not run */
     call();
 }
 int main(int argc, char **argv) {
+    /* Metal's compiler marks its shaders with air.compile.denorms_disable: 32-bit numbers below the normal ones are zero, 16-bit ones stay */
+    uint64_t control;
+    asm volatile("mrs %0, fpcr" : "=r"(control));
+    asm volatile("msr fpcr, %0" : : "r"(control | 1ull << 24));
     backwards = argc > 4 && !strcmp(argv[4], "backwards"), watching = argc > 4 && !strcmp(argv[4], "watch"), nudge = argc > 4 ? atof(argv[4]) : 0;
     if (argc < 4) return 2;
     size_t size;

@@ -31,8 +31,9 @@ IOReturn set_purgeable(IOMemoryDescriptor *d, IOOptionBits to, IOOptionBits &bef
 IOMemoryMap *map_into(IOMemoryDescriptor *d, task_t task, IOOptionBits options) noexcept {
     return reinterpret_cast<IOMemoryMap *(*)(IOMemoryDescriptor *, task_t, uint64_t, IOOptionBits, uint64_t, uint64_t)>(G57_MAP_INTO)(d, task, 0u, kAnywhere | options, 0u, 0u);
 }
-bool wire(IOMemoryDescriptor *d) noexcept { return kpi_IOGeneralMemoryDescriptor_prepare(d, kIODirectionInOut) == kIOReturnSuccess; }
-void unwire(IOMemoryDescriptor *d) noexcept { (void)kpi_IOGeneralMemoryDescriptor_complete(d, kIODirectionInOut); }
+/* Both ways, but for a program's pages that it can't write itself */
+bool wire(IOMemoryDescriptor *d) noexcept { return kpi_IOGeneralMemoryDescriptor_prepare(d, kpi_IOMemoryDescriptor_getDirection(d)) == kIOReturnSuccess; }
+void unwire(IOMemoryDescriptor *d) noexcept { (void)kpi_IOGeneralMemoryDescriptor_complete(d, kpi_IOMemoryDescriptor_getDirection(d)); }
 
 struct Fence;
 using Ready = void (*)(void *, void *, IOSurface *, int);
@@ -103,6 +104,15 @@ IOMemoryDescriptor *new_pages(task_t task, IOOptionBits cache, uint64_t *page, u
     return nullptr;
 }
 
+/* A program's own pages, wired. Null: they are not there, or it may not do that with them */
+IOMemoryDescriptor *pages_of(task_t task, uint64_t address, uint64_t bytes, IODirection direction) noexcept {
+    IOMemoryDescriptor *d = reinterpret_cast<IOMemoryDescriptor *(*)(uint64_t, uint64_t, IOOptionBits, task_t)>(G57_RANGE_OF_TASK)(address, bytes, IOOptionBits(direction), task);
+    /* prepare() and the rest are called for this class directly */
+    if (d && kpi_OSMetaClassBase_metaCast(reinterpret_cast<const OSObject *>(d), "IOGeneralMemoryDescriptor") && wire(d)) return d;
+    let_go(d);
+    return nullptr;
+}
+
 /* ---- Objects ---- */
 
 /* each_page() looks at it without the lock. So the pages are in the list before this says that they are there */
@@ -118,14 +128,16 @@ uint64_t accepted(KernelConnection &c) noexcept {
 }
 void retire(KernelConnection &c, Range &r) noexcept {
     count(g_driver->retiring, 1);
+    count(c.leaving, 1);
     c.space.retire(r, accepted(c));
     g_driver->os.wake_finisher();
 }
-/* One more address is free */
+/* One more address is free, and what the object was charged if nobody else has it */
 void has_left(KernelConnection &c) noexcept {
     auto &os = g_driver->os;
     os.lock(c.lock);
     ++c.left;
+    count(c.leaving, -1);
     os.unlock(c.lock);
     os.wake(&c.left);
 }
@@ -139,14 +151,14 @@ Error wait_for_leaving(KernelConnection &c, uint64_t end) noexcept {
     }
 }
 /* An address that was freed can be had again once the GPU has forgotten it. This waits for the flush, and not for jobs */
-Error reserve(KernelConnection &c, Range &r, uint64_t first, uint64_t bytes, bool heap) noexcept {
+Error reserve(KernelConnection &c, Range &r, uint64_t first, uint64_t bytes, bool heap, bool behind = false) noexcept {
     auto &os = g_driver->os;
     const uint64_t end = os.now() + kFlushTime;
     for (;;) {
         os.lock(c.lock);
         const uint32_t left = c.left;
         os.unlock(c.lock);
-        Error e = c.space.reserve(r, first, bytes, heap);
+        Error e = c.space.reserve(r, first, bytes, heap, behind);
         if (e != Error::Busy) return e;
         os.lock(c.lock);
         e = c.left != left ? Error::Ok : wait_for_leaving(c, end);
@@ -156,7 +168,8 @@ Error reserve(KernelConnection &c, Range &r, uint64_t first, uint64_t bytes, boo
 }
 /* Gives back a range whose object never got a handle. True: nobody has the object any more, and the caller destroys it */
 bool cancel(KernelConnection &c, Range &r) noexcept {
-    if (c.space.cancel(r)) return true;
+    count(c.leaving, 1); /* first: the finisher may be faster than we are */
+    if (c.space.cancel(r)) return count(c.leaving, -1), true;
     count(g_driver->retiring, 1);
     g_driver->os.wake_finisher();
     return false;
@@ -189,12 +202,33 @@ Error charge(KernelConnection &c, uint64_t &charged, uint64_t bytes) noexcept {
     if (e == Error::Ok) charged += bytes;
     return e;
 }
+/* What a program has freed is charged to it until the GPU has forgotten it. So this waits for that before it says that there is no more, but not for jobs */
+Error charge_or_wait(KernelConnection &c, uint64_t &charged, uint64_t bytes) noexcept {
+    auto &os = g_driver->os;
+    const uint64_t end = os.now() + kFlushTime;
+    for (;;) {
+        os.lock(c.lock);
+        const uint32_t left = c.left;
+        const bool more = __atomic_load_n(&c.leaving, __ATOMIC_RELAXED) != 0u;
+        os.unlock(c.lock);
+        const Error e = charge(c, charged, bytes);
+        if (e != Error::NoResources || !more) return e;
+        os.lock(c.lock);
+        const Error w = c.left != left ? Error::Ok : wait_for_leaving(c, end);
+        os.unlock(c.lock);
+        if (w != Error::Ok) return w == Error::Busy ? e : w;
+    }
+}
 Access access_of(const Memory &m) noexcept {
     return m.type == G57_CODE ? Access::Execute : m.gpu_writes ? Access::Write : Access::Read;
 }
+/* With the page of zeros behind it. The GPU runs vertices that a draw doesn't have, next to those that it has, and they read behind the end of a buffer */
+Error enter_all(KernelConnection &c, KernelMemory &m) noexcept {
+    return c.space.enter(m.memory.range, 0u, m.page, m.pages, access_of(m.memory), m.memory.range.behind ? &g_driver->zeros.pa : nullptr);
+}
 /* The last step for every kind. After an error the object is gone, and after success it may be, too, as the program can free it at once */
 Error enter_and_name(KernelConnection &c, KernelMemory &m, uint32_t &handle) noexcept {
-    Error e = c.space.enter(m.memory.range, 0u, m.page, m.pages, access_of(m.memory));
+    Error e = enter_all(c, m);
     if (e == Error::Ok) e = add_handle(g_driver->os, c.space.lock, c.handles, m.memory.object, handle);
     if (e != Error::Ok) drop(c, m);
     return e;
@@ -289,8 +323,8 @@ Error make_memory(KernelConnection &c, const g57_memory &in, g57_memory_made &ou
     if (!m) return Error::NoMemory;
     m->memory.type = uint8_t(in.kind), m->memory.cpu = uint8_t(in.cpu);
     m->memory.gpu_writes = in.kind == G57_DATA;
-    Error e = charge(c, m->charged, in.bytes + kObjectCost);
-    if (e == Error::Ok) e = reserve(c, m->memory.range, in.address, in.bytes, false);
+    Error e = charge_or_wait(c, m->charged, in.bytes + kObjectCost);
+    if (e == Error::Ok) e = reserve(c, m->memory.range, in.address, in.bytes, false, m->memory.type == G57_DATA);
     if (e != Error::Ok) return destroy_memory(*m), e;
 
     const auto task = reinterpret_cast<task_t>(c.connection.task);
@@ -325,14 +359,39 @@ Error make_surface_memory(KernelConnection &c, const g57_surface_memory &in, g57
     m->memory.type = G57_DATA, m->memory.cpu = G57_CACHED;
     m->memory.gpu_writes = in.writes;
     m->memory.surface = surface_for(of, in.surface);
-    e = m->memory.surface ? charge(c, m->charged, bytes + kObjectCost) : Error::NoMemory;
-    if (e == Error::Ok) e = reserve(c, m->memory.range, in.address, bytes, false);
+    e = m->memory.surface ? charge_or_wait(c, m->charged, bytes + kObjectCost) : Error::NoMemory;
+    if (e == Error::Ok) e = reserve(c, m->memory.range, in.address, bytes, false, true);
     if (e != Error::Ok) return destroy_memory(*m), e;
     m->wired = wire(pages);
     if (!m->wired) return drop(c, *m), Error::NoMemory;
     if (!list_pages(pages, m->page, m->pages)) return drop(c, *m), Error::NotAllowed;
     empty_pages(m->page, m->pages);
     g57_memory_made made{0u, bytes, 0u, 0u};
+    e = enter_and_name(c, *m, made.handle);
+    if (e == Error::Ok) out = made;
+    return e;
+}
+
+/* The pages stay where they are, and stay the program's: they are charged like a surface's. Where the program can write they are wired for writing even if the
+ * GPU only reads. Else a page that the program hasn't touched yet, or shares until it writes, would be replaced by another one below the GPU */
+Error make_import(KernelConnection &c, const g57_import &in, g57_memory_made &out) noexcept {
+    if (const Error e = check_import(in, g_driver->info.largest_memory); e != Error::Ok) return e;
+    KernelMemory *const m = new_object(c, in.bytes);
+    if (!m) return Error::NoMemory;
+    m->memory.type = G57_DATA, m->memory.cpu = G57_CACHED;
+    m->memory.gpu_writes = in.writes;
+    m->memory.imported = true;
+    Error e = charge_or_wait(c, m->charged, in.bytes + kObjectCost);
+    if (e == Error::Ok) e = reserve(c, m->memory.range, in.address, in.bytes, false, m->memory.type == G57_DATA);
+    if (e != Error::Ok) return destroy_memory(*m), e;
+
+    const auto task = reinterpret_cast<task_t>(c.connection.task);
+    m->descriptor = pages_of(task, in.cpu, in.bytes, kIODirectionInOut);
+    if (!m->descriptor && !in.writes) m->descriptor = pages_of(task, in.cpu, in.bytes, kIODirectionOut);
+    m->wired = m->descriptor != nullptr;
+    if (!m->wired || !list_pages(m->descriptor, m->page, m->pages)) return drop(c, *m), Error::NotAllowed;
+    empty_pages(m->page, m->pages);
+    g57_memory_made made{in.cpu, in.bytes, 0u, 0u};
     e = enter_and_name(c, *m, made.handle);
     if (e == Error::Ok) out = made;
     return e;
@@ -349,7 +408,7 @@ Error make_heap(KernelConnection &c, const g57_heap &in, uint32_t &handle) noexc
     h->connection = &c;
     (void)__atomic_fetch_add(&c.references, 1u, __ATOMIC_RELAXED);
     count(g_driver->objects, 1);
-    Error e = charge(c, h->charged, kObjectCost);
+    Error e = charge_or_wait(c, h->charged, kObjectCost);
     if (e == Error::Ok) e = reserve(c, h->heap.range, in.address, in.bytes, true);
     if (e != Error::Ok) return destroy_heap(*h), e;
     e = add_handle(os, c.space.lock, c.handles, h->heap.object, handle);
@@ -444,7 +503,7 @@ static uint32_t state_of(IOOptionBits s) noexcept { return s == kEmpty ? G57_PUR
 static Error come_back(KernelMemory &m, uint32_t &before) noexcept {
     KernelConnection &c = *m.connection;
     Range &r = m.memory.range;
-    Error e = reserve(c, r, r.first, r.bytes, false);
+    Error e = reserve(c, r, r.first, r.size(), false, r.behind != 0u);
     if (e != Error::Ok) return e;
     IOOptionBits old = kVolatile, now = 0u;
     if (set_purgeable(m.descriptor, kNonvolatile, old)) return (void)c.space.cancel(r), Error::NoMemory;
@@ -453,7 +512,7 @@ static Error come_back(KernelMemory &m, uint32_t &before) noexcept {
     e = m.wired && list_pages(m.descriptor, m.page, m.pages) ? Error::Ok : Error::NoMemory;
     if (e == Error::Ok) {
         empty_pages(m.page, m.pages);
-        e = c.space.enter(r, 0u, m.page, m.pages, access_of(m.memory));
+        e = enter_all(c, m);
     }
     if (e == Error::Ok) return e;
     if (m.wired) unwire(m.descriptor);
@@ -485,6 +544,7 @@ static Error change(KernelMemory &m, uint32_t wanted, uint32_t &before) noexcept
             os.lock(c.lock);
             if (kept) {
                 m.stage = Stage::Here;
+                count(c.leaving, -1);
                 os.unlock(c.lock);
                 count(g_driver->retiring, -1);
                 return Error::Ok;
@@ -511,7 +571,7 @@ static Error change(KernelMemory &m, uint32_t wanted, uint32_t &before) noexcept
 
 Error purge(KernelMemory &m, uint32_t wanted, uint32_t &before) noexcept {
     if (const Error e = check_purge(m.memory, wanted); e != Error::Ok) return e;
-    if (m.memory.surface) return before = G57_PURGE_KEEP, Error::Ok;
+    if (m.memory.surface || m.memory.imported) return before = G57_PURGE_KEEP, Error::Ok;
     auto &os = g_driver->os;
     os.lock(m.connection->lock);
     const Error may = m.freed ? Error::NoHandle : m.purging ? Error::Busy : Error::Ok;
@@ -575,8 +635,8 @@ bool KernelOs::heap_piece(Heap &heap, uint32_t n, uint64_t (&pages)[128]) noexce
  * a page that is somebody else's already does no harm, as nothing gets lost by it */
 template <class Each> static void each_page(Memory &memory, uint64_t offset, uint64_t bytes, Each each) noexcept {
     const auto &m = reinterpret_cast<const KernelMemory &>(memory);
-    if (stage_of(m) == Stage::Away || offset >= memory.range.bytes) return;
-    if (bytes > memory.range.bytes - offset) bytes = memory.range.bytes - offset;
+    if (stage_of(m) == Stage::Away || offset >= memory.range.size()) return;
+    if (bytes > memory.range.size() - offset) bytes = memory.range.size() - offset;
     for (uint64_t at = offset & ~(kLine - 1u), end = offset + bytes; at < end;) {
         const uint64_t in = at % G57_PAGE, n = G57_PAGE - in < end - at ? G57_PAGE - in : end - at;
         each(__atomic_load_n(&m.page[at / G57_PAGE], __ATOMIC_RELAXED) + in, n);
@@ -592,7 +652,8 @@ void KernelOs::forget(Memory &m, uint64_t offset, uint64_t bytes) noexcept {
 }
 
 /* As Apple's GPU drivers do it: a fence for a surface that is written, which also counts as use. The form with a function to call never waits. Our own
- * jobs are in order without it */
+ * jobs are in order without it. The fence leaves the surface's seed as it is, by which other programs see that there is something new. So that is moved
+ * before the fence ends, with IOSurface's call for devices that have written. It takes the surface's lock, but only for a moment */
 void KernelOs::surface_begins(SurfaceUse &u) noexcept {
     IOSurface *const of = reinterpret_cast<KernelSurface *>(u.surface)->of;
     u.fence = nullptr;
@@ -604,6 +665,7 @@ void KernelOs::surface_begins(SurfaceUse &u) noexcept {
 }
 void KernelOs::surface_ends(SurfaceUse &u, bool good) noexcept {
     if (!(u.access & G57_WRITES)) return reinterpret_cast<void (*)(IOSurface *)>(G57_SURFACE_UNUSE)(reinterpret_cast<KernelSurface *>(u.surface)->of);
+    (void)reinterpret_cast<IOReturn (*)(IOSurface *, uint32_t)>(G57_SURFACE_WRITTEN)(reinterpret_cast<KernelSurface *>(u.surface)->of, 0u /* not only read */);
     auto *fence = static_cast<Fence *>(u.fence);
     if (fence) (void)reinterpret_cast<IOReturn (*)(Fence *, int)>(G57_END_FENCE)(fence, good ? kIOReturnSuccess : kIOReturnError);
     let_go(fence);

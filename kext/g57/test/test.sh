@@ -4,9 +4,9 @@
 #   NAME_test.cpp   with AddressSanitizer and UndefinedBehaviorSanitizer. With THREADS in it, also as -DTHREADS with ThreadSanitizer
 #   NAME_fuzz.cpp   with libFuzzer for 60 s, beginning with what is in fuzz_NAME/ beside it
 #   --plants        and then plants.py, which takes longer than the rest
-# At most 5 minutes without the plants. Output is in build/g57/test.
+# At most 5 minutes without the plants. Output is in build/g57, or in OUT.
 set -uo pipefail
-HERE=$(cd "$(dirname "$0")" && pwd); OUT=$HERE/../../../build/g57/test; mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd); OUT=${OUT:-$HERE/../../../build/g57}; mkdir -p "$OUT"; export OUT=$(cd "$OUT" && pwd); PLANTS_OUT=$OUT; OUT=$OUT/test; mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 JOBS=3; PLANTS=; NAMES=()
 while [ $# -gt 0 ]; do case $1 in -j) JOBS=$2; shift;; --plants) PLANTS=1;; *) NAMES+=("$1");; esac; shift; done
 FLAGS=(-std=c++20 -O1 -g -Wall -Wextra -Werror)
@@ -41,5 +41,5 @@ for w in "${WORK[@]}"; do
 done
 while [ "$(jobs -p | wc -l)" -gt 0 ]; do wait -n || BAD=1; jobs > /dev/null; done
 echo "$((SECONDS - START)) s in all"; [ $((SECONDS - START)) -le 300 ] || { echo "FAIL more than 5 minutes"; BAD=1; }
-if [ -n "$PLANTS" ]; then python3 "$HERE/plants.py" -j "$JOBS" || BAD=1; fi
+if [ -n "$PLANTS" ]; then OUT=$PLANTS_OUT python3 "$HERE/plants.py" -j "$JOBS" || BAD=1; fi
 [ $BAD = 0 ] && { [ $SKIPPED = 0 ] && echo "all ok" || echo "ok, but $SKIPPED skipped"; } || echo "NOT ok"; exit $BAD

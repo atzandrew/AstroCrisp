@@ -239,7 +239,7 @@ out_ = false;
 == Entries entered without the claim bit
 file: g57_space.hpp
 <<<<
-tables_.claim(va, count);
+tables_.claim(va, all);
 
 ====
 tables_.claim(va, 1u);
@@ -445,4 +445,28 @@ says: data race
         Range *const r = behind(address);
         const bool found = r && r->first <= address && r->heap && (r->state & kState) != Leaving;
         if (found) heap = r, piece = uint32_t((address - r->first) / kPiece), there = tables_.full(address);
+>>>>
+
+== The page behind can be written
+file: g57_space.hpp
+<<<<
+behind, 1u, Access::Read);
+====
+behind, 1u, access);
+>>>>
+
+== No tables for the page behind
+file: g57_space.hpp
+<<<<
+if (!tables_.missing(r.first + offset, all, need)) e
+====
+if (!tables_.missing(r.first + offset, count, need)) e
+>>>>
+
+== The page behind is free for others
+file: g57_space.hpp
+<<<<
+if (page_behind) bytes += G57_PAGE;
+====
+if (page_behind && bytes == 1u) bytes += G57_PAGE;
 >>>>

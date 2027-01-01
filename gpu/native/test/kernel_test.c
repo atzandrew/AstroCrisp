@@ -10,13 +10,17 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "g57_client.h"
 #ifdef __APPLE__
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
+#else
+#include "fake_g57.h"
 #endif
 
 extern char **environ;
@@ -64,10 +68,10 @@ static struct piece piece_at(io_connect_t c, uint64_t at, uint64_t bytes, uint32
     NEED(g57_memory_create(c, at, bytes, kind, cpu, &made));
     return (struct piece){at, made.bytes, (uint8_t *)(uintptr_t)made.cpu, made.handle};
 }
-/* Somewhere new, with a page behind it where nothing is */
+/* Somewhere new, with a page behind its own (G57_DATA) where nothing is */
 static uint64_t fresh(uint64_t bytes) {
     static _Atomic uint64_t next = 1ull << 32;
-    return next += (bytes + 2 * PAGE - 1) & ~(uint64_t)(PAGE - 1), next - ((bytes + 2 * PAGE - 1) & ~(uint64_t)(PAGE - 1));
+    return next += (bytes + 3 * PAGE - 1) & ~(uint64_t)(PAGE - 1), next - ((bytes + 3 * PAGE - 1) & ~(uint64_t)(PAGE - 1));
 }
 static struct piece piece(uint64_t bytes, uint32_t kind, uint32_t cpu) {
     bytes = (bytes + PAGE - 1) & ~(uint64_t)(PAGE - 1);
@@ -139,6 +143,12 @@ static uint64_t jobs_for(unsigned ms) {
     return n > 2000000 ? 2000000 : (uint64_t)n + 1;
 }
 
+/* A queue that is freed counts until its submissions are done */
+static IOReturn queue_later(uint32_t *handle, const volatile struct g57_queue_page **to) {
+    IOReturn r;
+    for (const uint64_t began = now_us(); (r = g57_queue_create(gpu, G57_NORMAL, handle, to)) == G57_NO_RESOURCES && now_us() - began < 5000000;) usleep(100);
+    return r;
+}
 /* Only for root */
 static bool counters(struct g57_counters *to) {
     static io_connect_t c;
@@ -218,7 +228,8 @@ static void t_memory(void) {
     same("the same place again", g57_memory_create(gpu, there.gpu, there.bytes, 0, 1, &made), kIOReturnBadArgument);
     same("over its beginning", g57_memory_create(gpu, there.gpu - PAGE, 2 * PAGE, 0, 1, &made), kIOReturnBadArgument);
     same("over its last page", g57_memory_create(gpu, there.gpu + 3 * PAGE, PAGE, 0, 1, &made), kIOReturnBadArgument);
-    (void)piece_at(gpu, G57_LOWEST, PAGE, 0, 1), (void)piece_at(gpu, G57_HIGHEST - PAGE, PAGE, 0, 1);
+    (void)piece_at(gpu, G57_LOWEST, PAGE, 0, 1), (void)piece_at(gpu, G57_HIGHEST - PAGE, PAGE, G57_TABLES, 1);
+    same("data in the last page, without room for the page behind", g57_memory_create(gpu, G57_HIGHEST - 3 * PAGE, 3 * PAGE, 0, 1, &made), kIOReturnBadArgument);
     check(true, "the first and the last page can be had");
 
     /* Freeing doesn't wait, so a place is only free a moment later, and "busy" until then */
@@ -240,9 +251,9 @@ static void t_memory(void) {
 
 /* Every call with what it doesn't want */
 static void t_calls(void) {
-    static const uint32_t IN[G57_CALLS] = {[G57_MEMORY_PURGE] = 2, [G57_QUEUE_CREATE] = 1, [G57_SIGNAL] = 2, [G57_FREE] = 1};
+    static const uint32_t IN[G57_CALLS] = {[G57_MEMORY_PURGE] = 2, [G57_QUEUE_CREATE] = 1, [G57_SIGNAL] = 2, [G57_FREE] = 1, [G57_TIMELINE_EVENT] = 1};
     static const size_t BYTES[G57_CALLS] = {[G57_MEMORY_CREATE] = sizeof(struct g57_memory), [G57_MEMORY_SURFACE] = sizeof(struct g57_surface_memory), [G57_HEAP_CREATE] = sizeof(struct g57_heap),
-                                            [G57_WAIT] = sizeof(struct g57_wait)};
+                                            [G57_WAIT] = sizeof(struct g57_wait), [G57_MEMORY_IMPORT] = sizeof(struct g57_import)};
     static uint8_t junk[1 << 17];
     start();
     unsigned taken = 0, tried = 0;
@@ -276,9 +287,11 @@ static void t_calls(void) {
     same("wait for memory", g57_wait_for(gpu, p, 2, false, 0), kIOReturnNotFound);
     same("wait for nothing", g57_wait_for(gpu, p, 0, true, 0), kIOReturnBadArgument);
     for (int i = 0; i < 3; i++) {
-        struct g57_wait w = {.points = i == 0 ? G57_WAIT_POINTS + 1 : 1, .all = i == 1 ? 2 : 1, .point = {{.timeline = timeline, .zero = i == 2}}};
-        same((const char *[]){"wait for 65", "wait for more than all", "wait with a word that is not 0"}[i], IOConnectCallMethod(gpu, G57_WAIT, NULL, 0, &w, sizeof(w), NULL, NULL, NULL, NULL), kIOReturnBadArgument);
+        struct g57_wait w = {.points = i == 0 ? G57_WAIT_POINTS + 1 : 1, .all = i == 1 ? 2 : 1, .point = {{.timeline = timeline, .kind = i == 2 ? 2 : 0}}};
+        same((const char *[]){"wait for 65", "wait for more than all", "wait for a point of a third kind"}[i], IOConnectCallMethod(gpu, G57_WAIT, NULL, 0, &w, sizeof(w), NULL, NULL, NULL, NULL), kIOReturnBadArgument);
     }
+
+    same("wait until a timeline is admitted", g57_wait_for(gpu, &(struct g57_point){timeline, G57_ADMITTED, 0}, 1, true, 0), kIOReturnNotFound);
 
     /* Submissions. Each starts from a good one with two items */
     const uint64_t chain_ = one(&combined, 0, combined.gpu + 4096, 1);
@@ -290,10 +303,11 @@ static void t_calls(void) {
         const IOReturn r_ = g57_submit_request(gpu, q, &number);                                                                                   \
         accepted += !r_, same(what, r_, want);                                                                                                     \
     } while (0)
-    BROKEN("another version", kIOReturnBadArgument, q->head.version = 2);
+    BROKEN("another version", kIOReturnBadArgument, q->head.version = 1);
+    BROKEN("a later version", kIOReturnBadArgument, q->head.version = 3);
     BROKEN("no queue", kIOReturnNotFound, q->head.queue = 0);
     BROKEN("memory as the queue", kIOReturnNotFound, q->head.queue = data.handle);
-    BROKEN("the head's zero", kIOReturnBadArgument, q->head.zero = 1);
+    BROKEN("a flag of the submission that nobody knows", kIOReturnBadArgument, q->head.flags = 2);
     BROKEN("an item of kind 0", kIOReturnBadArgument, q->item[1].kind = 0);
     BROKEN("an item of kind 3", kIOReturnBadArgument, q->item[1].kind = 3);
     BROKEN("an unknown flag", kIOReturnBadArgument, q->item[1].flags = 2);
@@ -310,8 +324,10 @@ static void t_calls(void) {
     BROKEN("a pass with draws and no heap", kIOReturnBadArgument, q->item[1].first = chain_);
     BROKEN("a pass with a heap and no draws", kIOReturnBadArgument, q->item[1].heap = heap);
     BROKEN("memory as the heap", kIOReturnNotFound, q->item[1].first = chain_, q->item[1].heap = data.handle);
-    BROKEN("a point's zero", kIOReturnBadArgument, waits(q, timeline, 0), q->wait[0].zero = 1);
-    BROKEN("waiting for a queue", kIOReturnNotFound, waits(q, queue, 0));
+    BROKEN("waiting until something is admitted", kIOReturnBadArgument, waits(q, timeline, 0), q->wait[0].kind = G57_ADMITTED);
+    BROKEN("signalling it", kIOReturnBadArgument, signals(q, timeline, 0), q->signal[0].kind = G57_ADMITTED);
+    BROKEN("waiting for its own queue", kIOReturnBadArgument, waits(q, queue, 0));
+    BROKEN("signal to a queue", kIOReturnNotFound, signals(q, queue, 1));
     BROKEN("signal to memory", kIOReturnNotFound, signals(q, data.handle, 1));
     BROKEN("a range without access", kIOReturnBadArgument, range(q, &data, 0, 0, 64));
     BROKEN("a range with more access", kIOReturnBadArgument, range(q, &data, 4, 0, 64));
@@ -344,7 +360,7 @@ static void t_calls(void) {
     for (unsigned n = 0; n < TIMES; n++) {
         if (n % 50 == 0) {
             if (other) NEED(g57_free(gpu, other));
-            NEED(g57_queue_create(gpu, G57_NORMAL, &other, &other_page));
+            NEED(queue_later(&other, &other_page));
         }
         q = request(other);
         item(q, compute(chain_)), item(q, pass_of(chain_, chain_, heap))->after = 1, waits(q, timeline, 0), signals(q, timeline, 1), range(q, &data, G57_READS, 128, 256);
@@ -374,7 +390,10 @@ static void t_rights(void) {
         same("but that connection makes no queue", g57_queue_create(c, G57_NORMAL, &handle, &p), kIOReturnNotPrivileged);
         same("and no timeline", g57_timeline_create(c, &handle, &value), kIOReturnNotPrivileged), (void)IOServiceClose(c);
     }
-    check(g57_open(3, &c) != 0, "a connection of a fourth type is refused"), check(g57_open(~0u, &c) != 0, "and of the last one");
+    unsigned given = 0;
+    for (uint32_t type = 0; type < 64; type++) given += !g57_open(type, &c);
+    for (int i = 0; i < 4; i++) given += !g57_open((const uint32_t[]){G57_DRAW - 1, G57_MEASURE + 1, 0x80000000, ~0u}[i], &c);
+    check(!given, "the connections that macOS's own libraries try, and other types: %u of 68 were given", given);
     same("counters on a connection for drawing", g57_counters_of(gpu, &n), kIOReturnNotPrivileged);
     same("the highest priority for everybody", g57_queue_create(gpu, G57_HIGHEST_PRIORITY, &handle, &p), kIOReturnNotPrivileged);
     same("a fourth priority", g57_queue_create(gpu, 3, &handle, &p), kIOReturnBadArgument);
@@ -404,9 +423,7 @@ static void t_limits(void) {
     while (n < 16 && !(r = g57_open(G57_DRAW, &c[n]))) n++;
     check(n == 7 && r == G57_NO_RESOURCES, "%u more connections, then %#x", n, (unsigned)r);
     while (n) NEED(IOServiceClose(c[--n]));
-    const uint64_t began = now_us();
-    while ((r = g57_open(G57_DRAW, &c[0])) == G57_NO_RESOURCES && now_us() - began < 1000000) usleep(100);
-    same("and again after they are closed", r, 0);
+    same("and again after they are closed", g57_open(G57_DRAW, &c[0]), 0);
     NEED(IOServiceClose(c[0]));
 
     static uint32_t handle[4096];
@@ -426,17 +443,17 @@ static void t_limits(void) {
 
     /* Submissions that wait for a value that comes later */
     uint64_t number, all = 0;
-    for (unsigned i = 0; i < 5; i++) {
+    for (unsigned i = 0; i <= k; i++) { /* the last one is the queue that was there before */
         unsigned one_ = 0;
-        struct g57_request *q = request(queues[i]);
+        struct g57_request *q = request(i < k ? queues[i] : queue);
         waits(q, handle[0], 1000);
         while (one_ < 300 && !(r = g57_submit_request(gpu, q, &number))) one_++;
         all += one_;
         if (!i) check(one_ == G57_UNFINISHED && r == G57_NO_RESOURCES, "%u unfinished submissions in a queue, then %#x", one_, (unsigned)r);
     }
-    check(all == 256 && r == G57_NO_RESOURCES, "%llu in a program, then %#x", (unsigned long long)all, (unsigned)r);
+    check(all == G57_UNFINISHED_ALL && r == G57_NO_RESOURCES, "%llu in a program, then %#x", (unsigned long long)all, (unsigned)r);
     NEED(g57_signal(gpu, handle[0], 1000));
-    for (unsigned i = 0; i < 4; i++) NEED(wait_queue(queues[i], G57_UNFINISHED, 2000));
+    for (unsigned i = 0; i <= k; i++) NEED(wait_queue(i < k ? queues[i] : queue, G57_UNFINISHED, 2000));
     check(works(), "then they end, and the next one is taken");
     while (k) NEED(g57_free(gpu, queues[--k]));
 
@@ -444,14 +461,13 @@ static void t_limits(void) {
     same("a piece larger than the largest", g57_memory_create(gpu, 1ull << 45, info.largest_memory + PAGE, 0, G57_NO_CPU, &made), G57_NO_RESOURCES);
     enum { EACH = 64 << 20 };
     uint32_t pieces[1024];
-    for (n = 0; n < 1024 && !(r = g57_memory_create(gpu, (1ull << 45) + n * (uint64_t)EACH, EACH, 0, G57_NO_CPU, &made)); n++) pieces[n] = made.handle;
+    for (n = 0; n < 1024 && !(r = g57_memory_create(gpu, (1ull << 45) + n * ((uint64_t)EACH + PAGE), EACH, 0, G57_NO_CPU, &made)); n++) pieces[n] = made.handle;
     check(r == G57_NO_RESOURCES && n * (uint64_t)EACH <= info.memory_limit && (n + 2) * (uint64_t)EACH > info.memory_limit, "%u MB of memory, then %#x; the limit is %llu MB", n * (EACH >> 20), (unsigned)r,
           (unsigned long long)info.memory_limit >> 20);
     check(works(), "jobs work with all memory taken");
     while (n) NEED(g57_free(gpu, pieces[--n]));
-    const uint64_t freed = now_us();
-    while ((r = g57_memory_create(gpu, 1ull << 46, EACH, 0, G57_NO_CPU, &made)) == G57_NO_RESOURCES && now_us() - freed < 2000000) usleep(100);
-    same("memory again after it is freed", r, 0);
+    const uint64_t freed = now_us(); /* the GPU still has to forget it: the driver waits for that, and not the program */
+    same("memory again as soon as it is freed", g57_memory_create(gpu, 1ull << 46, EACH, 0, G57_NO_CPU, &made), 0);
     say("info", "after %llu us", (unsigned long long)(now_us() - freed));
 }
 
@@ -463,7 +479,9 @@ static void t_purge(void) {
 #define PURGE(state, was, text) do { NEED(g57_memory_purge(gpu, p.handle, state, &before)); check(before == (was), "%s: was %u", text, before); } while (0)
     PURGE(G57_PURGE_ASK, G57_PURGE_KEEP, "new memory is kept");
     PURGE(G57_PURGE_VOLATILE, G57_PURGE_KEEP, "volatile");
-    const struct g57_record r = run_item(compute(one(&jobs, 0, p.gpu, 77)));
+    struct g57_request *q = request(queue);
+    item(q, compute(one(&jobs, 0, p.gpu, 77))), range(q, &p, G57_WRITES, 0, 64);
+    const struct g57_record r = run(q);
     check(r.result == G57_PAGE_FAULT || !r.result, "the GPU can't reach it then, or not for long: %s", g57_result_name(r.result));
     NEED(g57_memory_purge(gpu, p.handle, G57_PURGE_KEEP, &before));
     bool right = true;
@@ -471,8 +489,7 @@ static void t_purge(void) {
     check((before == G57_PURGE_VOLATILE || before == G57_PURGE_EMPTY) && right, "kept again: was %u, and the content is %s", before, before == G57_PURGE_EMPTY ? "gone, as it says" : "still there");
     PURGE(G57_PURGE_EMPTY, G57_PURGE_KEEP, "emptied");
     PURGE(G57_PURGE_KEEP, G57_PURGE_EMPTY, "kept again");
-    struct g57_request *q = request(queue);
-    item(q, compute(one(&jobs, 0, p.gpu + 8, 78))), range(q, &p, G57_WRITES, 0, 64);
+    q = request(queue), item(q, compute(one(&jobs, 0, p.gpu + 8, 78))), range(q, &p, G57_WRITES, 0, 64);
     check(!run(q).result && *cell(&p, 1) == 78, "the GPU writes into it again");
 }
 
@@ -516,15 +533,55 @@ static void t_race(void) {
     check(works(), "a good job still works");
 }
 
+/* Opens, leaves work behind and closes, all the time. A program has no more than 8 at once, and closed ones must not get in its way */
+static void *opens(void *arg) {
+    unsigned *const n = arg;
+    for (unsigned i = 0; i < 500 * rounds; i++) {
+        io_connect_t c;
+        uint32_t q_;
+        const volatile struct g57_queue_page *page_;
+        struct g57_memory_made made;
+        if (g57_open(G57_DRAW, &c)) continue;
+        bool good = !g57_queue_create(c, G57_NORMAL, &q_, &page_) && !g57_memory_create(c, 1ull << 33, 16 * PAGE, G57_DATA, G57_WRITE_COMBINED, &made);
+        const struct piece p = {1ull << 33, 16 * PAGE, (uint8_t *)(uintptr_t)made.cpu, made.handle};
+        if (good) {
+            struct { struct g57_submit head; struct g57_item item; } s = {{.version = G57_VERSION, .queue = q_, .items = 1}, compute(chain(&p, 0, 2000, p.gpu + 15 * PAGE, 0, i))};
+            uint64_t number;
+            for (int k = 0; k < 4; k++) good &= !g57_submit_bytes(c, &s, sizeof(s), &number);
+        }
+        *n += good && !IOServiceClose(c);
+    }
+    return NULL;
+}
+static void t_opens(void) {
+    struct g57_counters before = {0};
+    unsigned right[2] = {0};
+    pthread_t t[2];
+    const bool root = counters(&before);
+    const uint64_t began = now_us();
+    opens(&right[0]), opens(&right[0]);
+    check(right[0] == 1000 * rounds, "%u of %u times a connection opens while closed ones still work, %.0f us each", right[0], 1000 * rounds, (double)(now_us() - began) / (1000 * rounds));
+    right[0] = 0;
+    for (int i = 0; i < 2; i++) pthread_create(&t[i], NULL, opens, &right[i]);
+    for (int i = 0; i < 2; i++) pthread_join(t[i], NULL);
+    check(right[0] + right[1] == 1000 * rounds, "%u of %u by two threads at once", right[0] + right[1], 1000 * rounds);
+    io_connect_t c[9];
+    unsigned n = 0;
+    const uint64_t at = now_us();
+    while (n < 9 && !g57_open(G57_DRAW, &c[n])) n++;
+    check(n == 8 && now_us() - at < 1000000, "but only %u that are open, and the next is refused at once", n);
+    while (n) NEED(IOServiceClose(c[--n]));
+    if (root) nothing_left(&before, "that");
+    start(), check(works(), "a good job still works");
+}
+
 static void t_connections(void) {
     struct g57_counters before = {0};
     const bool root = counters(&before);
     const unsigned TIMES = 10000 * rounds;
     const uint64_t began = now_us();
     for (unsigned n = 0; n < TIMES; n++) {
-        IOReturn r;
-        while ((r = g57_open(G57_DRAW, &gpu)) == G57_NO_RESOURCES && now_us() - began < 300000000) usleep(20); /* the last ones are still leaving */
-        NEED(r);
+        NEED(g57_open(G57_DRAW, &gpu));
         if (n % 4 == 0) { /* some leave everything behind */
             uint32_t handle;
             const volatile uint64_t *value;
@@ -578,8 +635,8 @@ static void t_jobs(void) {
         check(right == TIMES, "%u of %u jobs and passes right, %s memory, %.0f us each", right, TIMES, CPU[cpu], (double)(now_us() - began) / TIMES);
         check(order == TIMES && page->finished == number[FLIGHT - 1], "their times make sense (%u), and the queue says that %llu have ended", order, (unsigned long long)page->finished);
     }
-    static const struct { const char *what; uint64_t at; } PLACE[] = {{"at the lowest address", G57_LOWEST}, {"below 4 GB", (1ull << 32) - PAGE}, {"at 4 GB", 1ull << 32}, {"at 2^39", 1ull << 39},
-                                                                      {"above 2^40", (1ull << 40) + (1ull << 33)}, {"in the last page", G57_HIGHEST - PAGE}};
+    static const struct { const char *what; uint64_t at; } PLACE[] = {{"at the lowest address", G57_LOWEST}, {"below 4 GB", (1ull << 32) - 2 * PAGE}, {"at 4 GB", 1ull << 32}, {"at 2^39", 1ull << 39},
+                                                                      {"above 2^40", (1ull << 40) + (1ull << 33)}, {"in the last page that data can have", G57_HIGHEST - 2 * PAGE}};
     for (unsigned i = 0; i < sizeof(PLACE) / sizeof(*PLACE); i++) {
         if (PLACE[i].at == 1ull << 32) { io_connect_t again; NEED(g57_open(G57_DRAW, &again)), gpu = again, NEED(g57_queue_create(gpu, G57_NORMAL, &queue, &page)); } /* the other has it in use */
         const struct piece p = piece_at(gpu, PLACE[i].at, PAGE, G57_DATA, G57_WRITE_COMBINED);
@@ -759,6 +816,385 @@ static void t_heap(void) {
     NEED(g57_free(gpu, heap));
     for (unsigned i = 0; i < 32; i++) right += !finish(queue, page, number[i]).result && *cell(&p, 3 * PAGE / 8 + i) == i;
     check(right == 32, "%u of 32 passes with one heap, which is freed behind them", right);
+}
+
+/* ---- what Metal needs beside jobs ---- */
+
+/* A page of zeros belongs to each piece of data, for reading. As the start of a chain, zeros are a job of no kind. The GPU also writes into jobs, so that can
+ * end in two ways. But where nothing is, it ends in a third */
+static bool nothing_at(uint64_t address) {
+    struct g57_request *q = request(queue);
+    item(q, compute(address));
+    const struct g57_record r = run(q);
+    return r.result == G57_PAGE_FAULT && (r.status & 0xf8) == 0xc0;
+}
+static void t_behind(void) {
+    struct g57_memory_made made;
+    start();
+    const struct piece jobs = piece(64 * JOB, G57_DATA, G57_WRITE_COMBINED), p[2] = {piece(3 * PAGE, G57_DATA, G57_CACHED), piece(PAGE, G57_DATA, G57_NO_CPU)}, table = piece(PAGE, G57_TABLES, G57_WRITE_COMBINED);
+    for (int i = 0; i < 2; i++) {
+        const uint64_t end = p[i].gpu + p[i].bytes;
+        const bool reads = !nothing_at(end), further = !nothing_at(end + PAGE);
+        struct g57_request *q = request(queue);
+        item(q, compute(one(&jobs, 0, end, 1)));
+        const uint32_t writes = run(q).result;
+        const bool again = !nothing_at(end);
+        check(reads && again && !further && writes == G57_PAGE_FAULT, "%s: behind it zeros can be read (%d, %d), not written (%s), and one page further there is nothing (%d)",
+              (const char *const[]){"memory", "memory without the CPU"}[i], reads, again, g57_result_name(writes), further);
+        check(g57_memory_create(gpu, end, PAGE, G57_DATA, G57_CACHED, &made) != kIOReturnSuccess, "nothing else can have that address");
+    }
+    check(nothing_at(table.gpu + table.bytes), "behind tables there is nothing");
+    struct g57_request *q;
+    for (int i = 0; i < 2; i++) NEED(g57_free(gpu, p[i].handle));
+    q = request(queue), item(q, compute(one(&jobs, 0, jobs.gpu + 4096, 5)));
+    check(run(q).result == G57_OK && *cell(&jobs, 512) == 5, "and the GPU goes on");
+}
+
+static void *own_pages(uint64_t bytes) { /* of this program, at a multiple of G57_PAGE */
+    uint8_t *const at = mmap(NULL, bytes + PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (at == MAP_FAILED) exit(1);
+    return at + (-(uintptr_t)at & (PAGE - 1));
+}
+static void t_import(void) {
+    enum { PAGES = 8 }; /* as many as stale() wants */
+    struct g57_memory_made made;
+    start();
+    const struct piece jobs = piece(PAGE, G57_DATA, G57_WRITE_COMBINED);
+    uint8_t *const mine = own_pages(PAGES * PAGE), *const other = own_pages(2 * PAGE);
+    volatile uint64_t *const o = (volatile uint64_t *)mine;
+    for (uint64_t i = 0; i < PAGES * PAGE / 8; i++) o[i] = i;
+    uint64_t at = fresh(PAGES * PAGE);
+    NEED(g57_memory_import(gpu, at, mine, PAGES * PAGE, true, &made));
+    const struct piece p = {at, made.bytes, mine, made.handle};
+    bool kept = made.cpu == (uintptr_t)mine && made.bytes == PAGES * PAGE;
+    for (uint64_t i = 0; i < PAGES * PAGE / 8; i++) kept &= o[i] == i;
+    check(kept, "the program's pages stay where they are, with what is in them");
+    unsigned wrong = stale(&p, 200 * rounds, true); /* it takes the jobs from there, too */
+    check(!wrong, "the GPU reads and writes them: %u of %u rounds wrong", wrong, 200 * rounds);
+    uint32_t state;
+    NEED(g57_memory_purge(gpu, p.handle, G57_PURGE_ASK, &state)), check(state == G57_PURGE_KEEP, "nobody takes them: state %u", state);
+    same("the driver doesn't either", g57_memory_purge(gpu, p.handle, G57_PURGE_VOLATILE, &state), kIOReturnNotPrivileged);
+
+    /* The GPU reads only, by the program's wish or since the program itself can't write there */
+    strcpy((char *)other, "nobody changes this");
+    for (int k = 0; k < 2; k++) {
+        if (k && mprotect(other, 2 * PAGE, PROT_READ)) exit(1);
+        if (k) same("pages that the program can't write, for writing", g57_memory_import(gpu, fresh(2 * PAGE), other, 2 * PAGE, true, &made), kIOReturnNotPrivileged);
+        at = fresh(2 * PAGE), NEED(g57_memory_import(gpu, at, other, 2 * PAGE, false, &made));
+        const struct piece reads = {at, made.bytes, other, made.handle};
+        struct g57_request *q = request(queue);
+        uint64_t number;
+        item(q, compute(one(&jobs, 0, jobs.gpu + 4096, 5))), range(q, &reads, G57_WRITES, 0, 64);
+        same("naming them as written", g57_submit_request(gpu, q, &number), kIOReturnNotPrivileged);
+        q->range[0].access = G57_READS, check(!run(q).result, "naming them as read is right");
+        const struct g57_record r = run_item(compute(one(&jobs, 0, at + 64, 1)));
+        check(r.result == G57_PAGE_FAULT && !strcmp((char *)other, "nobody changes this") && !other[64], "pages%s, imported for reading: writing there is a %s", k ? " that can only be read" : "", g57_result_name(r.result));
+        NEED(g57_free(gpu, reads.handle));
+    }
+
+    /* What can't be had */
+    at = fresh(PAGES * PAGE);
+    uint8_t *const hole = own_pages(3 * PAGE);
+    if (munmap(hole + PAGE, PAGE)) exit(1);
+    const struct { const char *what; struct g57_import in; IOReturn want; } NO[] = {
+        {"an odd place", {at, (uintptr_t)mine + 4096, PAGE, 1, 0}, kIOReturnBadArgument}, {"an odd size", {at, (uintptr_t)mine, 4096, 1, 0}, kIOReturnBadArgument}, {"no bytes", {at, (uintptr_t)mine, 0, 1, 0}, kIOReturnBadArgument},
+        {"an odd address", {at + 4096, (uintptr_t)mine, PAGE, 1, 0}, kIOReturnBadArgument}, {"place 0", {at, 0, PAGE, 1, 0}, kIOReturnBadArgument}, {"over 2^64", {at, 0ull - PAGE, 2 * PAGE, 1, 0}, kIOReturnBadArgument},
+        {"`writes` of 2", {at, (uintptr_t)mine, PAGE, 2, 0}, kIOReturnBadArgument}, {"a word that is not 0", {at, (uintptr_t)mine, PAGE, 1, 1}, kIOReturnBadArgument}, {"where something is", {p.gpu, (uintptr_t)mine, PAGE, 1, 0}, kIOReturnBadArgument},
+        {"where the program has nothing", {at, (uintptr_t)hole + PAGE, PAGE, 0, 0}, kIOReturnNotPrivileged}, {"with a hole in it", {at, (uintptr_t)hole, 3 * PAGE, 1, 0}, kIOReturnNotPrivileged},
+        {"the kernel's memory", {at, 0xfffffe0007004000ull, PAGE, 0, 0}, kIOReturnNotPrivileged}};
+    for (unsigned i = 0; i < sizeof(NO) / sizeof(*NO); i++) {
+        size_t size = sizeof(made);
+        same(NO[i].what, IOConnectCallMethod(gpu, G57_MEMORY_IMPORT, NULL, 0, &NO[i].in, sizeof(NO[i].in), NULL, NULL, &made, &size), NO[i].want);
+    }
+
+    unsigned right = 0;
+    for (unsigned n = 0; n < 200 * rounds; n++) { /* freed right behind a job, and the same pages again for the next */
+        at = fresh(PAGE), NEED(g57_memory_import(gpu, at, mine, PAGE, true, &made));
+        struct g57_request *q = request(queue);
+        item(q, compute(chain(&jobs, 0, 64, at, 8, n))), range(q, &(struct piece){.handle = made.handle}, G57_WRITES, 0, PAGE);
+        const uint64_t number = submit(q);
+        NEED(g57_free(gpu, made.handle));
+        bool good = !finish(queue, page, number).result;
+        for (unsigned i = 0; i < 64; i++) good &= o[i] == n + i;
+        right += good;
+    }
+    check(right == 200 * rounds, "%u of %u times right when they are freed behind a job", right, 200 * rounds);
+}
+
+static IOReturn wait_kind(uint32_t which, uint32_t kind, uint64_t value, uint64_t ms) { return g57_wait_for(gpu, &(struct g57_point){which, kind, value}, 1, true, ms * 1000); }
+static void t_turn(void) {
+    uint32_t t, second, heap;
+    const volatile uint64_t *v;
+    const volatile struct g57_queue_page *second_page;
+    start(), NEED(g57_timeline_create(gpu, &t, &v)), NEED(g57_queue_create(gpu, G57_NORMAL, &second, &second_page)), NEED(g57_heap_create(gpu, 1ull << 41, 2 << 20, &heap));
+    const uint64_t n = jobs_for(20);
+    const struct piece slow = piece(n * JOB + PAGE, G57_DATA, G57_WRITE_COMBINED), more = piece(PAGE, G57_DATA, G57_WRITE_COMBINED), cached = piece(PAGE, G57_DATA, G57_CACHED);
+    const uint64_t out = slow.gpu + n * JOB;
+
+    /* A queue waits for another one, half of the time for a submission that comes later */
+    unsigned right = 0;
+    uint64_t a = 0, b = 0;
+    const uint64_t base = page->finished;
+    struct g57_request *q;
+    for (unsigned i = 0; i < 20 * rounds; i++) {
+        for (unsigned k = 0; k < 2; k++) {
+            if (k == i % 2) q = request(queue), item(q, compute(chain(&slow, 0, n, out, 0, 0))), a = submit(q);
+            else q = request(second), item(q, compute(one(&more, 0, out, 1ull << 40 | i))), waits(q, queue, base + i + 1), b = submit(q);
+        }
+        const struct g57_record y = finish(second, second_page, b), x = g57_record_of(page, a);
+        right += a == base + i + 1 && x.number == a && !x.result && !y.result && y.gpu_start >= x.gpu_end && *cell(&slow, n * JOB / 8) == (1ull << 40 | i);
+    }
+    check(right == 20 * rounds, "%u of %u times a queue waits for a submission of another one", right, 20 * rounds);
+
+    /* Admitted: nothing to wait for any more but the GPU */
+    q = request(queue), waits(q, t, 1), item(q, compute(chain(&slow, 0, n, out, 0, 0))), a = submit(q);
+    same("what waits for a timeline isn't admitted", wait_kind(queue, G57_ADMITTED, a, 20), kIOReturnTimeout);
+    NEED(g57_signal(gpu, t, 1)), same("then it is", wait_kind(queue, G57_ADMITTED, a, 2000), 0);
+    check(page->finished < a && page->admitted >= a, "and that is before it has ended: %llu admitted, %llu ended", (unsigned long long)page->admitted, (unsigned long long)page->finished);
+    NEED(wait_queue(queue, a, 5000));
+    same("one that isn't there yet", wait_kind(queue, G57_ADMITTED, a + 1, 20), kIOReturnTimeout);
+
+    /* A long chain, and behind it pixels that are done at once, or nothing at all: the later signal comes later */
+    for (int k = 0; k < 2; k++) {
+        uint64_t value = *v;
+        right = 0;
+        for (unsigned i = 0; i < 20 * rounds; i++, value += 2) {
+            q = request(queue), item(q, compute(chain(&slow, 0, n, out, 0, 0))), signals(q, t, value + 1), a = submit(q);
+            q = request(queue), signals(q, t, value + 2);
+            if (!k) item(q, pass_of(0, one(&more, 1, more.gpu + 8192, i), 0));
+            b = submit(q), NEED(wait_kind(t, G57_REACHED, value + 2, 5000));
+            right += page->finished >= a && g57_record_of(page, a).number == a, NEED(wait_queue(queue, b, 5000));
+        }
+        check(right == 20 * rounds, "%u of %u times the signal of %s comes after that of a long one before", right, 20 * rounds, k ? "a submission without items" : "a short pass");
+    }
+
+    /* Ranges that only the last, empty submission names. The CPU has the lines in its cache */
+    right = 0;
+    for (unsigned i = 0; i < 200 * rounds; i++) {
+        volatile uint64_t *const o = cell(&cached, 0);
+        bool good = true;
+        for (unsigned k = 0; k < 64; k++) o[8 * k] = ~0ull;
+        q = request(queue), range(q, &cached, G57_READS, 0, 4096), NEED(run(q).result); /* out of the cache, or those lines may fall on the GPU's later */
+        for (unsigned k = 0; k < 64; k++) good &= o[8 * k] == ~0ull;
+        q = request(queue), item(q, compute(chain(&more, 32, 32, cached.gpu, 64, i))), (void)submit(q);
+        q = request(queue), range(q, &cached, G57_WRITES, 0, 4096), good &= !run(q).result;
+        for (unsigned k = 0; k < 64; k++) good &= o[8 * k] == (k < 32 ? i + k : ~0ull);
+        right += good;
+    }
+    check(right == 200 * rounds, "%u of %u times the CPU sees what was written when a submission without items names it", right, 200 * rounds);
+}
+
+static void t_parts(void) {
+    uint32_t t;
+    const volatile uint64_t *v;
+    start(), NEED(g57_timeline_create(gpu, &t, &v));
+    const struct piece p = piece(64 * JOB + 4096, G57_DATA, G57_WRITE_COMBINED);
+    const uint64_t out = p.gpu + 64 * JOB;
+    volatile uint64_t *const o = cell(&p, 64 * JOB / 8);
+    unsigned right = 0, cancelled = 0, later = 0;
+    for (unsigned n = 0; n < 50 * rounds; n++) {
+        const bool fails = n % 2, gone = n % 4 == 3; /* `gone`: the first has ended long ago when the others come */
+        uint64_t number[4];
+        struct g57_record r[4];
+        for (int i = 0; i < 4; i++) o[i] = 0;
+        for (int i = 0; i < 4; i++) { /* three parts, and one that has nothing to do with them */
+            struct g57_request *q = request(queue);
+            q->head.flags = i == 1 || i == 2 ? G57_CONTINUES : 0;
+            item(q, compute(one(&p, i, !i && fails ? p.gpu + p.bytes : out + 8 * i, n + 1))), signals(q, t, 4 * n + i + 1), number[i] = submit(q);
+            if (!i && gone) NEED(wait_queue(queue, number[0], 5000)), usleep(2000);
+        }
+        for (int i = 0; i < 4; i++) r[i] = finish(queue, page, number[i]);
+        bool good = r[0].result == (fails ? G57_PAGE_FAULT : G57_OK) && !r[3].result && o[3] == n + 1 && *v == 4 * n + 4;
+        for (int i = 1; i < 3; i++) good &= r[i].result == (fails ? G57_CANCELLED : G57_OK) && o[i] == (fails ? 0 : n + 1), cancelled += r[i].result == G57_CANCELLED;
+        for (int i = 1; i < 3 && !fails; i++) later += r[i].gpu_start >= r[i - 1].gpu_end;
+        right += good;
+    }
+    check(right == 50 * rounds, "%u of %u times three parts and one more are right; %u parts were cancelled behind one that failed", right, 50 * rounds, cancelled);
+    check(later == 50 * rounds, "%u of %u times a part began after the one before had ended", later, 50 * rounds);
+
+    /* What is to be cancelled waits for its points as well: later ones count on that */
+    const uint64_t value = *v;
+    struct g57_request *q = request(queue);
+    item(q, compute(one(&p, 0, p.gpu + p.bytes, 1)));
+    const uint64_t first = submit(q);
+    q = request(queue), q->head.flags = G57_CONTINUES, waits(q, t, value + 1), signals(q, t, value + 2), item(q, compute(one(&p, 1, out, 1)));
+    const uint64_t second = submit(q);
+    check(finish(queue, page, first).result == G57_PAGE_FAULT && wait_queue(queue, second, 50) == kIOReturnTimeout && *v == value, "the part behind a failed one waits for its point");
+    NEED(g57_signal(gpu, t, value + 1));
+    check(finish(queue, page, second).result == G57_CANCELLED && !wait_kind(t, G57_REACHED, value + 2, 1000), "then it is cancelled, and signals");
+}
+
+/* ---- what macOS has for all its programs. On this computer: fake_g57.h ---- */
+
+#ifdef __APPLE__
+typedef const void *Ref;
+extern Ref CFDictionaryCreateMutable(Ref, long, const void *, const void *), CFNumberCreate(Ref, long, const void *);
+extern void CFDictionarySetValue(Ref, Ref, Ref);
+extern const char kCFTypeDictionaryKeyCallBacks[], kCFTypeDictionaryValueCallBacks[];
+extern const Ref kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat, kIOSurfaceIsGlobal, kCFBooleanTrue;
+extern Ref IOSurfaceCreate(Ref), IOSurfaceLookup(uint32_t);
+extern uint32_t IOSurfaceGetID(Ref);
+extern void *IOSurfaceGetBaseAddress(Ref);
+extern int IOSurfaceLock(Ref, uint32_t, uint32_t *), IOSurfaceUnlock(Ref, uint32_t, uint32_t *);
+enum { LOCK_READS = 1, LOCK_AVOIDS_SYNC = 2 };
+
+static Ref surface_make(int width, int height) { /* any program can look it up by its number */
+    const Ref d = CFDictionaryCreateMutable(NULL, 0, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks);
+    const Ref key[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat};
+    const int value[] = {width, height, 4, 'BGRA'};
+    for (int i = 0; i < 4; i++) CFDictionarySetValue(d, key[i], CFNumberCreate(NULL, 9 /* int */, &value[i]));
+    CFDictionarySetValue(d, kIOSurfaceIsGlobal, kCFBooleanTrue);
+    const Ref s = IOSurfaceCreate(d);
+    if (!s) say("WRONG", "no surface"), exit(1);
+    return s;
+}
+/* IOSurfaceSharedEvent, without a compiler for Objective-C */
+static void *message(const void *to, const char *name, uint64_t argument) {
+    static void *(*send)(const void *, const void *, uint64_t);
+    static const void *(*selector)(const char *);
+    if (!send) send = (void *(*)(const void *, const void *, uint64_t))dlsym(RTLD_DEFAULT, "objc_msgSend"), selector = (const void *(*)(const char *))dlsym(RTLD_DEFAULT, "sel_registerName");
+    if (!send || !selector) say("WRONG", "there is no Objective-C"), exit(1);
+    return send(to, selector(name), argument);
+}
+typedef const void *Event;
+static Event event_new(void) {
+    const void *(*const class_)(const char *) = (const void *(*)(const char *))dlsym(RTLD_DEFAULT, "objc_getClass");
+    const Event e = class_ ? message(message(class_("IOSurfaceSharedEvent"), "alloc", 0), "init", 0) : NULL;
+    if (!e) say("WRONG", "no shared event"), exit(1);
+    return e;
+}
+static uint32_t event_port(Event e) { return (uint32_t)(uintptr_t)message(e, "eventPort", 0); }
+static uint64_t event_value(Event e) { return (uint64_t)(uintptr_t)message(e, "signaledValue", 0); }
+static void event_signal(Event e, uint64_t value) { (void)message(e, "setSignaledValue:", value); }
+static void event_free(Event e) { (void)message(e, "release", 0); }
+static uint32_t surface_id(unsigned i) {
+    static Ref s[16];
+    return IOSurfaceGetID(s[i] ? s[i] : (s[i] = surface_make(64, 64)));
+}
+#else
+typedef uint32_t Event;
+static Event event_new(void) { return fake_event_new(); }
+static uint32_t event_port(Event e) { return e; }
+static uint64_t event_value(Event e) { return fake_event_value(e); }
+static void event_signal(Event e, uint64_t value) { fake_event_signal(e, value); }
+static void event_free(Event e) { fake_event_free(e); }
+static uint32_t surface_id(unsigned i) { return i + 1; }
+bool fake_surface_memory(uint32_t surface, void **at, uint64_t *bytes) {
+    static _Alignas(PAGE) uint8_t memory[16][PAGE];
+    return surface && surface <= 16 && (*at = memory[surface - 1], *bytes = PAGE, true);
+}
+#endif
+static struct piece piece_of(uint32_t surface, bool writes) {
+    struct g57_memory_made made;
+    const uint64_t at = fresh(64 << 20);
+    NEED(g57_memory_surface(gpu, at, surface, writes, &made));
+    return (struct piece){at, made.bytes, (uint8_t *)(uintptr_t)made.cpu, made.handle};
+}
+static void uses(struct g57_request *q, const struct piece *p, uint32_t access) { q->surface[q->head.surfaces++] = (struct g57_surface){p->handle, access}; }
+
+static bool event_reaches(Event e, uint64_t value) {
+    for (const uint64_t began = now_us(); event_value(e) < value;) if (now_us() - began > 2000000) return false;
+    return true;
+}
+static void t_events(void) {
+    uint32_t t, theirs, handle;
+    io_connect_t other;
+    start(), NEED(g57_open(G57_DRAW, &other));
+    const Event e = event_new();
+    const uint32_t port = event_port(e);
+    NEED(g57_timeline_event(gpu, port, &t)), NEED(g57_timeline_event(other, port, &theirs));
+    for (int i = 0; i < 3; i++) check(g57_timeline_event(gpu, (const uint32_t[]){0, ~0u, 0x12340003}[i], &handle) != 0, "%s is no event", (const char *[]){"port 0", "a dead port", "a port that isn't there"}[i]);
+#ifdef __APPLE__
+    check(g57_timeline_event(gpu, mach_task_self(), &handle) != 0, "nor is the program's own port");
+#endif
+    NEED(g57_signal(gpu, t, 5)), check(event_value(e) == 5, "a signal to the timeline is one to the event: %llu", (unsigned long long)event_value(e));
+    same("and another program's timeline of the same event is there", g57_wait_for(other, &(struct g57_point){.timeline = theirs, .value = 5}, 1, true, 0), 0);
+    NEED(g57_signal(other, theirs, 3)), check(event_value(e) == 5, "it doesn't go back: %llu", (unsigned long long)event_value(e));
+    same("value 6 isn't there", wait_kind(t, G57_REACHED, 6, 20), kIOReturnTimeout);
+
+    struct sleeper s = {.timeline = t, .value = 6, .connection = gpu};
+    pthread_t thread;
+    pthread_create(&thread, NULL, sleeps, &s), usleep(20000), event_signal(e, 6), pthread_join(thread, NULL);
+    check(!s.result && s.took < 1000000, "a signal from outside wakes who waits: %#x after %.1f ms", (unsigned)s.result, s.took / 1000.0);
+
+    /* The program, the GPU and the other connection take turns */
+    uint64_t value = 6;
+    unsigned right = 0;
+    const struct piece p = piece(PAGE, G57_DATA, G57_WRITE_COMBINED);
+    const io_connect_t mine = gpu;
+    const uint32_t my_queue = queue;
+    const volatile struct g57_queue_page *const my_page = page;
+    uint32_t their_queue;
+    const volatile struct g57_queue_page *their_page;
+    NEED(g57_queue_create(other, G57_NORMAL, &their_queue, &their_page));
+    for (unsigned n = 0; n < 200 * rounds; n++, value += 3) {
+        uint64_t a, b;
+        *cell(&p, 512) = 0;
+        struct g57_request *q = request(their_queue);
+        waits(q, theirs, value + 2), signals(q, theirs, value + 3), NEED(g57_submit_request(other, q, &b));
+        q = request(my_queue), waits(q, t, value + 1), signals(q, t, value + 2), item(q, compute(one(&p, 0, p.gpu + 4096, value))), a = submit(q);
+        const bool early = my_page->finished >= a || *cell(&p, 512);
+        event_signal(e, value + 1);
+        if (!event_reaches(e, value + 3) || early || *cell(&p, 512) != value || my_page->finished < a) break;
+        right++;
+    }
+    check(right == 200 * rounds, "%u of %u times the program, the GPU and another connection take turns", right, 200 * rounds);
+
+    /* Nobody's handle any more, but a submission still waits, and another signals */
+    struct g57_request *q = request(queue);
+    waits(q, t, value + 1), signals(q, t, value + 2);
+    const uint64_t number = submit(q);
+    NEED(g57_free(gpu, t)), event_signal(e, value + 1);
+    check(!finish(queue, page, number).result && event_reaches(e, value + 2), "a timeline that is freed behind a submission still does its work");
+    value += 2;
+    /* A connection that closes gives up what waits, and its signals come, or the other one would wait for ever */
+    q = request(their_queue), waits(q, theirs, value + 1000), signals(q, theirs, value + 1);
+    uint64_t lost;
+    NEED(g57_submit_request(other, q, &lost)), NEED(g57_timeline_event(mine, port, &t)), NEED(IOServiceClose(other));
+    same("what a closed connection was to signal comes", wait_kind(t, G57_REACHED, value + 1, 2000), 0);
+    event_signal(e, value + 2000), check(works(), "and the value it waited for does no harm later");
+
+    /* Events come and go while somebody waits for them */
+    right = 0;
+    for (unsigned n = 0; n < 500 * rounds; n++) {
+        const Event short_ = event_new();
+        uint32_t queue_, h;
+        const volatile struct g57_queue_page *page_;
+        NEED(queue_later(&queue_, &page_)), NEED(g57_timeline_event(gpu, event_port(short_), &h));
+        q = request(queue_), waits(q, h, 1 + n % 3), (void)submit(q);
+        if (n % 2) event_signal(short_, 1 + n % 2);
+        NEED(g57_free(gpu, h)), NEED(g57_free(gpu, queue_)), event_free(short_), right++;
+    }
+    check(works(), "%u events that went while a submission waited for them", right);
+}
+
+static void t_many(void) {
+    static struct piece p[G57_SURFACES];
+    start();
+    for (unsigned i = 0; i < G57_SURFACES; i++) p[i] = piece_of(surface_id(i % 16), true);
+    uint32_t second;
+    const volatile struct g57_queue_page *second_page;
+    NEED(g57_queue_create(gpu, G57_NORMAL, &second, &second_page));
+    const uint64_t n = jobs_for(5);
+    const struct piece slow = piece(n * JOB, G57_DATA, G57_WRITE_COMBINED), jobs = piece(PAGE, G57_DATA, G57_WRITE_COMBINED);
+    unsigned right = 0;
+    for (unsigned i = 0; i < 20 * rounds; i++) { /* the second uses 255 that nobody writes, and one that the first does */
+        const unsigned which = dice() % G57_SURFACES;
+        struct g57_request *q = request(queue);
+        item(q, compute(chain(&slow, 0, n, p[which].gpu, 0, i)));
+        for (unsigned k = 0; k < G57_SURFACES; k++) uses(q, &p[k], k % 16 == which % 16 ? G57_WRITES : G57_READS);
+        const uint64_t a = submit(q);
+        q = request(second), item(q, compute(one(&jobs, 0, jobs.gpu + 4096, i)));
+        for (unsigned k = 0; k < G57_SURFACES; k++) uses(q, &p[(k + i) % G57_SURFACES], G57_READS);
+        const struct g57_record y = finish(second, second_page, submit(q)), x = g57_record_of(page, a);
+        right += x.number == a && !x.result && !y.result && y.gpu_start >= x.gpu_end;
+    }
+    check(right == 20 * rounds, "%u of %u times one with 256 surfaces waits for another that writes one of them", right, 20 * rounds);
+    struct g57_request *q = request(queue);
+    uint64_t number;
+    for (unsigned k = 0; k < G57_SURFACES; k++) uses(q, &p[k], G57_READS);
+    q->head.surfaces++, same("257 surfaces", g57_submit_request(gpu, q, &number), kIOReturnBadArgument);
+    q->head.surfaces--, q->surface[200].access = 4, same("one of 256 with an access that nobody knows", g57_submit_request(gpu, q, &number), kIOReturnBadArgument);
 }
 
 /* ---- what goes wrong ---- */
@@ -990,34 +1426,7 @@ static void t_killed(void) {
 /* ---- pictures of macOS ---- */
 
 #ifdef __APPLE__
-typedef const void *Ref;
-extern Ref CFDictionaryCreateMutable(Ref, long, const void *, const void *), CFNumberCreate(Ref, long, const void *);
-extern void CFDictionarySetValue(Ref, Ref, Ref);
-extern const char kCFTypeDictionaryKeyCallBacks[], kCFTypeDictionaryValueCallBacks[];
-extern const Ref kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat, kIOSurfaceIsGlobal, kCFBooleanTrue;
-extern Ref IOSurfaceCreate(Ref), IOSurfaceLookup(uint32_t);
-extern uint32_t IOSurfaceGetID(Ref);
-extern void *IOSurfaceGetBaseAddress(Ref);
-extern int IOSurfaceLock(Ref, uint32_t, uint32_t *), IOSurfaceUnlock(Ref, uint32_t, uint32_t *);
-enum { LOCK_READS = 1, LOCK_AVOIDS_SYNC = 2 };
-
-static Ref surface_make(int width, int height) { /* any program can look it up by its number */
-    const Ref d = CFDictionaryCreateMutable(NULL, 0, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks);
-    const Ref key[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat};
-    const int value[] = {width, height, 4, 'BGRA'};
-    for (int i = 0; i < 4; i++) CFDictionarySetValue(d, key[i], CFNumberCreate(NULL, 9 /* int */, &value[i]));
-    CFDictionarySetValue(d, kIOSurfaceIsGlobal, kCFBooleanTrue);
-    const Ref s = IOSurfaceCreate(d);
-    if (!s) say("WRONG", "no surface"), exit(1);
-    return s;
-}
-static struct piece surface_piece(Ref s, bool writes) {
-    struct g57_memory_made made;
-    const uint64_t at = fresh(64 << 20);
-    NEED(g57_memory_surface(gpu, at, IOSurfaceGetID(s), writes, &made));
-    return (struct piece){at, made.bytes, (uint8_t *)(uintptr_t)made.cpu, made.handle};
-}
-static void uses(struct g57_request *q, const struct piece *p, uint32_t access) { q->surface[q->head.surfaces++] = (struct g57_surface){p->handle, access}; }
+static struct piece surface_piece(Ref s, bool writes) { return piece_of(IOSurfaceGetID(s), writes); }
 static uint64_t first_word(Ref s, uint32_t options) {
     uint32_t seed;
     if (IOSurfaceLock(s, options, &seed)) return say("WRONG", "IOSurfaceLock with %u fails", options), bad = 1, 0;
@@ -1060,7 +1469,19 @@ static void t_surfaces(void) {
     check(run(q).result == G57_PAGE_FAULT, "one that the GPU may only read can't be written");
     uint64_t number;
     q = request(queue), uses(q, &reads, G57_WRITES), same("nor be named as written", g57_submit_request(gpu, q, &number), kIOReturnNotPrivileged);
+    check(!nothing_at(p.gpu + p.bytes) && g57_memory_surface(gpu, p.gpu + p.bytes, surface_id(1), true, &made), "the page behind it belongs to it, too");
     check(g57_memory_surface(gpu, fresh(64 << 20), 0, true, &made) && g57_memory_surface(gpu, fresh(64 << 20), 0x7ffffff0, true, &made), "surfaces that don't exist are refused");
+    /* Whoever keeps a copy of a surface looks at its seed to see whether that is still right */
+    uint32_t seed[4] = {0};
+    for (int i = 0; i < 4; i++) { /* nothing, the GPU reads, the GPU writes */
+        q = request(queue), item(q, compute(one(&jobs, 0, i == 2 ? p.gpu : jobs.gpu + 4096, 1))), uses(q, &p, i == 2 ? G57_WRITES : G57_READS);
+        if (i == 2) range(q, &p, G57_WRITES, 0, 64);
+        if (i) check(!run(q).result, "a job that %s it", i == 2 ? "writes" : "reads");
+        IOSurfaceLock(s, LOCK_READS, &seed[i]), IOSurfaceUnlock(s, LOCK_READS, NULL);
+    }
+    check(seed[1] == seed[0] && seed[2] != seed[1] && seed[3] == seed[2], "its seed moves when the GPU has written, and only then: %u, %u, %u, %u", seed[0], seed[1], seed[2], seed[3]);
+    size_t (*const row)(Ref) = (size_t (*)(Ref))dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+    for (int width = 1; row && width < 40; width += 13) check(row(surface_make(width, 8)) % 64 == 0, "rows of %d pixels take a multiple of 64 bytes: %zu", width, row(surface_make(width, 8)));
     /* Two connections, one surface: the reader's submission waits for the writer's by itself */
     const uint64_t n = jobs_for(50);
     const struct piece slow = piece(n * JOB, G57_DATA, G57_WRITE_COMBINED);
@@ -1149,11 +1570,18 @@ static const struct { const char *name; void (*run)(void); const char *what; } A
     {"purge", t_purge, "memory that macOS may take"},
     {"race", t_race, "freeing in two threads, and behind a job"},
     {"connections", t_connections, "opening and closing"},
+    {"opens", t_opens, "opening while closed ones are still going"},
     {"jobs", t_jobs, "jobs and passes, and addresses"},
     {"order", t_order, "what comes after what"},
     {"points", t_points, "timelines and waiting"},
     {"caches", t_caches, "the CPU's caches"},
     {"heap", t_heap, "the tiler's memory"},
+    {"behind", t_behind, "the page behind memory"},
+    {"import", t_import, "the program's own pages"},
+    {"turn", t_turn, "queues as points, and submissions without items"},
+    {"parts", t_parts, "submissions in parts"},
+    {"events", t_events, "IOSurface's shared events"},
+    {"many", t_many, "submissions with 256 surfaces"},
     {"surfaces", t_surfaces, "IOSurfaces"},
     {"faults", t_faults, "jobs that go wrong"},
     {"endless", t_endless, "jobs that never end"},
@@ -1163,7 +1591,17 @@ static const struct { const char *name; void (*run)(void); const char *what; } A
     {"killed", t_killed, "programs that end in the middle"},
     {"locks", t_locks, "does another program's IOSurfaceLock wait for a job that writes the surface?"},
 };
-static const struct { const char *name; void (*run)(const char *); } ROLES[] = {{"=writes", r_writes}, {"=beside", r_beside}, {"=program", r_program}, {"=victim", r_victim}, {"=locks", r_locks}};
+/* "=counters -": what the driver has now, for ../../metal-test/stress.sh */
+static void show_counters(const char *argument) {
+    (void)argument;
+    struct g57_counters c;
+    if (!counters(&c)) { bad = 2, printf("no counters\n"); return; }
+    printf("programs %llu connections %llu queues %llu objects %llu bytes %llu leaving %llu\n", (unsigned long long)c.programs, (unsigned long long)c.connections, (unsigned long long)c.queues,
+           (unsigned long long)c.objects, (unsigned long long)c.bytes, (unsigned long long)c.retiring);
+    printf("submissions %llu chains %llu faults %llu bus faults %llu hard stops %llu resets %llu, longest stop %llu us\n", (unsigned long long)c.submissions, (unsigned long long)c.chains,
+           (unsigned long long)c.faults, (unsigned long long)c.bus_faults, (unsigned long long)c.hard_stops, (unsigned long long)c.resets, (unsigned long long)c.longest_stop_us);
+}
+static const struct { const char *name; void (*run)(const char *); } ROLES[] = {{"=counters", show_counters}, {"=writes", r_writes}, {"=beside", r_beside}, {"=program", r_program}, {"=victim", r_victim}, {"=locks", r_locks}};
 enum { TESTS = sizeof(ALL) / sizeof(*ALL) };
 
 int main(int argc, char **argv) {

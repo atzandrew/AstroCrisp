@@ -1,0 +1,88 @@
+64-bit shifts that late passes of NIR bring back, by any amount
+
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -2276,7 +2276,8 @@
+ nir_is_op_nuw(nir_shader *shader, struct hash_table *range_ht, nir_op op, nir_scalar src0, nir_scalar src1)
+ {
+    assert(src0.def->bit_size <= 32);
+-   assert(src0.def->bit_size == src1.def->bit_size);
++   /* The amount of a shift always has 32 bits */
++   assert(op == nir_op_ishl || src0.def->bit_size == src1.def->bit_size);
+ 
+    uint32_t ub0 = nir_unsigned_upper_bound(shader, range_ht, src0);
+    uint32_t ub1 = nir_unsigned_upper_bound(shader, range_ht, src1);
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -2553,6 +2553,45 @@
+    return true;
+ }
+ 
++/* There is no 64-bit shift. NIR lowers them, but late passes may bring one back,
++ * with an amount that counts modulo 64. Shifts of 32 bits count modulo 32, so
++ * with amounts of 32 and more "small" is what moves to the other half.
++ */
++static void
++bi_emit_shift64(bi_builder *b, nir_op op, bi_index dst, bi_index s0, bi_index s1)
++{
++   const bool left = op == nir_op_ishl, arith = op == nir_op_ishr;
++   bi_index w[4] = {bi_null(), bi_null(), bi_null(), bi_null()};
++   bi_emit_split_i32(b, w, s0, 2);
++
++   bi_index zero = bi_zero();
++   bi_index amount = bi_byte(s1, 0);
++   /* 31 - amount, modulo 32 */
++   bi_index rest = bi_byte(bi_lshift_xor_i32(b, s1, bi_imm_u32(31), bi_imm_u8(0)), 0);
++   bi_index large = bi_lshift_and_i32(b, s1, bi_imm_u32(32), bi_imm_u8(0));
++   bi_index out[2], small, mixed;
++
++   if (left) {
++      small = bi_lshift_or_i32(b, w[0], zero, amount);
++      bi_index carry = bi_rshift_or_i32(b, w[0], zero, bi_imm_u8(1), false);
++      carry = bi_rshift_or_i32(b, carry, zero, rest, false);
++      mixed = bi_lshift_or_i32(b, w[1], carry, amount);
++      out[0] = bi_csel_i32(b, large, zero, zero, small, BI_CMPF_NE);
++      out[1] = bi_csel_i32(b, large, zero, small, mixed, BI_CMPF_NE);
++   } else {
++      small = bi_rshift_or_i32(b, w[1], zero, amount, arith);
++      bi_index carry = bi_lshift_or_i32(b, w[1], zero, bi_imm_u8(1));
++      carry = bi_lshift_or_i32(b, carry, zero, rest);
++      mixed = bi_rshift_or_i32(b, w[0], carry, amount, false);
++      bi_index sign =
++         arith ? bi_rshift_or_i32(b, w[1], zero, bi_imm_u8(31), true) : zero;
++      out[0] = bi_csel_i32(b, large, zero, small, mixed, BI_CMPF_NE);
++      out[1] = bi_csel_i32(b, large, zero, sign, small, BI_CMPF_NE);
++   }
++
++   bi_emit_collect_to(b, dst, out, 2);
++}
++
+ static void
+ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
+ {
+@@ -2981,13 +3020,25 @@
+       break;
+ 
+    case nir_op_ishl:
++      if (sz == 64) {
++         bi_emit_shift64(b, instr->op, dst, s0, s1);
++         break;
++      }
+       bi_lshift_or_to(b, sz, dst, s0, bi_zero(), bi_byte(s1, 0));
+       break;
+    case nir_op_ushr:
++      if (sz == 64) {
++         bi_emit_shift64(b, instr->op, dst, s0, s1);
++         break;
++      }
+       bi_rshift_or_to(b, sz, dst, s0, bi_zero(), bi_byte(s1, 0), false);
+       break;
+ 
+    case nir_op_ishr:
++      if (sz == 64) {
++         bi_emit_shift64(b, instr->op, dst, s0, s1);
++         break;
++      }
+       if (b->shader->arch >= 9)
+          bi_rshift_or_to(b, sz, dst, s0, bi_zero(), bi_byte(s1, 0), true);
+       else
