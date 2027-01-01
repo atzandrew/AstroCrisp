@@ -230,7 +230,7 @@ There is no way to draw on the CPU. What the GPU cannot do is refused with an er
 splits the pass only above that: store everything, load everything, go on. *Measured*: splitting without need cost up to 35 % of the fragment time.
 
 **Settings that Arm's driver uses and Mesa's Gallium does not** (*measured* in PanVK): weak early kill for shaders that also write depth (a shadow scene from 66 to
-43 ms), reordering of opaque triangles, tight varyings (6 to 18 % less time for vertices). They are in from the start.
+43 ms), reordering of opaque triangles, tight varyings (6 to 18 % less time for vertices). The varyings are in since step 2. The other two come in step 4.
 
 ### Bindings
 
@@ -324,7 +324,7 @@ Each has to be passed before the next begins.
 | 1 | Under Debian: the new pointers and bindings, a compute job, and a rectangle with a texture from an argument buffer read by the GPU | Right to the pixel, on Linux's `panfrost`, and the questions below are answered. *State:* passed on 2026-12-31 |
 | 2 | Under Debian: the window server's shaders, then blending, depth, 4 samples, queries, 65,536 draws, a pass without draws | The 15 cases of the device test, each channel within 1 of 255. Each shader's result compared with a run on the CPU. CPU time for a draw below Gallium's. *State:* passed on 2026-12-31, [with what is left open](#results-of-step-2) |
 | 3 | Kernel driver: memory, queues, timelines, priorities, faults, errata | The model tests, then on the Astro: many programs at once, a job that never ends, a program killed in the middle of a job, 10,000 soft stops of each kind |
-| 4 | Metal: compute, then drawing | All of `gpu/metal-test`, with `claims` changed to the honest answers |
+| 4 | Metal: compute, then drawing. Also what step 2 left out: weak early kill with depth writes, reordering of opaque triangles, constants in registers, and `bfloat` in shaders | All of `gpu/metal-test`, with `claims` changed to the honest answers. The two kernels of `gpu/shader-test` with `bfloat` run, and the three settings are measured with and without |
 | 5 | Programs, then the window server | Desktop, Safari and System Settings without refused passes; a moved window at least as fast as today (6.9 ms of the GPU a picture); a long run without a restart of the GPU |
 | 6 | The old plug-in, `panfrost_calls.c`, `backend.c`, `pr107/` and the changed copies of Malum's service go | Nothing refers to them |
 
@@ -368,7 +368,7 @@ On the Astro under Debian, 2026-12-31, each with linear and with tiled textures:
 
 Left open:
 
-- Constants moved into registers before the shader starts, weak early kill with depth writes, and reordering of opaque triangles are neither in nor measured.
+- Constants moved into registers before the shader starts, weak early kill with depth writes, and reordering of opaque triangles are neither in nor measured. They belong to step 4.
 
 ### Questions for step 1, answered
 
@@ -386,7 +386,7 @@ On the Astro under Debian, 2026-12-31, with [gpu/native](../gpu/native/README.md
 | Can a compute job fill in a draw that waits for it? | Yes, a draw's counts, and a dispatch's type and size. The job that fills in must have the bit *Suppress Prefetch*: without it the GPU had read the next job's header already and refused it |
 | May the stacks have holes for the cores that do not exist? | Only the areas of the four cores that exist are written |
 
-Also there: of the 521 kernels of `gpu/shader-test`, 504 run without a fault, 15 have nothing to do and 2 need a number type that is not done. Of the 515 that
+Also there: of the 521 kernels of `gpu/shader-test`, 504 run without a fault, 15 have nothing to do and 2 need a number type that is not done (`bfloat`, step 4). Of the 515 that
 today's driver has results for, 504 give the same bytes, 6 differ by less than 0.012, and 5 depend on which thread comes first (4 change from run to run, in one two threads
 write the same number). Ten scenes of rectangles, linear and in
 tiles, are right in every pixel.
