@@ -302,6 +302,7 @@ static bool check_chain(struct check *c, uint64_t at, bool fragment) {
     memset(seen, 0, sizeof(seen));
     c->part = "chain";
     if (!at) return refuse(c, "no jobs");
+    bool kept = false; /* does the job before keep the GPU from reading this one early? */
     for (uint64_t next; at; at = next) {
         c->job = at, c->part = "header";
         if (++c->counts.jobs > MAX_JOBS) return refuse(c, "the chain has no end");
@@ -318,6 +319,7 @@ static bool check_chain(struct check *c, uint64_t at, bool fragment) {
         switch (h.type) {
         case MALI_JOB_TYPE_NOT_STARTED: /* a job before it fills it in */
             if (!h.dependency_1 && !h.dependency_2) return refuse(c, "it has no type, and waits for no job that could give it one");
+            if (!kept) return refuse(c, "it has no type, and the job before it lets the GPU read it too early (Suppress Prefetch)"); /* seen on the Astro: status 0x10258 */
             break;
         case MALI_JOB_TYPE_NULL: case MALI_JOB_TYPE_CACHE_FLUSH: break;
         case MALI_JOB_TYPE_WRITE_VALUE: {
@@ -337,6 +339,7 @@ static bool check_chain(struct check *c, uint64_t at, bool fragment) {
         default: return refuse(c, "type %u", h.type);
         }
         if (!ok) return false;
+        kept = h.suppress_prefetch;
     }
     return true;
 }

@@ -28,6 +28,9 @@
 #include "panfrost/compiler/pan_compiler.h"
 #include "panfrost/model/pan_model.h"
 #include "util/u_dynarray.h"
+#ifdef NATIVE /* the native driver's compiler instead (../native/build.sh) */
+#include "mali_compile.h"
+#endif
 
 #define ARCH 9
 #define G57_GPU_ID 0x90930000u /* as Linux reads it on MT8192 */
@@ -72,6 +75,17 @@ static void compile(int fd, const uint8_t *bitcode, size_t size, const char *nam
     }
     char err[1024] = "";
     glsl_type_singleton_init_or_ref();
+#ifdef NATIVE
+    static struct mali_function f;
+    struct mali_air_cs_config shape = {.local_size = {8, 8, 1}};
+    if (group) shape.local_size[0] = shape.local_size[1] = group, shape.combine_threads = group * group > MALI_COMBINED_THREADS, shape.bounded_grid = bounded;
+    if (!mali_compile(bitcode, size, name, &constants, NULL, &shape, NULL, &f, err, sizeof(err))) { say(fd, "refused", err); return; }
+    char text[200];
+    snprintf(text, sizeof(text), "%u bytes, %u registers, %u bytes of stack, %u words + %u in memory, %u fau", f.code.size, f.info.work_reg_count, f.info.tls_size,
+             f.bindings.registers, f.bindings.more, f.info.fau.count);
+    say(fd, "ok", text);
+    return;
+#endif
 
     nir_shader *nir = mf_air_to_nir(NULL, bitcode, size, name, &constants, &varyings, &info, err, sizeof(err));
     if (!nir) { say(fd, "translate", err); return; }

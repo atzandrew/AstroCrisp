@@ -114,6 +114,9 @@ int main(void) {
     BREAK("has run already", "run already", false, HEADER(COMPUTE, v.exception_status = 1));
     BREAK("an unknown type", "type 5", false, HEADER(COMPUTE, v.type = 5));
     BREAK("no type and nobody to give it", "no type", false, HEADER(COMPUTE, v.type = 0));
+#define FILLED HEADER(LAST, (v.type = MALI_JOB_TYPE_NOT_STARTED, v.dependency_1 = 1))
+    BREAK("no type yet, and read too early", "too early", false, FILLED);
+    BREAK("no type yet, and not read before its time", NULL, false, FILLED; HEADER(DRAWING, v.suppress_prefetch = true));
     BREAK("a pass in the wrong slot", "slot", false, HEADER(LAST, v.type = MALI_JOB_TYPE_FRAGMENT));
     BREAK("a value written nowhere", "its target", false, SECTION(WRITE_VALUE_JOB, PAYLOAD, LAST, v.address = 0x70000000));
 #define DRAWING_(S, change) SECTION(MALLOC_VERTEX_JOB, S, DRAWING, change)

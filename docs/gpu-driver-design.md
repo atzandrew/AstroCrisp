@@ -43,7 +43,7 @@ Not goals: other GPUs, a Vulkan or OpenGL driver, and passing for an Apple GPU.
 | Registers, start, stop, faults, page tables, power, clocks, heat | Kept: `kext/gpu_hw.hpp`, `gpu_tables.hpp`, `gpu_power.hpp`, `astro_gpu_power.cpp`, `astro_thermal.cpp` |
 | Address space registers | Our own copy for the G57; `gpu_hw.hpp` includes Malum's for the G610 today |
 | Kernel service, buffers, queues, fences | New |
-| Shaders: AIR to NIR | `air2nir.c` as a fork: a new model for pointers, about 1,000 to 1,300 of its 6,900 lines. The rest stays |
+| Shaders: AIR to NIR | `air2nir.c` with a patch: a new model for pointers, about 1,000 to 1,300 of its 6,900 lines. The rest stays |
 | Shaders: where bindings lie | New: `mali_bindings.c` |
 | Shaders: NIR to Mali code | Kept: the compiler of **Mesa 26.3.2** with our patches for v9 |
 | Descriptor formats, texture layouts, format tables | Kept: Mesa's `src/panfrost/genxml` and `lib` |
@@ -142,7 +142,7 @@ Slot 0 takes fragment jobs, slot 1 vertices, tiler and compute. Slot 2 is for a 
   submission read them. `free` does not wait: the kernel holds the memory until then.
 - New pages need only their range of the address tables flushed. Today every change flushes everything.
 - **Thread stacks** are counted by the highest core number, and ours are 0, 2, 16 and 18: 19 areas and not 4. At 1,024 threads that is 304 KB for each 16 bytes of
-  stack. *To prove* (step 1): addresses for all 19, memory only for the four that exist, which would save 79 %.
+  stack. *Measured* (step 1): only the areas of cores 0, 2, 16 and 18 are ever written. So all 19 get addresses and four get memory, which saves 79 %.
 - **Threadgroup memory** is counted the same way: 32 KB for a group of one thread would ask for 608 MB. The driver sets a limit and lets fewer groups run at once.
 - `setPurgeableState` does something: a volatile buffer leaves the GPU's tables, then macOS may take it. Today the answer is always "kept".
 
@@ -251,12 +251,12 @@ The tables of the hardware, the same in all stages: 0 textures, 1 samplers, 2 ve
 
 **Threads with different textures.** The first version of this text concluded from PanVK that the hardware can do this. That was wrong: PanVK says that it is *not*
 native, and adds a loop that serves the threads of a SIMD group handle by handle. We add the same loop. Metal's code carries no mark where it is needed, so every
-handle that is not a constant or in FAU gets it, and the compiler removes it where all threads have the same one. Whether the hardware could do without is
-*to prove* (step 1); that would only be a gain in speed.
+handle that is not a constant or in FAU gets it, and the compiler removes it where all threads have the same one. *Measured* (step 1): without the loop only 256 of
+1,024 threads got their own texture. Where all threads have the same one the loop costs nothing that can be measured.
 
 **No checks.** A plain address has no limits. A wrong one ends the command buffer with an error, or changes the program's own data, as on other GPUs. Nil in a slot reads
-as 0 today, and Apple's shaders rely on that, so the driver puts an address there that reads as 0: the hardware's own for this (bit 63), if it does (*to prove*,
-step 1), or else a page of zeros. Nil *inside* an argument buffer faults when it is followed.
+as 0 today, and Apple's shaders rely on that, so the driver puts an address there that reads as 0: the hardware's own for this, bit 63
+(*measured*: loads and atomics give 0, and writes vanish). Nil *inside* an argument buffer faults when it is followed.
 
 **Constants.** Most of the window server's shaders wait for loads: 105 of 147 fragment functions in QuartzCore, by Mesa's model. Gallium moves constants of small
 buffers into FAU before the shader starts, and with plain addresses that is lost. But a pipeline is compiled before anybody knows whether a slot will get `setBytes` or
@@ -276,8 +276,8 @@ measured with and without it (step 2). If it pays, a small GPU job copies the wo
   that the vertex function does not write is zero.
 - Blending that the hardware lacks is compiled into the fragment shader. With 4 samples Mesa's way reads only the first one, so there it needs a blend shader, or a run
   for each sample.
-- Large thread groups: the G57 runs at most 512 threads in a group, and perhaps 256 for kernels with many registers (*to prove*: the registers that say so are read
-  in step 1). `combine_threads.c` stays, and `maxTotalThreadsPerThreadgroup` tells the truth for each pipeline.
+- Large thread groups: the registers say 1,024 threads a core, at most 512 in a group, and room for half as many threads when a kernel needs more than 32 registers (*measured*).
+  `combine_threads.c` stays, and `maxTotalThreadsPerThreadgroup` tells the truth for each pipeline.
 - `meet_at_barriers.c` stays. A loop with a barrier that some threads skip is refused until it is handled, since it could hang the GPU.
 
 ### Textures
@@ -321,7 +321,7 @@ Each has to be passed before the next begins.
 | | Work | Passed when |
 |---|---|---|
 | 0 | In today's driver: the errata bit, the hard reset, and three faults (a finished job taken for a failed one, a fault bit left behind for the next job, 1 ms of patience where Linux and Arm have about 100) | The tests of today still pass on the Astro. *State:* the GPU tests do, from a RAM disk (1,000 jobs, 15 drawings, a job that must fail), and the desktop runs on it without a GPU fault (minutes, not days) |
-| 1 | Under Debian: the new pointers and bindings, a compute job, and a rectangle with a texture from an argument buffer read by the GPU | Right to the pixel, on Linux's `panfrost`, and the questions below are answered |
+| 1 | Under Debian: the new pointers and bindings, a compute job, and a rectangle with a texture from an argument buffer read by the GPU | Right to the pixel, on Linux's `panfrost`, and the questions below are answered. *State:* passed on 2026-12-31 |
 | 2 | Under Debian: the window server's shaders, then blending, depth, 4 samples, queries, 65,536 draws, a pass without draws | The 15 cases of the device test, each channel within 1 of 255. Each shader's result compared with a run on the CPU. CPU time for a draw below Gallium's |
 | 3 | Kernel driver: memory, queues, timelines, priorities, faults, errata | The model tests, then on the Astro: many programs at once, a job that never ends, a program killed in the middle of a job, 10,000 soft stops of each kind |
 | 4 | Metal: compute, then drawing | All of `gpu/metal-test`, with `claims` changed to the honest answers |
@@ -342,19 +342,28 @@ Under Debian first, then with the RAM disk, then on the desktop. Since 2026-12-3
   way, the difference has to be explained.
 - **Shapes** (`gpu/shader-test/shapes.c`): 1,920 grids. Each new feature gets odd and tiny sizes like that from the start.
 
-### Questions for step 1
+### Questions for step 1, answered
 
-| Question | If the answer is no |
+On the Astro under Debian, 2026-12-31, with [gpu/native](../gpu/native/README.md).
+
+| Question | Answer |
 |---|---|
-| Does a handle work from a constant, from FAU, and from a nested argument buffer, up to index 2^20? | The model of the bindings is wrong: stop |
-| Does the loop give each thread its texture? Would the hardware without it? | The loop is not optional in any case |
-| Does the null handle read as 0, and one past the table's end? | Checks in the shader |
-| Does the address with bit 63 read as 0 and swallow writes? | A page of zeros |
-| Is a changed table entry seen by the next job? | A stronger flush at the start |
-| Is a plain load as fast as one through a descriptor? | Constant buffers get descriptors again, behind the same interface |
-| Does a dependency within a chain make one core's writes visible to the others? | A cache flush job between them |
-| Can a compute job fill in a draw that waits for it? | Another design for indirect draws |
-| May the stacks have holes for the cores that do not exist? | 19 areas of real memory |
+| Does a handle work from a constant, from FAU, and from a nested argument buffer, up to index 2^20? | Yes, all four ways at 32, 1,023, 4,095, 65,535 and 1,048,574 |
+| Does the loop give each thread its texture? Would the hardware without it? | Yes. Not without: 256 of 1,024 threads were right |
+| Does the null handle read as 0, and one past the table's end? | Yes, also far past it and in a table that does not exist. Writes there vanish, and the size is 0 x 0 |
+| Does the address with bit 63 read as 0 and swallow writes? | Yes, also with offsets up to 4 GB |
+| Is a changed table entry seen by the next job? | Yes, 500 of 500 times, and changed texels too |
+| Is a plain load as fast as one through a descriptor? | Nearly for four numbers (29.9 ms against 29.0 for 64 million), the same for one |
+| Does a dependency within a chain make one core's writes visible to the others? | Yes, 200 chains of 16 jobs. Without dependencies all 200 went wrong |
+| Can a compute job fill in a draw that waits for it? | Yes, a draw's counts, and a dispatch's type and size. The job that fills in must have the bit *Suppress Prefetch*: without it the GPU had read the next job's header already and refused it |
+| May the stacks have holes for the cores that do not exist? | Only the areas of the four cores that exist are written |
+
+Also there: of the 521 kernels of `gpu/shader-test`, 504 run without a fault, 15 have nothing to do and 2 need a number type that is not done. Of the 515 that
+today's driver has results for, 504 give the same bytes, 6 differ by less than 0.012, and 5 depend on which thread comes first (4 change from run to run, in one two threads
+write the same number). Ten scenes of rectangles, linear and in
+tiles, are right in every pixel.
+
+Not seen yet: addresses above 4 GB, since all memory is below that under Debian. They have to be tried in macOS (step 3).
 
 ## Found in today's driver on the way
 

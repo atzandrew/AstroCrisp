@@ -1,0 +1,54 @@
+--- mali_imageblock.c
++++ mali_imageblock.c
+@@ -10,9 +10,10 @@
+ #include "mfcs.h"
+ 
+ struct copy {
+-    unsigned slot, count, bits;
++    unsigned count, bits;
+     bool is_float;
+     uint32_t width, base, pixel_bytes;
++    nir_def *texture; /* a constant: its slot; else a handle */
+     nir_def *dst, *size, *origin, *member, *lod, *extent;
+ };
+ 
+@@ -28,18 +29,22 @@
+         nir_iadd(b, nir_iadd_imm(b, nir_imul_imm(b, pixel, c->pixel_bytes), c->base), c->member);
+     nir_def *v = nir_load_shared(b, c->count, c->bits, offset, .align_mul = c->bits / 8u);
+     if (c->bits == 16u) v = c->is_float ? nir_f2f32(b, v) : nir_u2u32(b, v);
+-    nir_image_store(b, nir_imm_int(b, (int)c->slot), nir_pad_vec4(b, to), nir_imm_int(b, 0),
+-                    nir_pad_vec4(b, v), c->lod, .image_dim = GLSL_SAMPLER_DIM_2D,
+-                    .format = c->is_float ? PIPE_FORMAT_R32G32B32A32_FLOAT : PIPE_FORMAT_R32G32B32A32_UINT,
+-                    .src_type = c->is_float ? nir_type_float32 : nir_type_uint32);
++    nir_intrinsic_instr *store =
++        nir_image_store(b, c->texture, nir_pad_vec4(b, to), nir_imm_int(b, 0),
++                        nir_pad_vec4(b, v), c->lod, .image_dim = GLSL_SAMPLER_DIM_2D,
++                        .format = c->is_float ? PIPE_FORMAT_R32G32B32A32_FLOAT : PIPE_FORMAT_R32G32B32A32_UINT,
++                        .src_type = c->is_float ? nir_type_float32 : nir_type_uint32);
++    if (!nir_def_is_const(c->texture)) { /* that one keeps the type in another place */
++        store->intrinsic = nir_intrinsic_bindless_image_store;
++        nir_intrinsic_set_src_type(store, c->is_float ? nir_type_float32 : nir_type_uint32);
++    }
+     nir_pop_if(b, NULL);
+ }
+ 
+ static bool lower_write(nir_function_impl *impl, nir_intrinsic_instr *in,
+                         const struct mali_air_cs_config *cfg, uint32_t threads) {
+-    if (!nir_src_is_const(in->src[0])) return false;
+     struct copy c = {
+-        .slot = nir_src_as_uint(in->src[0]),
++        .texture = in->src[0].ssa,
+         .width = cfg->imageblock[0],
+         .base = cfg->imageblock_base,
+         .pixel_bytes = cfg->imageblock_pixel_bytes,
+@@ -52,7 +57,9 @@
+     c.member = in->src[2].ssa;
+     c.origin = nir_channels(&b, in->src[3].ssa, 0x3);
+     c.lod = in->src[4].ssa;
+-    c.extent = nir_image_size(&b, 2, 32, in->src[0].ssa, c.lod, .image_dim = GLSL_SAMPLER_DIM_2D);
++    c.extent = nir_def_is_const(c.texture)
++                   ? nir_image_size(&b, 2, 32, c.texture, c.lod, .image_dim = GLSL_SAMPLER_DIM_2D)
++                   : nir_bindless_image_size(&b, 2, 32, c.texture, c.lod, .image_dim = GLSL_SAMPLER_DIM_2D);
+ 
+     nir_def *total = nir_imul(&b, nir_channel(&b, c.size, 0), nir_channel(&b, c.size, 1));
+     /* A write that stayed inside an `if` belongs to the threads that reach it, and each copies all of it. */
